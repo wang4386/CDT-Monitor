@@ -228,3 +228,23 @@ func (c *Client) Delete(ctx context.Context, dir, name string) error {
 	}
 	return nil
 }
+
+// webdavTarget adapts Client to the Target interface with a fixed dir.
+type webdavTarget struct {
+	client *Client
+	dir    string
+}
+
+func (t *webdavTarget) Test(ctx context.Context) error { return t.client.Test(ctx, t.dir) }
+func (t *webdavTarget) Upload(ctx context.Context, name string, data []byte) error {
+	return t.client.Upload(ctx, t.dir, name, data)
+}
+func (t *webdavTarget) List(ctx context.Context) ([]RemoteFile, error) {
+	return t.client.List(ctx, t.dir)
+}
+func (t *webdavTarget) Download(ctx context.Context, name string) ([]byte, error) {
+	return t.client.Download(ctx, t.dir, name)
+}
+func (t *webdavTarget) Delete(ctx context.Context, name string) error {
+	return t.client.Delete(ctx, t.dir, name)
+}

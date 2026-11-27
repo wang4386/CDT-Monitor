@@ -115,6 +115,12 @@ type BackupConfig struct {
 	WebDAVUsername           string `json:"webdav_username"`
 	WebDAVPassword           string `json:"webdav_password,omitempty"`
 	WebDAVPasswordConfigured bool   `json:"webdav_password_configured"`
+	FTPEnabled               bool   `json:"ftp_enabled"`
+	FTPHost                  string `json:"ftp_host"`
+	FTPDir                   string `json:"ftp_dir"`
+	FTPUsername              string `json:"ftp_username"`
+	FTPPassword              string `json:"ftp_password,omitempty"`
+	FTPPasswordConfigured    bool   `json:"ftp_password_configured"`
 	ScheduleEnabled          bool   `json:"schedule_enabled"`
 	ScheduleTime             string `json:"schedule_time"`
 	Retention                int    `json:"retention"`

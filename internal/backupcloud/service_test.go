@@ -43,25 +43,25 @@ func TestServiceUploadPruneAndDownload(t *testing.T) {
 
 	service := New(st, nil, "v-test")
 	for i := 0; i < 3; i++ {
-		if _, err := service.UploadNow(ctx); err != nil {
+		if _, err := service.UploadTo(ctx, "webdav"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	files, err := service.ListRemote(ctx)
+	files, err := service.ListRemote(ctx, "webdav")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(files) != 2 {
 		t.Fatalf("retention prune kept %d files, want 2", len(files))
 	}
-	pack, err := service.Download(ctx, files[0].Name)
+	pack, err := service.Download(ctx, "webdav", files[0].Name)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := store.ValidateBackupZip(pack); err != nil {
 		t.Fatalf("downloaded pack invalid: %v", err)
 	}
-	if _, err := service.Download(ctx, "../evil.zip"); err == nil {
+	if _, err := service.Download(ctx, "webdav", "../evil.zip"); err == nil {
 		t.Fatal("expected path traversal name to be rejected")
 	}
 	if !strings.HasPrefix(files[0].Name, "cdt-monitor-backup-") {

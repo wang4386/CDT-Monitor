@@ -22,6 +22,7 @@ var sensitiveSettings = map[string]bool{
 	"notify_wh_headers":      true,
 	"notify_wh_secret":       true,
 	"backup_webdav_password": true,
+	"backup_ftp_password":    true,
 }
 
 func boolSetting(settings map[string]string, key string, fallback bool) bool {
@@ -102,6 +103,12 @@ func (s *Store) GetConfig(ctx context.Context) (domain.Config, error) {
 			WebDAVUsername:           valueOr(settings, "backup_webdav_username", ""),
 			WebDAVPassword:           valueOr(settings, "backup_webdav_password", ""),
 			WebDAVPasswordConfigured: settings["backup_webdav_password"] != "",
+			FTPEnabled:               boolSetting(settings, "backup_ftp_enabled", false),
+			FTPHost:                  valueOr(settings, "backup_ftp_host", ""),
+			FTPDir:                   valueOr(settings, "backup_ftp_dir", "cdt-monitor"),
+			FTPUsername:              valueOr(settings, "backup_ftp_username", ""),
+			FTPPassword:              valueOr(settings, "backup_ftp_password", ""),
+			FTPPasswordConfigured:    settings["backup_ftp_password"] != "",
 			ScheduleEnabled:          boolSetting(settings, "backup_schedule_enabled", false),
 			ScheduleTime:             valueOr(settings, "backup_schedule_time", "03:30"),
 			Retention:                intSetting(settings, "backup_retention", 7),
@@ -244,6 +251,10 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			"backup_webdav_url":       config.Backup.WebDAVURL,
 			"backup_webdav_dir":       config.Backup.WebDAVDir,
 			"backup_webdav_username":  config.Backup.WebDAVUsername,
+			"backup_ftp_enabled":      strconv.FormatBool(config.Backup.FTPEnabled),
+			"backup_ftp_host":         config.Backup.FTPHost,
+			"backup_ftp_dir":          config.Backup.FTPDir,
+			"backup_ftp_username":     config.Backup.FTPUsername,
 			"backup_schedule_enabled": strconv.FormatBool(config.Backup.ScheduleEnabled),
 			"backup_schedule_time":    config.Backup.ScheduleTime,
 			"backup_retention":        strconv.Itoa(config.Backup.Retention),
@@ -260,6 +271,7 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			"notify_wh_headers":      config.Notifications.Webhook.Headers,
 			"notify_wh_secret":       config.Notifications.Webhook.Secret,
 			"backup_webdav_password": config.Backup.WebDAVPassword,
+			"backup_ftp_password":    config.Backup.FTPPassword,
 		} {
 			if value == "" {
 				continue

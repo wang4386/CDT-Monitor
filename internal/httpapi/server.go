@@ -89,10 +89,10 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	mux.Handle("POST /api/v1/backup/restart", s.require("admin", http.HandlerFunc(s.restartForImport)))
 	mux.Handle("POST /api/v1/backup/passkeys/begin", s.require("admin", http.HandlerFunc(s.beginBackupPasskey)))
 	mux.Handle("POST /api/v1/backup/passkeys/complete", s.require("admin", http.HandlerFunc(s.completeBackupPasskey)))
-	mux.Handle("POST /api/v1/backup/webdav/test", s.require("admin", http.HandlerFunc(s.webdavTest)))
-	mux.Handle("POST /api/v1/backup/webdav/upload", s.require("admin", http.HandlerFunc(s.webdavUpload)))
-	mux.Handle("GET /api/v1/backup/webdav/list", s.require("admin", http.HandlerFunc(s.webdavList)))
-	mux.Handle("POST /api/v1/backup/webdav/download", s.require("admin", http.HandlerFunc(s.webdavDownload)))
+	mux.Handle("POST /api/v1/backup/cloud/test", s.require("admin", http.HandlerFunc(s.cloudTest)))
+	mux.Handle("POST /api/v1/backup/cloud/upload", s.require("admin", http.HandlerFunc(s.cloudUpload)))
+	mux.Handle("GET /api/v1/backup/cloud/list", s.require("admin", http.HandlerFunc(s.cloudList)))
+	mux.Handle("POST /api/v1/backup/cloud/download", s.require("admin", http.HandlerFunc(s.cloudDownload)))
 	mux.HandleFunc("POST /api/v1/setup", s.setup)
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
 	mux.HandleFunc("POST /api/v1/auth/passkeys/begin", s.beginPasskeyLogin)
@@ -997,6 +997,9 @@ func applyConfigDefaults(config *domain.Config) {
 	if config.Backup.WebDAVDir == "" {
 		config.Backup.WebDAVDir = "cdt-monitor"
 	}
+	if config.Backup.FTPDir == "" {
+		config.Backup.FTPDir = "cdt-monitor"
+	}
 	if config.Backup.ScheduleTime == "" {
 		config.Backup.ScheduleTime = "03:30"
 	}
@@ -1058,6 +1061,7 @@ func scrubConfig(config *domain.Config) {
 	config.Notifications.Webhook.Headers = ""
 	config.Notifications.Webhook.Secret = ""
 	config.Backup.WebDAVPassword = ""
+	config.Backup.FTPPassword = ""
 	for index := range config.Accounts {
 		config.Accounts[index].AccessKeySecret = ""
 	}
