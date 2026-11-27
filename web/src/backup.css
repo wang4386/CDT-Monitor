@@ -45,3 +45,5 @@
 .backup-remote-list { margin-top: 14px; }
 .backup-remote-list .key-row > div:nth-child(2) { flex: 1; min-width: 0; }
 .backup-remote-list .key-row b { word-break: break-all; }
+.backup-target { display: grid; gap: 14px; padding: 16px 0 6px; }
+.backup-target + .backup-target { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 20px; }

@@ -29,6 +29,12 @@ export type BackupConfig = {
   webdav_username: string
   webdav_password?: string
   webdav_password_configured: boolean
+  ftp_enabled: boolean
+  ftp_host: string
+  ftp_dir: string
+  ftp_username: string
+  ftp_password?: string
+  ftp_password_configured: boolean
   schedule_enabled: boolean
   schedule_time: string
   retention: number
@@ -130,7 +136,7 @@ export const defaultConfig = (): Config => ({
     telegram: { enabled: false, token: '', token_configured: false, chat_id: '', proxy_type: 'none', proxy_url: '', proxy_ip: '', proxy_port: '', proxy_user: '', proxy_pass: '', proxy_password_configured: false },
     webhook: { enabled: false, url: '', method: 'GET', request_type: 'JSON', headers: '', body: '', provider: 'generic', secret: '', secret_configured: false },
   },
-  backup: { webdav_enabled: false, webdav_url: '', webdav_dir: 'cdt-monitor', webdav_username: '', webdav_password: '', webdav_password_configured: false, schedule_enabled: false, schedule_time: '03:30', retention: 7 },
+  backup: { webdav_enabled: false, webdav_url: '', webdav_dir: 'cdt-monitor', webdav_username: '', webdav_password: '', webdav_password_configured: false, ftp_enabled: false, ftp_host: '', ftp_dir: 'cdt-monitor', ftp_username: '', ftp_password: '', ftp_password_configured: false, schedule_enabled: false, schedule_time: '03:30', retention: 7 },
   accounts: [],
 })
 

@@ -203,14 +203,15 @@ function ExportImport({ info, notify, onChanged }: { info: StorageInfo | null; n
   </section>
 }
 
-function CloudBackup({ config, onChange, notify, onChanged }: {
-  config: Config
-  onChange: (config: Config) => void
+function CloudTargetSection({ target, title, enabled, onToggle, notify, onChanged, children }: {
+  target: 'webdav' | 'ftp'
+  title: string
+  enabled: boolean
+  onToggle: (checked: boolean) => void
   notify: Notify
   onChanged: () => void
+  children: React.ReactNode
 }) {
-  const backup: BackupConfig = { ...defaultConfig().backup, ...(config.backup ?? {}) }
-  const set = (patch: Partial<BackupConfig>) => onChange({ ...config, backup: { ...backup, ...patch } })
   const [files, setFiles] = useState<RemoteBackupFile[] | null>(null)
   const [listing, setListing] = useState(false)
   const [testing, setTesting] = useState(false)
@@ -220,26 +221,26 @@ function CloudBackup({ config, onChange, notify, onChanged }: {
   const test = async () => {
     setTesting(true)
     try {
-      const result = await api<{ message: string }>('/api/v1/backup/webdav/test', { method: 'POST', body: '{}' })
+      const result = await api<{ message: string }>('/api/v1/backup/cloud/test', { method: 'POST', body: JSON.stringify({ target }) })
       notify(result.message, 'success')
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : 'WebDAV 连接失败', 'error')
+      notify(cause instanceof Error ? cause.message : '连接失败', 'error')
     } finally { setTesting(false) }
   }
 
   const list = useCallback(async () => {
     setListing(true)
     try {
-      const result = await api<{ files: RemoteBackupFile[] }>('/api/v1/backup/webdav/list')
+      const result = await api<{ files: RemoteBackupFile[] }>(`/api/v1/backup/cloud/list?target=${target}`)
       setFiles(result.files)
     } catch (cause) {
       notify(cause instanceof Error ? cause.message : '读取远程备份失败', 'error')
     } finally { setListing(false) }
-  }, [notify])
+  }, [notify, target])
 
   const doUpload = async (credentials: VerifyCredentials) => {
-    const response = await rawFetch('/api/v1/backup/webdav/upload', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(credentials),
+    const response = await rawFetch('/api/v1/backup/cloud/upload', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target, ...credentials }),
     })
     if (!response.ok) { notify(await errorMessage(response, '上传失败'), 'error'); return }
     const result = await response.json() as { message: string }
@@ -249,9 +250,9 @@ function CloudBackup({ config, onChange, notify, onChanged }: {
   }
 
   const doDownload = async (credentials: VerifyCredentials) => {
-    const response = await rawFetch('/api/v1/backup/webdav/download', {
+    const response = await rawFetch('/api/v1/backup/cloud/download', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: downloadName, ...credentials }),
+      body: JSON.stringify({ target, name: downloadName, ...credentials }),
     })
     if (!response.ok) { notify(await errorMessage(response, '下载失败'), 'error'); return }
     setVerifyFor(null)
@@ -259,33 +260,61 @@ function CloudBackup({ config, onChange, notify, onChanged }: {
     notify('云端备份已下载并暂存，重启后生效', 'success')
   }
 
+  return <div className="backup-target">
+    <ToggleRow title={title} icon={<Cloud />} checked={enabled} onChange={onToggle} />
+    {enabled && <>
+      <div className="form-grid settings-form">{children}</div>
+      <div className="backup-cloud-actions">
+        <button type="button" className="button button--secondary" onClick={() => void test()} disabled={testing}>{testing ? <LoaderCircle className="spin" /> : <Cloud />}测试连接</button>
+        <button type="button" className="button button--primary" onClick={() => setVerifyFor('upload')}><Upload />立即上传</button>
+        <button type="button" className="button button--secondary" onClick={() => void list()} disabled={listing}>{listing ? <LoaderCircle className="spin" /> : <RefreshCw />}远程列表</button>
+      </div>
+      {files !== null && <div className="key-list backup-remote-list">
+        {files.length === 0 ? <div className="subtle-empty"><Cloud />云端暂无备份</div> : files.map((file) => <div className="key-row" key={file.name}>
+          <div className="key-icon"><Archive /></div>
+          <div><b>{file.name}</b><span>{formatBytes(file.size)} · {new Date(file.modified).toLocaleString('zh-CN')}</span></div>
+          <button type="button" className="button button--secondary button--small" onClick={() => { setDownloadName(file.name); setVerifyFor('download') }}><Download />下载并暂存</button>
+        </div>)}
+      </div>}
+    </>}
+    {verifyFor && <VerifyDialog action={verifyFor} fileName={downloadName} notify={notify} onClose={() => setVerifyFor(null)}
+      onVerified={async (credentials) => { if (verifyFor === 'upload') await doUpload(credentials); else await doDownload(credentials) }} />}
+  </div>
+}
+
+function CloudBackup({ config, onChange, notify, onChanged }: {
+  config: Config
+  onChange: (config: Config) => void
+  notify: Notify
+  onChanged: () => void
+}) {
+  const backup: BackupConfig = { ...defaultConfig().backup, ...(config.backup ?? {}) }
+  const set = (patch: Partial<BackupConfig>) => onChange({ ...config, backup: { ...backup, ...patch } })
+  const anyEnabled = backup.webdav_enabled || backup.ftp_enabled
+
   return <section aria-label="云备份" className="backup-actions-section">
-    <div className="section-title"><span><Cloud /></span><div><p>CLOUD BACKUP</p><h3>云备份（WebDAV）</h3></div></div>
-    <div className="form-grid settings-form">
-      <ToggleRow title="启用 WebDAV 云备份" icon={<Cloud />} checked={backup.webdav_enabled} onChange={(checked) => set({ webdav_enabled: checked })} />
+    <div className="section-title"><span><Cloud /></span><div><p>CLOUD BACKUP</p><h3>云备份</h3></div></div>
+
+    <CloudTargetSection target="webdav" title="WebDAV" enabled={backup.webdav_enabled} onToggle={(checked) => set({ webdav_enabled: checked })} notify={notify} onChanged={onChanged}>
       <Field label="WebDAV 地址"><input value={backup.webdav_url} onChange={(event) => set({ webdav_url: event.target.value })} placeholder="https://dav.example.com/remote.php/dav/files/you" /></Field>
       <Field label="远程目录"><input value={backup.webdav_dir} onChange={(event) => set({ webdav_dir: event.target.value })} placeholder="cdt-monitor" /></Field>
       <Field label="用户名"><input value={backup.webdav_username} onChange={(event) => set({ webdav_username: event.target.value })} autoComplete="username" /></Field>
       <Field label={`密码${backup.webdav_password_configured ? ' · 已配置' : ''}`}><input type="password" value={backup.webdav_password || ''} onChange={(event) => set({ webdav_password: event.target.value })} placeholder={backup.webdav_password_configured ? '留空保持不变' : ''} autoComplete="new-password" /></Field>
-      <ToggleRow title="每日定时备份" icon={<RefreshCw />} checked={backup.schedule_enabled} onChange={(checked) => set({ schedule_enabled: checked })} />
+    </CloudTargetSection>
+
+    <CloudTargetSection target="ftp" title="FTP" enabled={backup.ftp_enabled} onToggle={(checked) => set({ ftp_enabled: checked })} notify={notify} onChanged={onChanged}>
+      <Field label="FTP 主机（可带 :端口）"><input value={backup.ftp_host} onChange={(event) => set({ ftp_host: event.target.value })} placeholder="ftp.example.com:21" /></Field>
+      <Field label="远程目录"><input value={backup.ftp_dir} onChange={(event) => set({ ftp_dir: event.target.value })} placeholder="cdt-monitor" /></Field>
+      <Field label="用户名"><input value={backup.ftp_username} onChange={(event) => set({ ftp_username: event.target.value })} autoComplete="username" /></Field>
+      <Field label={`密码${backup.ftp_password_configured ? ' · 已配置' : ''}`}><input type="password" value={backup.ftp_password || ''} onChange={(event) => set({ ftp_password: event.target.value })} placeholder={backup.ftp_password_configured ? '留空保持不变' : ''} autoComplete="new-password" /></Field>
+    </CloudTargetSection>
+
+    {anyEnabled && <div className="form-grid settings-form">
+      <ToggleRow title="每日定时备份（全部已启用目标）" icon={<RefreshCw />} checked={backup.schedule_enabled} onChange={(checked) => set({ schedule_enabled: checked })} />
       {backup.schedule_enabled && <TimePicker label="备份时间（按系统时区）" value={backup.schedule_time} onChange={(value) => set({ schedule_time: value })} />}
-      <Field label="云端最多保留份数"><input type="number" min={1} max={365} value={backup.retention} onChange={(event) => set({ retention: Math.max(1, Math.min(365, Number(event.target.value) || 7)) })} /></Field>
-    </div>
-    <p className="inline-hint">备份文件名带日期时间；超保留份数时自动删最旧一份。测试、上传与远程列表使用<b>已保存</b>的配置：改完字段请先点底部「保存更改」。定时备份走热备份，不影响监控运行。</p>
-    <div className="backup-cloud-actions">
-      <button type="button" className="button button--secondary" onClick={() => void test()} disabled={testing}>{testing ? <LoaderCircle className="spin" /> : <Cloud />}测试连接</button>
-      <button type="button" className="button button--primary" onClick={() => setVerifyFor('upload')}><Upload />立即上传</button>
-      <button type="button" className="button button--secondary" onClick={() => void list()} disabled={listing}>{listing ? <LoaderCircle className="spin" /> : <RefreshCw />}远程列表</button>
-    </div>
-    {files !== null && <div className="key-list backup-remote-list">
-      {files.length === 0 ? <div className="subtle-empty"><Cloud />云端暂无备份</div> : files.map((file) => <div className="key-row" key={file.name}>
-        <div className="key-icon"><Archive /></div>
-        <div><b>{file.name}</b><span>{formatBytes(file.size)} · {new Date(file.modified).toLocaleString('zh-CN')}</span></div>
-        <button type="button" className="button button--secondary button--small" onClick={() => { setDownloadName(file.name); setVerifyFor('download') }}><Download />下载并暂存</button>
-      </div>)}
+      <Field label="每个目标最多保留份数"><input type="number" min={1} max={365} value={backup.retention} onChange={(event) => set({ retention: Math.max(1, Math.min(365, Number(event.target.value) || 7)) })} /></Field>
     </div>}
-    {verifyFor && <VerifyDialog action={verifyFor} fileName={downloadName} notify={notify} onClose={() => setVerifyFor(null)}
-      onVerified={async (credentials) => { if (verifyFor === 'upload') await doUpload(credentials); else await doDownload(credentials) }} />}
+    <p className="inline-hint">备份文件名带日期时间；超保留份数时自动删最旧一份。测试、上传与远程列表使用<b>已保存</b>的配置：改完字段请先点底部「保存更改」。定时备份走热备份，不影响监控运行。</p>
   </section>
 }
 
