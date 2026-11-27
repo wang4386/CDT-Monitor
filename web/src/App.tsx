@@ -2,7 +2,7 @@ import { Children, cloneElement, isValidElement, lazy, Suspense, useCallback, us
 import type { CSSProperties, ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import {
-	  Activity, AlertTriangle, ArrowLeft, ArrowRight, Bell, CalendarClock, Check, ChevronDown, ChevronRight, CircleDollarSign,
+	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, CalendarClock, Check, ChevronDown, ChevronRight, CircleDollarSign,
 	  Clock3, Cloud, Copy, Database, ExternalLink, Eye, EyeOff, FileClock, FileText, Fingerprint, Gauge,
 	  Globe2, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin,
   Mail, Menu, Play, Plus, Power, RefreshCw, Save, Search, Server, Settings, ShieldCheck,
@@ -11,6 +11,8 @@ import {
 import { APIError, api, fetchLatestReleaseFromGitHub, waitForJob } from './api'
 import TimePicker from './TimePicker'
 import { ThemeMenu } from './Appearance'
+import { BackupSettings } from './BackupSettings'
+import { decodeCreationOptions, decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
 import {
   APIKeyRecord, Account, AccountSummary, Config, History, Job, LogEntry, PasskeyRecord,
   StatusResponse, SystemInfo, defaultConfig, emptyAccount,
@@ -629,7 +631,7 @@ function InstanceSettingsModal({
 }
 
 function SettingsPanel({ initial, onClose, onSaved, notify }: { initial: Config; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
-  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'logs' | 'about'>('general')
+  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'logs' | 'about'>('general')
   const [config, setConfig] = useState<Config>(() => structuredClone(initial))
   const [busy, setBusy] = useState(false)
   const save = async () => {
@@ -649,7 +651,7 @@ function SettingsPanel({ initial, onClose, onSaved, notify }: { initial: Config;
     finally { setBusy(false) }
   }
   const tabs = [
-    ['general', <Settings />, '系统'], ['accounts', <Server />, '实例'], ['notify', <Bell />, '通知'], ['keys', <KeyRound />, 'API Key'], ['logs', <FileClock />, '日志'], ['about', <Info />, '关于'],
+    ['general', <Settings />, '系统'], ['accounts', <Server />, '实例'], ['notify', <Bell />, '通知'], ['keys', <KeyRound />, 'API Key'], ['backup', <Archive />, '备份'], ['logs', <FileClock />, '日志'], ['about', <Info />, '关于'],
   ] as const
   return (
     <div className="modal-layer" role="dialog" aria-modal="true" aria-label="系统设置">
@@ -662,6 +664,7 @@ function SettingsPanel({ initial, onClose, onSaved, notify }: { initial: Config;
           {tab === 'accounts' && <AccountSettings config={config} onChange={setConfig} />}
           {tab === 'notify' && <NotificationSettings config={config} onChange={setConfig} notify={notify} />}
           {tab === 'keys' && <APIKeySettings notify={notify} />}
+          {tab === 'backup' && <BackupSettings notify={notify} />}
           {tab === 'logs' && <LogSettings notify={notify} />}
           {tab === 'about' && <AboutSettings notify={notify} />}
         </div>
@@ -1261,27 +1264,3 @@ function statusClass(status: string) { if (status === 'Running') return 'positiv
 function statusLabel(status: string) { return ({ Running: '运行中', Stopped: '已停止', Starting: '启动中', Stopping: '停止中', Pending: '等待中', Unknown: '未知' } as Record<string, string>)[status] || status }
 function formatTime(value: string) { return new Date(value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }
 function formatDate(value: string) { return new Date(value).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) }
-function passkeyAvailable() { return location.protocol === 'https:' && window.isSecureContext && 'PublicKeyCredential' in window && 'credentials' in navigator }
-function decodeBase64(value: unknown) { if (typeof value !== 'string') return value; const binary = atob(value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4)); return Uint8Array.from(binary, (character) => character.charCodeAt(0)).buffer }
-function decodeRequestOptions(options: Record<string, unknown>): PublicKeyCredentialRequestOptions {
-  const result: Record<string, unknown> = { ...options, challenge: decodeBase64(options.challenge) }
-  if (Array.isArray(options.allowCredentials)) result.allowCredentials = options.allowCredentials.map((item) => ({ ...(item as Record<string, unknown>), id: decodeBase64((item as Record<string, unknown>).id) }))
-  return result as unknown as PublicKeyCredentialRequestOptions
-}
-function decodeCreationOptions(options: Record<string, unknown>): PublicKeyCredentialCreationOptions {
-  const user = (options.user || {}) as Record<string, unknown>
-  const result: Record<string, unknown> = { ...options, challenge: decodeBase64(options.challenge), user: { ...user, id: decodeBase64(user.id) } }
-  if (Array.isArray(options.excludeCredentials)) result.excludeCredentials = options.excludeCredentials.map((item) => ({ ...(item as Record<string, unknown>), id: decodeBase64((item as Record<string, unknown>).id) }))
-  return result as unknown as PublicKeyCredentialCreationOptions
-}
-function base64url(value: ArrayBuffer) { const bytes = new Uint8Array(value); let binary = ''; bytes.forEach((byte) => { binary += String.fromCharCode(byte) }); return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '') }
-function serializeCredential(credential: PublicKeyCredential) {
-  const response = credential.response
-  const payload: Record<string, unknown> = { id: credential.id, rawId: base64url(credential.rawId), type: credential.type, clientExtensionResults: credential.getClientExtensionResults(), response: { clientDataJSON: base64url(response.clientDataJSON) } }
-  if (response instanceof AuthenticatorAttestationResponse) {
-    payload.response = { ...payload.response as Record<string, unknown>, attestationObject: base64url(response.attestationObject), transports: response.getTransports?.() }
-  } else if (response instanceof AuthenticatorAssertionResponse) {
-    payload.response = { ...payload.response as Record<string, unknown>, authenticatorData: base64url(response.authenticatorData), signature: base64url(response.signature), userHandle: response.userHandle ? base64url(response.userHandle) : null }
-  }
-  return payload
-}

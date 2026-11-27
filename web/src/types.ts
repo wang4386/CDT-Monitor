@@ -119,3 +119,12 @@ export const defaultConfig = (): Config => ({
   },
   accounts: [],
 })
+
+export type StorageInfo = {
+  data_dir: string
+  database_bytes: number
+  wal_bytes: number
+  master_key_present: boolean
+  total_bytes: number
+  pending_import: boolean
+}
