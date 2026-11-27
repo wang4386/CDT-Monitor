@@ -58,6 +58,12 @@ func main() {
 		response.Body.Close()
 		return
 	}
+	if applied, applyErr := store.ApplyPendingImport(*dataDir); applyErr != nil {
+		logger.Error("apply pending backup import", "error", applyErr)
+		os.Exit(1)
+	} else if applied {
+		logger.Info("pending backup import applied", "data_dir", *dataDir)
+	}
 	st, err := store.Open(*dataDir)
 	if err != nil {
 		logger.Error("open data store", "error", err)
@@ -98,6 +104,10 @@ func main() {
 	}
 
 	api := httpapi.New(st, eng, web.FS(), logger, httpapi.BuildInfo{Version: version, Commit: commit, BuiltAt: builtAt})
+	api.SetRestartFunc(func() {
+		time.Sleep(500 * time.Millisecond)
+		stop()
+	})
 	server := &http.Server{
 		Addr: *listen, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20,

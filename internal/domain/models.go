@@ -192,3 +192,23 @@ type NotificationEvent struct {
 	Fields    map[string]string `json:"fields"`
 	CreatedAt time.Time         `json:"created_at"`
 }
+
+// StorageInfo describes the on-disk footprint of the data directory.
+// Returned by GET /api/v1/system/storage (admin only).
+type StorageInfo struct {
+	DataDir          string `json:"data_dir"`
+	DatabaseBytes    int64  `json:"database_bytes"`
+	WALBytes         int64  `json:"wal_bytes"`
+	MasterKeyPresent bool   `json:"master_key_present"`
+	TotalBytes       int64  `json:"total_bytes"`
+	PendingImport    bool   `json:"pending_import"`
+}
+
+// BackupManifest is stored as manifest.json inside every backup zip.
+// Format is versioned so future releases can reject or migrate old packs.
+type BackupManifest struct {
+	Format     int       `json:"format"`
+	App        string    `json:"app"`
+	Version    string    `json:"version"`
+	ExportedAt time.Time `json:"exported_at"`
+}
