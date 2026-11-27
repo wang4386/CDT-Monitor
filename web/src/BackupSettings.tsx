@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Archive, Database, Download, FileKey2, Fingerprint, FolderArchive, HardDrive, LoaderCircle, LockKeyhole, RefreshCw, ShieldCheck, TriangleAlert, Upload, X } from 'lucide-react'
+import { Archive, Cloud, Database, Download, FileKey2, Fingerprint, FolderArchive, HardDrive, LoaderCircle, LockKeyhole, RefreshCw, ShieldCheck, TriangleAlert, Upload, X } from 'lucide-react'
 import { api } from './api'
 import { decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
-import type { StorageInfo } from './types'
+import { Field, ToggleRow } from './controls'
+import TimePicker from './TimePicker'
+import { defaultConfig } from './types'
+import type { BackupConfig, Config, RemoteBackupFile, StorageInfo } from './types'
 import './backup.css'
 
 type Notify = (message: string, tone?: 'success' | 'error' | 'info') => void
@@ -56,7 +59,7 @@ function StorageOverview({ info, loading, onRefresh }: { info: StorageInfo | nul
 }
 
 function VerifyDialog({ action, fileName, onVerified, onClose, notify }: {
-  action: 'export' | 'import'
+  action: 'export' | 'import' | 'upload' | 'download'
   fileName?: string
   onVerified: (credentials: VerifyCredentials) => Promise<void>
   onClose: () => void
@@ -88,17 +91,18 @@ function VerifyDialog({ action, fileName, onVerified, onClose, notify }: {
   return <div className="modal-layer modal-layer--nested" role="dialog" aria-modal="true" aria-label="备份二次验证">
     <div className="modal-scrim" onClick={onClose} />
     <section className="glass-card backup-modal">
-      <header><div><p className="eyebrow">RE-AUTHENTICATION</p><h2>{action === 'export' ? '导出备份' : '导入备份'}</h2></div>
+      <header><div><p className="eyebrow">RE-AUTHENTICATION</p><h2>{{ export: '导出备份', import: '导入备份', upload: '上传云备份', download: '下载云备份' }[action]}</h2></div>
         <button type="button" className="icon-button" aria-label="关闭" onClick={onClose}><X /></button></header>
-      {action === 'export'
-        ? <p className="muted">备份包包含数据库与主密钥，等于你的全部凭据。导出前需要再次验证身份，下载后请妥善保管该文件。</p>
-        : <p className="muted backup-danger"><TriangleAlert />导入将覆盖当前全部配置与历史数据，且管理员密码会变为备份时的密码。导入前系统会自动为当前数据留一份保险备份，导入在重启后生效。{fileName ? `待导入文件：${fileName}` : ''}</p>}
+      {action === 'export' && <p className="muted">备份包包含数据库与主密钥，等于你的全部凭据。导出前需要再次验证身份，下载后请妥善保管该文件。</p>}
+      {action === 'import' && <p className="muted backup-danger"><TriangleAlert />导入将覆盖当前全部配置与历史数据，且管理员密码会变为备份时的密码。导入前系统会自动为当前数据留一份保险备份，导入在重启后生效。{fileName ? `待导入文件：${fileName}` : ''}</p>}
+      {action === 'upload' && <p className="muted">把当前数据库与主密钥打包上传到 WebDAV（使用已保存的云备份配置）。上传前需要再次验证身份。</p>}
+      {action === 'download' && <p className="muted backup-danger"><TriangleAlert />从云端下载该备份并暂存导入，重启后将覆盖当前全部配置与历史数据，管理员密码也会变为备份时的密码。导入前系统会自动为当前数据留一份保险备份。{fileName ? `待下载文件：${fileName}` : ''}</p>}
       <div className="field"><label htmlFor="backup-verify-password">管理员密码</label>
         <div className="input-shell"><LockKeyhole /><input id="backup-verify-password" type="password" value={password} autoComplete="current-password" onChange={(event) => setPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void confirmPassword() }} placeholder="输入管理员密码" /></div></div>
       <footer className="settings-footer">
         {passkeyAvailable() && <button type="button" className="button button--secondary" disabled={passkeyBusy || busy} onClick={() => void verifyWithPasskey()}>{passkeyBusy ? <LoaderCircle className="spin" /> : <Fingerprint />}用 Passkey 验证</button>}
         <button type="button" className="button button--secondary" onClick={onClose}>取消</button>
-        <button type="button" className="button button--primary" disabled={busy || passkeyBusy} onClick={() => void confirmPassword()}>{busy ? <LoaderCircle className="spin" /> : <ShieldCheck />}{action === 'export' ? '验证并导出' : '验证并导入'}</button>
+        <button type="button" className="button button--primary" disabled={busy || passkeyBusy} onClick={() => void confirmPassword()}>{busy ? <LoaderCircle className="spin" /> : <ShieldCheck />}{{ export: '验证并导出', import: '验证并导入', upload: '验证并上传', download: '验证并下载' }[action]}</button>
       </footer>
     </section>
   </div>
@@ -199,62 +203,151 @@ function ExportImport({ info, notify, onChanged }: { info: StorageInfo | null; n
   </section>
 }
 
+function CloudBackup({ config, onChange, notify, onChanged }: {
+  config: Config
+  onChange: (config: Config) => void
+  notify: Notify
+  onChanged: () => void
+}) {
+  const backup: BackupConfig = { ...defaultConfig().backup, ...(config.backup ?? {}) }
+  const set = (patch: Partial<BackupConfig>) => onChange({ ...config, backup: { ...backup, ...patch } })
+  const [files, setFiles] = useState<RemoteBackupFile[] | null>(null)
+  const [listing, setListing] = useState(false)
+  const [testing, setTesting] = useState(false)
+  const [verifyFor, setVerifyFor] = useState<'upload' | 'download' | null>(null)
+  const [downloadName, setDownloadName] = useState('')
+
+  const test = async () => {
+    setTesting(true)
+    try {
+      const result = await api<{ message: string }>('/api/v1/backup/webdav/test', { method: 'POST', body: '{}' })
+      notify(result.message, 'success')
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : 'WebDAV 连接失败', 'error')
+    } finally { setTesting(false) }
+  }
+
+  const list = useCallback(async () => {
+    setListing(true)
+    try {
+      const result = await api<{ files: RemoteBackupFile[] }>('/api/v1/backup/webdav/list')
+      setFiles(result.files)
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : '读取远程备份失败', 'error')
+    } finally { setListing(false) }
+  }, [notify])
+
+  const doUpload = async (credentials: VerifyCredentials) => {
+    const response = await rawFetch('/api/v1/backup/webdav/upload', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(credentials),
+    })
+    if (!response.ok) { notify(await errorMessage(response, '上传失败'), 'error'); return }
+    const result = await response.json() as { message: string }
+    setVerifyFor(null)
+    notify(result.message, 'success')
+    void list()
+  }
+
+  const doDownload = async (credentials: VerifyCredentials) => {
+    const response = await rawFetch('/api/v1/backup/webdav/download', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: downloadName, ...credentials }),
+    })
+    if (!response.ok) { notify(await errorMessage(response, '下载失败'), 'error'); return }
+    setVerifyFor(null)
+    onChanged()
+    notify('云端备份已下载并暂存，重启后生效', 'success')
+  }
+
+  return <section aria-label="云备份" className="backup-actions-section">
+    <div className="section-title"><span><Cloud /></span><div><p>CLOUD BACKUP</p><h3>云备份（WebDAV）</h3></div></div>
+    <div className="form-grid settings-form">
+      <ToggleRow title="启用 WebDAV 云备份" icon={<Cloud />} checked={backup.webdav_enabled} onChange={(checked) => set({ webdav_enabled: checked })} />
+      <Field label="WebDAV 地址"><input value={backup.webdav_url} onChange={(event) => set({ webdav_url: event.target.value })} placeholder="https://dav.example.com/remote.php/dav/files/you" /></Field>
+      <Field label="远程目录"><input value={backup.webdav_dir} onChange={(event) => set({ webdav_dir: event.target.value })} placeholder="cdt-monitor" /></Field>
+      <Field label="用户名"><input value={backup.webdav_username} onChange={(event) => set({ webdav_username: event.target.value })} autoComplete="username" /></Field>
+      <Field label={`密码${backup.webdav_password_configured ? ' · 已配置' : ''}`}><input type="password" value={backup.webdav_password || ''} onChange={(event) => set({ webdav_password: event.target.value })} placeholder={backup.webdav_password_configured ? '留空保持不变' : ''} autoComplete="new-password" /></Field>
+      <ToggleRow title="每日定时备份" icon={<RefreshCw />} checked={backup.schedule_enabled} onChange={(checked) => set({ schedule_enabled: checked })} />
+      {backup.schedule_enabled && <TimePicker label="备份时间（按系统时区）" value={backup.schedule_time} onChange={(value) => set({ schedule_time: value })} />}
+      <Field label="云端最多保留份数"><input type="number" min={1} max={365} value={backup.retention} onChange={(event) => set({ retention: Math.max(1, Math.min(365, Number(event.target.value) || 7)) })} /></Field>
+    </div>
+    <p className="inline-hint">备份文件名带日期时间；超保留份数时自动删最旧一份。测试、上传与远程列表使用<b>已保存</b>的配置：改完字段请先点底部「保存更改」。定时备份走热备份，不影响监控运行。</p>
+    <div className="backup-cloud-actions">
+      <button type="button" className="button button--secondary" onClick={() => void test()} disabled={testing}>{testing ? <LoaderCircle className="spin" /> : <Cloud />}测试连接</button>
+      <button type="button" className="button button--primary" onClick={() => setVerifyFor('upload')}><Upload />立即上传</button>
+      <button type="button" className="button button--secondary" onClick={() => void list()} disabled={listing}>{listing ? <LoaderCircle className="spin" /> : <RefreshCw />}远程列表</button>
+    </div>
+    {files !== null && <div className="key-list backup-remote-list">
+      {files.length === 0 ? <div className="subtle-empty"><Cloud />云端暂无备份</div> : files.map((file) => <div className="key-row" key={file.name}>
+        <div className="key-icon"><Archive /></div>
+        <div><b>{file.name}</b><span>{formatBytes(file.size)} · {new Date(file.modified).toLocaleString('zh-CN')}</span></div>
+        <button type="button" className="button button--secondary button--small" onClick={() => { setDownloadName(file.name); setVerifyFor('download') }}><Download />下载并暂存</button>
+      </div>)}
+    </div>}
+    {verifyFor && <VerifyDialog action={verifyFor} fileName={downloadName} notify={notify} onClose={() => setVerifyFor(null)}
+      onVerified={async (credentials) => { if (verifyFor === 'upload') await doUpload(credentials); else await doDownload(credentials) }} />}
+  </section>
+}
+
 function MigrationGuides() {
   return <section aria-label="迁移教程" className="backup-guides">
     <div className="section-title"><span><Archive /></span><div><p>MIGRATION GUIDES</p><h3>迁移教程</h3></div></div>
 
     <details className="backup-guide">
-      <summary>Docker 部署：迁移命名卷（默认部署方式）</summary>
+      <summary>Docker：迁移命名卷（默认方式）</summary>
       <div className="backup-guide-body">
-        <p>默认 compose 使用命名卷 <code>cdt-data</code> 存数据。卷不在项目目录里，而是由 Docker 管理（Linux 上位于 <code>/var/lib/docker/volumes/</code> 下，且 compose 会给卷名加上项目名前缀，如 <code>项目名_cdt-data</code>），换机器时需要手动搬运：</p>
+        <p>数据存在 Docker 命名卷里，不在项目目录，迁移分四步：</p>
         <ol>
-          <li>在旧机器停掉容器：<code>docker compose stop</code>（拷贝前必须停，避免 WAL 未落盘导致数据不一致）。</li>
-          <li>用临时容器把卷打包：<code>docker run --rm -v 旧卷名:/data -v "$PWD":/backup alpine tar czf /backup/cdt-data.tar.gz -C /data .</code></li>
-          <li>把 <code>cdt-data.tar.gz</code> 拷到新机器，在新机器先 <code>docker compose up -d</code> 建好卷后停掉，再解包回去：<code>docker run --rm -v 新卷名:/data -v "$PWD":/backup alpine tar xzf /backup/cdt-data.tar.gz -C /data</code></li>
-          <li>重新 <code>docker compose up -d</code>，用原管理员密码登录，核对账号与历史数据。</li>
+          <li>旧机停容器（必须停，防数据不一致）：
+            <code className="backup-cmd">docker compose stop</code></li>
+          <li>把卷打包成一个文件（卷名带项目名前缀，如 <code>项目名_cdt-data</code>）：
+            <code className="backup-cmd">docker run --rm -v 卷名:/data -v "$PWD":/backup alpine tar czf /backup/cdt-data.tar.gz -C /data .</code></li>
+          <li>文件拷到新机；新机先 <code>docker compose up -d</code> 建卷、再停掉，把数据解回去：
+            <code className="backup-cmd">docker run --rm -v 卷名:/data -v "$PWD":/backup alpine tar xzf /backup/cdt-data.tar.gz -C /data</code></li>
+          <li><code>docker compose up -d</code> 启动，用原密码登录核对数据。</li>
         </ol>
-        <p className="backup-warning"><TriangleAlert />注意：<code>docker compose down -v</code> 会连卷一起删除，数据无法恢复；换目录重新部署会新建空卷，老数据还在旧卷里，不要误以为数据丢失。</p>
+        <p className="backup-warning"><TriangleAlert />警告：<code>docker compose down -v</code> 会连卷一起删，数据不可恢复；换目录部署会新建空卷，老数据还在旧卷里，别误判为丢失。</p>
       </div>
     </details>
 
     <details className="backup-guide">
-      <summary>Docker 部署：改用 ./data 绑定目录</summary>
+      <summary>Docker：改用 ./data 目录</summary>
       <div className="backup-guide-body">
-        <p>把 compose 的卷改成绑定挂载后，数据就落在项目目录里，迁移即拷目录：</p>
+        <p>改成绑定目录后，数据就在项目里，迁移即拷目录：</p>
         <ol>
-          <li>停容器后，把卷里的内容按上一节的方法解到项目目录的 <code>data/</code> 文件夹（或从旧部署直接拷贝整个 <code>data/</code>）。</li>
-          <li>compose 里把 <code>cdt-data:/data</code> 改为 <code>./data:/data</code>，并删掉底部的 <code>volumes:</code> 声明。</li>
-          <li>修权限：容器以非 root 用户 65532 运行，宿主机目录属主不对会启动失败。执行 <code>sudo chown -R 65532:65532 ./data</code> 后再启动。</li>
-          <li>之后迁移只需停容器、拷贝整个 <code>data/</code> 目录到新机器同样位置即可。</li>
-        </ol>
-      </div>
-    </details>
-
-    <details className="backup-guide">
-      <summary>二进制部署：整目录迁移</summary>
-      <div className="backup-guide-body">
-        <ol>
-          <li>停掉正在运行的 cdt-monitor 进程。</li>
-          <li>把数据目录（默认程序旁的 <code>data/</code>，或 <code>--data</code> / <code>CDT_DATA_DIR</code> 指定的目录）整个拷贝到新机器。</li>
-          <li>新机器上用同样的 <code>--data</code> 路径启动新版程序，首次启动会自动补齐数据库结构。</li>
+          <li>compose 里把 <code>cdt-data:/data</code> 改为 <code>./data:/data</code>，删掉底部 <code>volumes:</code> 声明；数据按上一节解到 <code>data/</code>，或整目录拷贝。</li>
+          <li>修属主（容器以用户 65532 运行，不修会启动失败）：
+            <code className="backup-cmd">sudo chown -R 65532:65532 ./data</code></li>
+          <li>启动后登录核对。</li>
         </ol>
       </div>
     </details>
 
     <details className="backup-guide">
-      <summary>通用铁律（所有部署方式）</summary>
+      <summary>二进制：整目录迁移</summary>
+      <div className="backup-guide-body">
+        <ol>
+          <li>停掉 cdt-monitor 进程。</li>
+          <li>把数据目录整个拷到新机（默认程序旁的 <code>data/</code>，或 <code>--data</code> / <code>CDT_DATA_DIR</code> 指定处）。</li>
+          <li>新机以相同路径启动，数据库结构会自动补齐。</li>
+        </ol>
+      </div>
+    </details>
+
+    <details className="backup-guide">
+      <summary>通用铁律</summary>
       <div className="backup-guide-body">
         <ul>
-          <li><code>data.sqlite</code> 与 <code>master.key</code> 必须成对迁移：只有数据库没有主密钥，里面加密保存的 AccessKey Secret 与通知凭据将无法解密。</li>
-          <li>拷贝前必须停服务：数据库是 WAL 模式，运行中直接拷文件可能漏掉未落盘的数据。用上面的「导出备份」则不需要停服务，它走热备份快照。</li>
-          <li>迁移完成后先登录核对账号、历史流量与通知配置，再让自动化任务继续运行。</li>
+          <li><code>data.sqlite</code> 与 <code>master.key</code> 必须成对：缺主密钥，库里加密的密钥与凭据解不开。</li>
+          <li>手工拷文件前先停服务：WAL 模式下运行中拷会漏数据。用页首「导出备份」是热备份，不用停。</li>
+          <li>迁完先登录核对账号与历史，再让自动化任务继续。</li>
         </ul>
       </div>
     </details>
   </section>
 }
 
-export function BackupSettings({ notify }: { notify: Notify }) {
+export function BackupSettings({ config, onChange, notify }: { config: Config; onChange: (config: Config) => void; notify: Notify }) {
   const [info, setInfo] = useState<StorageInfo | null>(null)
   const [loading, setLoading] = useState(true)
 
@@ -274,6 +367,7 @@ export function BackupSettings({ notify }: { notify: Notify }) {
   return <div className="settings-section">
     <StorageOverview info={info} loading={loading} onRefresh={() => void load()} />
     <ExportImport info={info} notify={notify} onChanged={() => void load()} />
+    <CloudBackup config={config} onChange={onChange} notify={notify} onChanged={() => void load()} />
     <MigrationGuides />
   </div>
 }

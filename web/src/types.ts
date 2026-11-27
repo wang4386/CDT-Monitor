@@ -22,6 +22,18 @@ export type Account = {
   stop_cron?: string
 }
 
+export type BackupConfig = {
+  webdav_enabled: boolean
+  webdav_url: string
+  webdav_dir: string
+  webdav_username: string
+  webdav_password?: string
+  webdav_password_configured: boolean
+  schedule_enabled: boolean
+  schedule_time: string
+  retention: number
+}
+
 export type Config = {
   admin_password?: string
   traffic_threshold: number
@@ -39,6 +51,7 @@ export type Config = {
     telegram: { enabled: boolean; token?: string; token_configured: boolean; chat_id: string; proxy_type: string; proxy_url: string; proxy_ip: string; proxy_port: string; proxy_user: string; proxy_pass?: string; proxy_password_configured: boolean }
     webhook: { enabled: boolean; url: string; method: string; request_type: string; headers?: string; body: string; provider?: string; secret?: string; secret_configured?: boolean }
   }
+  backup: BackupConfig
   accounts: Account[]
 }
 
@@ -117,6 +130,7 @@ export const defaultConfig = (): Config => ({
     telegram: { enabled: false, token: '', token_configured: false, chat_id: '', proxy_type: 'none', proxy_url: '', proxy_ip: '', proxy_port: '', proxy_user: '', proxy_pass: '', proxy_password_configured: false },
     webhook: { enabled: false, url: '', method: 'GET', request_type: 'JSON', headers: '', body: '', provider: 'generic', secret: '', secret_configured: false },
   },
+  backup: { webdav_enabled: false, webdav_url: '', webdav_dir: 'cdt-monitor', webdav_username: '', webdav_password: '', webdav_password_configured: false, schedule_enabled: false, schedule_time: '03:30', retention: 7 },
   accounts: [],
 })
 
@@ -127,4 +141,10 @@ export type StorageInfo = {
   master_key_present: boolean
   total_bytes: number
   pending_import: boolean
+}
+
+export type RemoteBackupFile = {
+  name: string
+  size: number
+  modified: string
 }

@@ -12,9 +12,10 @@
 .backup-guide-body { padding: 2px 19px 17px; color: var(--muted); font-size: 13px; line-height: 1.75; }
 .backup-guide-body p { margin: 8px 0; }
 .backup-guide-body ol, .backup-guide-body ul { margin: 8px 0; padding-left: 20px; }
-.backup-guide-body code { font-size: 12px; padding: 1px 5px; border-radius: 6px; background: var(--surface-muted); color: var(--ink); word-break: break-all; }
-.backup-warning { display: flex; gap: 8px; align-items: flex-start; color: var(--amber); }
-.backup-warning svg { width: 15px; height: 15px; flex: 0 0 auto; margin-top: 4px; }
+.backup-guide-body code { font-size: 12px; padding: 1px 5px; border-radius: 6px; background: var(--surface-muted); color: var(--ink); }
+.backup-guide-body code.backup-cmd { display: block; overflow-x: auto; white-space: nowrap; padding: 9px 12px; margin: 6px 0 2px; border-radius: 9px; font-size: 12px; line-height: 1.6; scrollbar-width: thin; }
+.backup-warning { color: var(--amber); }
+.backup-warning svg { width: 15px; height: 15px; vertical-align: -2px; margin-right: 5px; }
 @media (max-width: 640px) { .backup-stats { grid-template-columns: minmax(0, 1fr); } }
 
 /* Backup tab (Phase B): export/import actions + verify dialog. */
@@ -38,3 +39,9 @@
 .backup-modal .settings-footer { display: flex; justify-content: flex-end; gap: 9px; flex-wrap: wrap; margin-top: 18px; padding: 0; background: none; box-shadow: none; }
 .backup-danger svg { width: 14px; height: 14px; vertical-align: -2px; margin-right: 5px; color: var(--amber); }
 @media (max-width: 640px) { .backup-actions { grid-template-columns: minmax(0, 1fr); } .backup-pending { flex-wrap: wrap; } }
+
+/* Backup tab (Phase C): cloud backup actions + remote list. */
+.backup-cloud-actions { display: flex; gap: 9px; flex-wrap: wrap; margin-top: 14px; }
+.backup-remote-list { margin-top: 14px; }
+.backup-remote-list .key-row > div:nth-child(2) { flex: 1; min-width: 0; }
+.backup-remote-list .key-row b { word-break: break-all; }
