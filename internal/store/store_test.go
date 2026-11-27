@@ -605,8 +605,13 @@ func TestTraffic24HoursAgoAndAroundTime(t *testing.T) {
 	ctx := context.Background()
 
 	now := time.Now().UTC()
-	t24Ago := now.Add(-24 * time.Hour)
-	t12Ago := now.Add(-12 * time.Hour)
+	// AddTrafficStats buckets hourly samples by truncated hour while
+	// TrafficAroundTime searches a ±45-minute window, so sample times
+	// must be hour-aligned: with an unaligned "12 hours ago" the bucket
+	// can land up to 59 minutes before the target and fall outside the
+	// window whenever the test runs late in an hour.
+	t24Ago := now.Add(-24 * time.Hour).Truncate(time.Hour)
+	t12Ago := now.Add(-12 * time.Hour).Truncate(time.Hour)
 
 	_ = st.AddTrafficStats(ctx, 201, 10.0, t24Ago)
 	_ = st.AddTrafficStats(ctx, 201, 12.5, t12Ago)
