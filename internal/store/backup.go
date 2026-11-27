@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -279,4 +280,21 @@ func ApplyPendingImport(dataDir string) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// SettingValue reads one raw settings value ("" when absent). It backs
+// small bookkeeping needs such as the cloud-backup last-run date.
+func (s *Store) SettingValue(ctx context.Context, key string) (string, error) {
+	var value string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, key).Scan(&value)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return value, err
+}
+
+// PutSettingValue upserts one raw settings value.
+func (s *Store) PutSettingValue(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
 }

@@ -89,6 +89,10 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	mux.Handle("POST /api/v1/backup/restart", s.require("admin", http.HandlerFunc(s.restartForImport)))
 	mux.Handle("POST /api/v1/backup/passkeys/begin", s.require("admin", http.HandlerFunc(s.beginBackupPasskey)))
 	mux.Handle("POST /api/v1/backup/passkeys/complete", s.require("admin", http.HandlerFunc(s.completeBackupPasskey)))
+	mux.Handle("POST /api/v1/backup/webdav/test", s.require("admin", http.HandlerFunc(s.webdavTest)))
+	mux.Handle("POST /api/v1/backup/webdav/upload", s.require("admin", http.HandlerFunc(s.webdavUpload)))
+	mux.Handle("GET /api/v1/backup/webdav/list", s.require("admin", http.HandlerFunc(s.webdavList)))
+	mux.Handle("POST /api/v1/backup/webdav/download", s.require("admin", http.HandlerFunc(s.webdavDownload)))
 	mux.HandleFunc("POST /api/v1/setup", s.setup)
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
 	mux.HandleFunc("POST /api/v1/auth/passkeys/begin", s.beginPasskeyLogin)
@@ -990,6 +994,15 @@ func applyConfigDefaults(config *domain.Config) {
 	if config.DailyReportTime == "" {
 		config.DailyReportTime = "22:00"
 	}
+	if config.Backup.WebDAVDir == "" {
+		config.Backup.WebDAVDir = "cdt-monitor"
+	}
+	if config.Backup.ScheduleTime == "" {
+		config.Backup.ScheduleTime = "03:30"
+	}
+	if config.Backup.Retention == 0 {
+		config.Backup.Retention = 7
+	}
 	if config.Notifications.Email.Port == 0 {
 		config.Notifications.Email.Port = 465
 	}
@@ -1044,6 +1057,7 @@ func scrubConfig(config *domain.Config) {
 	config.Notifications.Telegram.ProxyPass = ""
 	config.Notifications.Webhook.Headers = ""
 	config.Notifications.Webhook.Secret = ""
+	config.Backup.WebDAVPassword = ""
 	for index := range config.Accounts {
 		config.Accounts[index].AccessKeySecret = ""
 	}

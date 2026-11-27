@@ -100,7 +100,24 @@ type Config struct {
 	EnableDailyReport  bool               `json:"enable_daily_report"`
 	DailyReportTime    string             `json:"daily_report_time"`
 	Notifications      NotificationConfig `json:"notifications"`
+	Backup             BackupConfig       `json:"backup"`
 	Accounts           []Account          `json:"accounts"`
+}
+
+// BackupConfig holds the cloud-backup (WebDAV) settings shown in the
+// backup settings tab. The password is stored encrypted and never
+// returned to clients (see scrubConfig); PasswordConfigured mirrors the
+// notification-secret pattern.
+type BackupConfig struct {
+	WebDAVEnabled            bool   `json:"webdav_enabled"`
+	WebDAVURL                string `json:"webdav_url"`
+	WebDAVDir                string `json:"webdav_dir"`
+	WebDAVUsername           string `json:"webdav_username"`
+	WebDAVPassword           string `json:"webdav_password,omitempty"`
+	WebDAVPasswordConfigured bool   `json:"webdav_password_configured"`
+	ScheduleEnabled          bool   `json:"schedule_enabled"`
+	ScheduleTime             string `json:"schedule_time"`
+	Retention                int    `json:"retention"`
 }
 
 type AccountSummary struct {

@@ -17,6 +17,7 @@ import (
 	_ "time/tzdata"
 
 	"github.com/wang4386/CDT-Monitor/internal/aliyun"
+	"github.com/wang4386/CDT-Monitor/internal/backupcloud"
 	"github.com/wang4386/CDT-Monitor/internal/engine"
 	"github.com/wang4386/CDT-Monitor/internal/httpapi"
 	"github.com/wang4386/CDT-Monitor/internal/notify"
@@ -103,6 +104,7 @@ func main() {
 		os.Exit(2)
 	}
 
+	go backupcloud.New(st, logger, version).Run(ctx)
 	api := httpapi.New(st, eng, web.FS(), logger, httpapi.BuildInfo{Version: version, Commit: commit, BuiltAt: builtAt})
 	api.SetRestartFunc(func() {
 		time.Sleep(500 * time.Millisecond)

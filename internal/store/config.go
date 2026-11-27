@@ -16,11 +16,12 @@ import (
 const minAPIIntervalSeconds = 30
 
 var sensitiveSettings = map[string]bool{
-	"notify_password":      true,
-	"notify_tg_token":      true,
-	"notify_tg_proxy_pass": true,
-	"notify_wh_headers":    true,
-	"notify_wh_secret":     true,
+	"notify_password":        true,
+	"notify_tg_token":        true,
+	"notify_tg_proxy_pass":   true,
+	"notify_wh_headers":      true,
+	"notify_wh_secret":       true,
+	"backup_webdav_password": true,
 }
 
 func boolSetting(settings map[string]string, key string, fallback bool) bool {
@@ -94,6 +95,17 @@ func (s *Store) GetConfig(ctx context.Context) (domain.Config, error) {
 		EnableDailyReport:  boolSetting(settings, "enable_daily_report", false),
 		DailyReportTime:    valueOr(settings, "daily_report_time", "22:00"),
 		Accounts:           accounts,
+		Backup: domain.BackupConfig{
+			WebDAVEnabled:            boolSetting(settings, "backup_webdav_enabled", false),
+			WebDAVURL:                valueOr(settings, "backup_webdav_url", ""),
+			WebDAVDir:                valueOr(settings, "backup_webdav_dir", "cdt-monitor"),
+			WebDAVUsername:           valueOr(settings, "backup_webdav_username", ""),
+			WebDAVPassword:           valueOr(settings, "backup_webdav_password", ""),
+			WebDAVPasswordConfigured: settings["backup_webdav_password"] != "",
+			ScheduleEnabled:          boolSetting(settings, "backup_schedule_enabled", false),
+			ScheduleTime:             valueOr(settings, "backup_schedule_time", "03:30"),
+			Retention:                intSetting(settings, "backup_retention", 7),
+		},
 		Notifications: domain.NotificationConfig{
 			Email: domain.EmailConfig{
 				Enabled:            boolSetting(settings, "notify_email_enabled", true),
@@ -199,35 +211,42 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 		}
 
 		values := map[string]string{
-			"traffic_threshold":      strconv.Itoa(config.TrafficThreshold),
-			"enable_schedule_email":  strconv.FormatBool(config.EnableScheduleMail),
-			"shutdown_mode":          config.ShutdownMode,
-			"threshold_action":       config.ThresholdAction,
-			"keep_alive":             strconv.FormatBool(config.KeepAlive),
-			"api_interval":           strconv.Itoa(config.APIInterval),
-			"enable_billing":         strconv.FormatBool(config.EnableBilling),
-			"timezone":               config.Timezone,
-			"enable_daily_report":    strconv.FormatBool(config.EnableDailyReport),
-			"daily_report_time":      config.DailyReportTime,
-			"notify_email_enabled":   strconv.FormatBool(config.Notifications.Email.Enabled),
-			"notify_email":           config.Notifications.Email.To,
-			"notify_host":            config.Notifications.Email.Host,
-			"notify_port":            strconv.Itoa(config.Notifications.Email.Port),
-			"notify_username":        config.Notifications.Email.Username,
-			"notify_secure":          config.Notifications.Email.Security,
-			"notify_tg_enabled":      strconv.FormatBool(config.Notifications.Telegram.Enabled),
-			"notify_tg_chat_id":      config.Notifications.Telegram.ChatID,
-			"notify_tg_proxy_type":   config.Notifications.Telegram.ProxyType,
-			"notify_tg_proxy_url":    config.Notifications.Telegram.ProxyURL,
-			"notify_tg_proxy_ip":     config.Notifications.Telegram.ProxyIP,
-			"notify_tg_proxy_port":   config.Notifications.Telegram.ProxyPort,
-			"notify_tg_proxy_user":   config.Notifications.Telegram.ProxyUser,
-			"notify_wh_enabled":      strconv.FormatBool(config.Notifications.Webhook.Enabled),
-			"notify_wh_url":          config.Notifications.Webhook.URL,
-			"notify_wh_method":       config.Notifications.Webhook.Method,
-			"notify_wh_request_type": config.Notifications.Webhook.Type,
-			"notify_wh_body":         config.Notifications.Webhook.Body,
-			"notify_wh_provider":     config.Notifications.Webhook.Provider,
+			"traffic_threshold":       strconv.Itoa(config.TrafficThreshold),
+			"enable_schedule_email":   strconv.FormatBool(config.EnableScheduleMail),
+			"shutdown_mode":           config.ShutdownMode,
+			"threshold_action":        config.ThresholdAction,
+			"keep_alive":              strconv.FormatBool(config.KeepAlive),
+			"api_interval":            strconv.Itoa(config.APIInterval),
+			"enable_billing":          strconv.FormatBool(config.EnableBilling),
+			"timezone":                config.Timezone,
+			"enable_daily_report":     strconv.FormatBool(config.EnableDailyReport),
+			"daily_report_time":       config.DailyReportTime,
+			"notify_email_enabled":    strconv.FormatBool(config.Notifications.Email.Enabled),
+			"notify_email":            config.Notifications.Email.To,
+			"notify_host":             config.Notifications.Email.Host,
+			"notify_port":             strconv.Itoa(config.Notifications.Email.Port),
+			"notify_username":         config.Notifications.Email.Username,
+			"notify_secure":           config.Notifications.Email.Security,
+			"notify_tg_enabled":       strconv.FormatBool(config.Notifications.Telegram.Enabled),
+			"notify_tg_chat_id":       config.Notifications.Telegram.ChatID,
+			"notify_tg_proxy_type":    config.Notifications.Telegram.ProxyType,
+			"notify_tg_proxy_url":     config.Notifications.Telegram.ProxyURL,
+			"notify_tg_proxy_ip":      config.Notifications.Telegram.ProxyIP,
+			"notify_tg_proxy_port":    config.Notifications.Telegram.ProxyPort,
+			"notify_tg_proxy_user":    config.Notifications.Telegram.ProxyUser,
+			"notify_wh_enabled":       strconv.FormatBool(config.Notifications.Webhook.Enabled),
+			"notify_wh_url":           config.Notifications.Webhook.URL,
+			"notify_wh_method":        config.Notifications.Webhook.Method,
+			"notify_wh_request_type":  config.Notifications.Webhook.Type,
+			"notify_wh_body":          config.Notifications.Webhook.Body,
+			"notify_wh_provider":      config.Notifications.Webhook.Provider,
+			"backup_webdav_enabled":   strconv.FormatBool(config.Backup.WebDAVEnabled),
+			"backup_webdav_url":       config.Backup.WebDAVURL,
+			"backup_webdav_dir":       config.Backup.WebDAVDir,
+			"backup_webdav_username":  config.Backup.WebDAVUsername,
+			"backup_schedule_enabled": strconv.FormatBool(config.Backup.ScheduleEnabled),
+			"backup_schedule_time":    config.Backup.ScheduleTime,
+			"backup_retention":        strconv.Itoa(config.Backup.Retention),
 		}
 		for key, value := range values {
 			if err := putSettingTx(ctx, tx, key, value); err != nil {
@@ -235,11 +254,12 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			}
 		}
 		for key, value := range map[string]string{
-			"notify_password":      config.Notifications.Email.Password,
-			"notify_tg_token":      config.Notifications.Telegram.Token,
-			"notify_tg_proxy_pass": config.Notifications.Telegram.ProxyPass,
-			"notify_wh_headers":    config.Notifications.Webhook.Headers,
-			"notify_wh_secret":     config.Notifications.Webhook.Secret,
+			"notify_password":        config.Notifications.Email.Password,
+			"notify_tg_token":        config.Notifications.Telegram.Token,
+			"notify_tg_proxy_pass":   config.Notifications.Telegram.ProxyPass,
+			"notify_wh_headers":      config.Notifications.Webhook.Headers,
+			"notify_wh_secret":       config.Notifications.Webhook.Secret,
+			"backup_webdav_password": config.Backup.WebDAVPassword,
 		} {
 			if value == "" {
 				continue
