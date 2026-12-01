@@ -380,7 +380,7 @@ h3 { letter-spacing: 0; }
 .webhook-template-modal .settings-footer { margin: 22px -26px -26px; }
 .modal-scrim { position: absolute; inset: 0; background: rgba(35, 38, 42, .28); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); animation: scrim-in .24s ease both; }
 .modal-layer--nested .modal-scrim { background: rgba(35, 38, 42, .12); backdrop-filter: none; -webkit-backdrop-filter: none; }
-.settings-panel { position: relative; width: min(1180px, 96vw); height: min(850px, 94vh); border-radius: 26px; overflow: hidden; display: grid; grid-template-rows: auto auto 1fr auto; background: rgba(248, 249, 250, .91); animation: modal-in .46s var(--ease-emphasis) both; }
+.settings-panel { position: relative; width: min(1180px, 96vw); height: min(850px, 94vh); border-radius: 26px; overflow: hidden; display: grid; grid-template-rows: auto auto 1fr auto; background: rgba(248, 249, 250, .96); backdrop-filter: none; -webkit-backdrop-filter: none; animation: modal-in .46s var(--ease-emphasis) both; }
 .settings-panel > header, .chart-modal > header { display: flex; align-items: center; justify-content: space-between; padding: 25px 28px 18px; }
 .settings-panel > header h2, .chart-modal header h2 { margin: 0; }
 .settings-tabs { margin: 0 28px; padding: 4px; display: flex; gap: 4px; border-radius: 13px; background: var(--surface-muted); box-shadow: inset 0 1px 4px rgba(0,0,0,.055); overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
@@ -391,7 +391,7 @@ h3 { letter-spacing: 0; }
 .settings-tabs button.active, .channel-tabs button.active { color: var(--ink); background: var(--surface-raised); box-shadow: 0 10px 20px -17px rgba(0,0,0,.5), inset 0 0 0 1px var(--inner-line); }
 .settings-tabs svg, .channel-tabs svg { width: 17px; height: 17px; }
 .settings-content { padding: 26px 30px 30px; overflow: auto; }
-.settings-content { min-height: 0; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.settings-content { min-height: 0; overscroll-behavior: contain; scrollbar-gutter: stable; isolation: isolate; }
 .settings-content::-webkit-scrollbar { width: 10px; }
 .settings-content::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 99px; background: #aeb4bc; background-clip: padding-box; }
 .settings-section { width: 100%; max-width: 940px; margin: 0 auto; }

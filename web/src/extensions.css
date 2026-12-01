@@ -1,0 +1,257 @@
+.ext-list {
+  display: grid;
+  gap: 12px;
+}
+
+.ext-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 18px;
+  border-radius: 16px;
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--inner-line), 0 0 0 1px var(--line);
+}
+
+.ext-card__main {
+  min-width: 0;
+  flex: 1;
+}
+
+.ext-card__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ext-card__head strong {
+  font-size: 14px;
+}
+
+.ext-card__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ext-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--surface-muted);
+  color: var(--muted);
+}
+
+.ext-badge--active {
+  color: var(--green);
+  background: var(--green-soft);
+}
+
+.ext-badge--ver {
+  font-variant-numeric: tabular-nums;
+}
+
+.ext-card__desc {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.ext-config-card {
+  padding: 16px 18px;
+  border-radius: 16px;
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--inner-line), 0 0 0 1px var(--line);
+  margin-bottom: 18px;
+  display: grid;
+  gap: 12px;
+}
+
+.ext-config-card__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 14px;
+}
+
+.ext-config-card__title svg {
+  width: 16px;
+  height: 16px;
+  color: var(--blue);
+}
+
+.ext-config-card__form {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ext-config-card__form .field {
+  flex: 1;
+  min-width: 240px;
+}
+
+.ext-config-card__btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 2px;
+}
+
+.ext-ddns-form {
+  padding: 18px;
+  border-radius: 16px;
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--inner-line), 0 0 0 1px var(--line);
+  margin-bottom: 16px;
+}
+
+.ext-ddns-form__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.ext-priority-box {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line);
+  display: grid;
+  gap: 10px;
+}
+
+.ext-priority-box__head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 13px;
+}
+
+.ext-priority-list {
+  display: grid;
+  gap: 8px;
+}
+
+.ext-priority-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.ext-priority-item__name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-priority-item__ops {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ext-priority-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ext-priority-add__select {
+  flex: 1;
+  min-width: 220px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.ext-select {
+  width: 100%;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+
+.ext-records {
+  display: grid;
+  gap: 10px;
+}
+
+.ext-record {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--inner-line), 0 0 0 1px var(--line);
+}
+
+.ext-record__info {
+  min-width: 0;
+  flex: 1;
+}
+
+.ext-record__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ext-record__meta {
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.ext-record__error {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--amber);
+}
+
+.ext-record__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 640px) {
+  .ext-card,
+  .ext-record {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .ext-card__actions,
+  .ext-record__actions {
+    justify-content: flex-end;
+  }
+}

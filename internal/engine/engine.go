@@ -412,9 +412,15 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 			if err = e.store.UpdateRuntimeWithIPs(ctx, account.ID, traffic, status, details.PublicIP, details.PublicIPv6, ipUpdatedAt, updatedAt); err != nil {
 				return "", err
 			}
+			_ = e.store.SetAccountIPv6Verified(ctx, account.ID, details.IPv6Error == nil)
 			account.PublicIP, account.PublicIPv6, account.PublicIPUpdatedAt = details.PublicIP, details.PublicIPv6, ipUpdatedAt
-		} else if err = e.store.UpdateRuntime(ctx, account.ID, traffic, status, updatedAt); err != nil {
-			return "", err
+		} else {
+			if account.InstanceID != "" {
+				_ = e.store.SetAccountIPv6Verified(ctx, account.ID, false)
+			}
+			if err = e.store.UpdateRuntime(ctx, account.ID, traffic, status, updatedAt); err != nil {
+				return "", err
+			}
 		}
 		if trafficErr == nil {
 			_ = e.store.AddTrafficStats(ctx, account.ID, traffic, now)
