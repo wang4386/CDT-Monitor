@@ -12,7 +12,7 @@ import { APIError, api, fetchLatestReleaseFromGitHub, waitForJob } from './api'
 import TimePicker from './TimePicker'
 import { ThemeMenu } from './Appearance'
 import { BackupSettings } from './BackupSettings'
-import { ExtensionsSettings } from './ExtensionsSettings'
+import { ExtensionsSettings, type ExtensionStatus } from './ExtensionsSettings'
 import { decodeCreationOptions, decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
 import { Field, Segmented, ToggleRow } from './controls'
 import {
@@ -27,6 +27,7 @@ type SelectOption = { value: string; label: string; meta?: string }
 type SelectPosition = { left: number; top: number; width: number; maxHeight: number; placement: 'up' | 'down' }
 
 const HistoryChart = lazy(() => import('./HistoryChart'))
+const DDNSExtension = lazy(() => import('./DDNSExtension'))
 
 const regions: SelectOption[] = [
   ['cn-hongkong', '中国香港'], ['cn-hangzhou', '华东 1（杭州）'], ['cn-shanghai', '华东 2（上海）'],
@@ -633,9 +634,29 @@ function InstanceSettingsModal({
 }
 
 function SettingsPanel({ initial, onClose, onSaved, notify }: { initial: Config; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
-  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'extensions' | 'logs' | 'about'>('general')
+  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'extensions' | 'ddns' | 'logs' | 'about'>('general')
   const [config, setConfig] = useState<Config>(() => structuredClone(initial))
   const [busy, setBusy] = useState(false)
+  const [enabledExtensions, setEnabledExtensions] = useState<string[]>([])
+
+  const syncEnabledExtensions = useCallback((list: ExtensionStatus[]) => {
+    const active = list.filter((ext) => ext.enabled).map((ext) => ext.id)
+    setEnabledExtensions(active)
+    setTab((current) => (current === 'ddns' && !active.includes('ddns') ? 'extensions' : current))
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    void api<{ extensions: ExtensionStatus[] }>('/api/v1/extensions')
+      .then((res) => {
+        if (!cancelled) syncEnabledExtensions(res.extensions || [])
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [syncEnabledExtensions])
+
+  const ddnsEnabled = enabledExtensions.includes('ddns')
+
   const save = async () => {
     setBusy(true)
     try {
@@ -652,9 +673,17 @@ function SettingsPanel({ initial, onClose, onSaved, notify }: { initial: Config;
     } catch (error) { notify(error instanceof Error ? error.message : '保存失败', 'error') }
     finally { setBusy(false) }
   }
-  const tabs = [
-    ['general', <Settings />, '系统'], ['accounts', <Server />, '实例'], ['notify', <Bell />, '通知'], ['keys', <KeyRound />, 'API Key'], ['backup', <Archive />, '备份'], ['extensions', <Blocks />, '扩展'], ['logs', <FileClock />, '日志'], ['about', <Info />, '关于'],
-  ] as const
+  const tabs: Array<readonly [typeof tab, ReactElement, string]> = [
+    ['general', <Settings />, '系统'],
+    ['accounts', <Server />, '实例'],
+    ['notify', <Bell />, '通知'],
+    ['keys', <KeyRound />, 'API Key'],
+    ['backup', <Archive />, '备份'],
+    ['extensions', <Blocks />, '扩展'],
+    ...(ddnsEnabled ? [['ddns', <Globe2 />, 'DDNS'] as const] : []),
+    ['logs', <FileClock />, '日志'],
+    ['about', <Info />, '关于'],
+  ]
   return (
     <div className="modal-layer" role="dialog" aria-modal="true" aria-label="系统设置">
       <div className="modal-scrim" onClick={onClose} />
@@ -667,7 +696,18 @@ function SettingsPanel({ initial, onClose, onSaved, notify }: { initial: Config;
           {tab === 'notify' && <NotificationSettings config={config} onChange={setConfig} notify={notify} />}
           {tab === 'keys' && <APIKeySettings notify={notify} />}
           {tab === 'backup' && <BackupSettings config={config} onChange={setConfig} notify={notify} />}
-          {tab === 'extensions' && <ExtensionsSettings accounts={initial.accounts} notify={notify} />}
+          {tab === 'extensions' && (
+            <ExtensionsSettings
+              notify={notify}
+              onStatusChange={syncEnabledExtensions}
+              onOpenExtension={(id) => { if (id === 'ddns') setTab('ddns') }}
+            />
+          )}
+          {tab === 'ddns' && ddnsEnabled && (
+            <Suspense fallback={<div className="subtle-empty"><LoaderCircle className="spin" />加载 DDNS 模块</div>}>
+              <DDNSExtension accounts={initial.accounts} notify={notify} />
+            </Suspense>
+          )}
           {tab === 'logs' && <LogSettings notify={notify} />}
           {tab === 'about' && <AboutSettings notify={notify} />}
         </div>

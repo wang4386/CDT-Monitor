@@ -1,7 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
-import { Blocks, LoaderCircle, Power } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import { Blocks, LoaderCircle, Power, SlidersHorizontal } from 'lucide-react'
 import { api } from './api'
-import type { Account } from './types'
 import './extensions.css'
 
 type Notify = (message: string, tone?: 'success' | 'error' | 'info') => void
@@ -16,9 +15,15 @@ export type ExtensionStatus = {
   enabled: boolean
 }
 
-const DDNSExtension = lazy(() => import('./DDNSExtension'))
-
-export function ExtensionsSettings({ accounts, notify }: { accounts: Account[]; notify: Notify }) {
+export function ExtensionsSettings({
+  notify,
+  onStatusChange,
+  onOpenExtension,
+}: {
+  notify: Notify
+  onStatusChange?: (extensions: ExtensionStatus[]) => void
+  onOpenExtension?: (id: string) => void
+}) {
   const [extensions, setExtensions] = useState<ExtensionStatus[]>([])
   const [loading, setLoading] = useState(true)
   const [toggling, setToggling] = useState<string | null>(null)
@@ -27,13 +32,15 @@ export function ExtensionsSettings({ accounts, notify }: { accounts: Account[]; 
     setLoading(true)
     try {
       const res = await api<{ extensions: ExtensionStatus[] }>('/api/v1/extensions')
-      setExtensions(res.extensions || [])
+      const list = res.extensions || []
+      setExtensions(list)
+      onStatusChange?.(list)
     } catch (err) {
       notify(err instanceof Error ? err.message : '加载扩展列表失败', 'error')
     } finally {
       setLoading(false)
     }
-  }, [notify])
+  }, [notify, onStatusChange])
 
   useEffect(() => {
     void load()
@@ -53,8 +60,6 @@ export function ExtensionsSettings({ accounts, notify }: { accounts: Account[]; 
     }
   }
 
-  const ddnsEnabled = extensions.some((ext) => ext.id === 'ddns' && ext.enabled)
-
   return (
     <div className="settings-section">
       <div className="section-title-row">
@@ -67,7 +72,7 @@ export function ExtensionsSettings({ accounts, notify }: { accounts: Account[]; 
         </div>
       </div>
       <p className="inline-hint" style={{ marginBottom: 14 }}>
-        内置扩展默认处于停用状态，未启用时不会加载模块脚本，也不会执行任何后台轮询或对外网络请求。
+        内置扩展默认处于停用状态，未启用时不会加载模块脚本，也不会执行任何后台轮询或对外网络请求；启用后将在顶部出现对应的独立设置标签页。
       </p>
 
       {loading && extensions.length === 0 ? (
@@ -85,32 +90,31 @@ export function ExtensionsSettings({ accounts, notify }: { accounts: Account[]; 
                   </span>
                 </div>
                 <p className="ext-card__desc">{ext.description}</p>
-                {ext.permissions && ext.permissions.length > 0 && (
-                  <div className="ext-perms">
-                    {ext.permissions.map((perm) => (
-                      <span key={perm}>{perm}</span>
-                    ))}
-                  </div>
-                )}
               </div>
-              <button
-                type="button"
-                className={`button button--small ${ext.enabled ? 'button--secondary' : 'button--primary'}`}
-                onClick={() => void toggle(ext)}
-                disabled={toggling === ext.id}
-              >
-                {toggling === ext.id ? <LoaderCircle className="spin" /> : <Power />}
-                {ext.enabled ? '停用' : '启用'}
-              </button>
+              <div className="ext-card__actions">
+                {ext.enabled && onOpenExtension && (
+                  <button
+                    type="button"
+                    className="button button--secondary button--small"
+                    onClick={() => onOpenExtension(ext.id)}
+                  >
+                    <SlidersHorizontal />
+                    配置
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`button button--small ${ext.enabled ? 'button--secondary' : 'button--primary'}`}
+                  onClick={() => void toggle(ext)}
+                  disabled={toggling === ext.id}
+                >
+                  {toggling === ext.id ? <LoaderCircle className="spin" /> : <Power />}
+                  {ext.enabled ? '停用' : '启用'}
+                </button>
+              </div>
             </div>
           ))}
         </div>
-      )}
-
-      {ddnsEnabled && (
-        <Suspense fallback={<div className="subtle-empty" style={{ marginTop: 20 }}><LoaderCircle className="spin" />按需加载 DDNS 模块</div>}>
-          <DDNSExtension accounts={accounts} notify={notify} />
-        </Suspense>
       )}
     </div>
   )

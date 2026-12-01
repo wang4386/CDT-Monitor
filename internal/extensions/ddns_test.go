@@ -314,3 +314,105 @@ func TestDDNSValidationTargetResetAndUnverifiedIPv6(t *testing.T) {
 		t.Fatalf("expected cancelled sync and 0 writes on disable, got err=%v writes=%d", syncErr, writes)
 	}
 }
+
+func TestDDNSGlobalTokenAndPriorityFailover(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := t.Context()
+
+	if err := st.Setup(ctx, domain.Config{
+		AdminPassword:    "Strong-Password-42!",
+		TrafficThreshold: 95,
+		ShutdownMode:     "StopCharging",
+		ThresholdAction:  "stop_and_notify",
+		APIInterval:      600,
+		Timezone:         "Asia/Shanghai",
+		Accounts: []domain.Account{
+			{AccessKeyID: "LTAI-1", AccessKeySecret: "sec-1", RegionID: "cn-hongkong", InstanceID: "i-hk-1", MaxTraffic: 200, SiteType: "china", Remark: "Primary-HK"},
+			{AccessKeyID: "LTAI-2", AccessKeySecret: "sec-2", RegionID: "ap-southeast-1", InstanceID: "i-sg-2", MaxTraffic: 200, SiteType: "china", Remark: "Backup-SG"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	accts, _ := st.ListAccounts(ctx)
+	primaryID, backupID := accts[0].ID, accts[1].ID
+
+	// Primary starts Stopped, backup is Running.
+	_ = st.UpdateRuntimeWithIPs(ctx, primaryID, 5, domain.StatusStopped, "10.0.0.1", "", time.Now(), time.Now())
+	_ = st.UpdateRuntimeWithIPs(ctx, backupID, 5, domain.StatusRunning, "10.0.0.2", "", time.Now(), time.Now())
+
+	currentCF := map[string]any{}
+	cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer global-cf-secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			var list []any
+			if len(currentCF) > 0 {
+				list = append(list, currentCF)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": list})
+		case http.MethodPost, http.MethodPatch:
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			body["id"] = "cf-rec-failover"
+			currentCF = body
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": currentCF})
+		}
+	}))
+	defer cfSrv.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ddnsExt := NewDDNSExtension(st, logger, ddns.WithBaseURL(cfSrv.URL), ddns.WithHTTPClient(cfSrv.Client()))
+	mgr := NewManager(st, logger, ddnsExt)
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux, func(_ string, next http.Handler) http.Handler { return next })
+	_ = mgr.SetEnabled(ctx, "ddns", true)
+
+	// Set global token via HTTP config endpoint.
+	reqCfg := httptest.NewRequest(http.MethodPut, "/api/v1/extensions/ddns/config", strings.NewReader(`{"api_token":"global-cf-secret"}`))
+	recCfg := httptest.NewRecorder()
+	mux.ServeHTTP(recCfg, reqCfg)
+	if recCfg.Code != http.StatusOK {
+		t.Fatalf("save global ddns config failed: %d %s", recCfg.Code, recCfg.Body.String())
+	}
+
+	// Create record without per-record token, ordered [primaryID, backupID].
+	recID, err := st.SaveDDNSRecord(ctx, ddns.RecordConfig{
+		Name: "edge.example.com", ZoneID: "z-edge", RecordType: "A", TTL: 60,
+		AccountIDs: []int64{primaryID, backupID}, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Primary is Stopped -> fails over to Backup-SG and marks ActiveAccountID = backupID.
+	if _, err := ddnsExt.SyncRecordByID(ctx, recID); err != nil {
+		t.Fatalf("expected failover sync to succeed: %v", err)
+	}
+	if currentCF["content"] != "10.0.0.2" {
+		t.Fatalf("expected IP 10.0.0.2 on backup failover, got %#v", currentCF["content"])
+	}
+	recs, _ := st.ListDDNSRecords(ctx, false)
+	if recs[0].ActiveAccountID != backupID || recs[0].LastIP != "10.0.0.2" {
+		t.Fatalf("expected active_account_id=%d last_ip=10.0.0.2, got %+v", backupID, recs[0])
+	}
+
+	// 2. Primary recovers to Running -> automatically switches back to Primary-HK!
+	_ = st.UpdateRuntimeWithIPs(ctx, primaryID, 5, domain.StatusRunning, "10.0.0.1", "", time.Now(), time.Now())
+	if _, err := ddnsExt.SyncRecordByID(ctx, recID); err != nil {
+		t.Fatalf("expected failback sync to succeed: %v", err)
+	}
+	if currentCF["content"] != "10.0.0.1" {
+		t.Fatalf("expected failback IP 10.0.0.1, got %#v", currentCF["content"])
+	}
+	recs, _ = st.ListDDNSRecords(ctx, false)
+	if recs[0].ActiveAccountID != primaryID || recs[0].LastIP != "10.0.0.1" {
+		t.Fatalf("expected failback active_account_id=%d last_ip=10.0.0.1, got %+v", primaryID, recs[0])
+	}
+}

@@ -28,6 +28,8 @@ type RecordConfig struct {
 	TTL             int       `json:"ttl"`
 	ProbePort       int       `json:"probe_port"`
 	AccountID       int64     `json:"account_id"`
+	AccountIDs      []int64   `json:"account_ids,omitempty"`
+	ActiveAccountID int64     `json:"active_account_id,omitempty"`
 	Enabled         bool      `json:"enabled"`
 	LastIP          string    `json:"last_ip,omitempty"`
 	LastSyncAt      time.Time `json:"last_sync_at,omitempty"`

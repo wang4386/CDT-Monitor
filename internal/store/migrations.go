@@ -167,6 +167,8 @@ CREATE TABLE IF NOT EXISTS ddns_records (
     ttl INTEGER NOT NULL DEFAULT 60,
     probe_port INTEGER NOT NULL DEFAULT 0,
     account_id INTEGER NOT NULL DEFAULT 0,
+    account_ids TEXT NOT NULL DEFAULT '',
+    active_account_id INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     last_ip TEXT NOT NULL DEFAULT '',
     last_sync_at INTEGER NOT NULL DEFAULT 0,
@@ -198,6 +200,14 @@ func (s *Store) Migrate(ctx context.Context) error {
 		{"schedule_mode", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := s.ensureColumn(ctx, "accounts", col.name, col.definition); err != nil {
+			return err
+		}
+	}
+	for _, col := range []struct{ name, definition string }{
+		{"account_ids", "TEXT NOT NULL DEFAULT ''"},
+		{"active_account_id", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := s.ensureColumn(ctx, "ddns_records", col.name, col.definition); err != nil {
 			return err
 		}
 	}

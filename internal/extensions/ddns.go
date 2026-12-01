@@ -109,11 +109,46 @@ func (e *DDNSExtension) RegisterRoutes(mux *http.ServeMux, require func(scope st
 		}))
 	}
 
+	mux.Handle("GET /api/v1/extensions/ddns/config", guard(e.getConfig))
+	mux.Handle("PUT /api/v1/extensions/ddns/config", guard(e.saveConfig))
 	mux.Handle("GET /api/v1/extensions/ddns/records", guard(e.listRecords))
 	mux.Handle("POST /api/v1/extensions/ddns/records", guard(e.saveRecord))
 	mux.Handle("PUT /api/v1/extensions/ddns/records/{id}", guard(e.saveRecord))
 	mux.Handle("DELETE /api/v1/extensions/ddns/records/{id}", guard(e.deleteRecord))
 	mux.Handle("POST /api/v1/extensions/ddns/records/{id}/sync", guard(e.syncRecord))
+}
+
+func (e *DDNSExtension) getConfig(w http.ResponseWriter, r *http.Request) {
+	configured, err := e.store.HasDefaultDDNSToken(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "get_ddns_config_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"default_token_configured": configured})
+}
+
+func (e *DDNSExtension) saveConfig(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		APIToken string `json:"api_token"`
+		Clear    bool   `json:"clear"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	token := strings.TrimSpace(req.APIToken)
+	if !req.Clear && token == "" {
+		writeError(w, http.StatusBadRequest, "missing_token", "Cloudflare API Token 不能为空")
+		return
+	}
+	if req.Clear {
+		token = ""
+	}
+	if err := e.store.SetDefaultDDNSToken(r.Context(), token); err != nil {
+		writeError(w, http.StatusInternalServerError, "save_ddns_config_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"default_token_configured": !req.Clear})
 }
 
 func (e *DDNSExtension) listRecords(w http.ResponseWriter, r *http.Request) {
@@ -317,45 +352,52 @@ func (e *DDNSExtension) syncRecordLocked(ctx context.Context, recordID int64, re
 		return false, nil
 	}
 
+	token := strings.TrimSpace(rec.APIToken)
+	if token == "" {
+		defToken, tErr := e.store.GetDefaultDDNSToken(ctx)
+		if tErr != nil {
+			_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, tErr.Error())
+			return false, tErr
+		}
+		token = strings.TrimSpace(defToken)
+	}
+	if token == "" {
+		err := errors.New("未配置 Cloudflare API Token")
+		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, err.Error())
+		return false, err
+	}
+
 	cfg, err := e.store.GetConfig(ctx)
 	if err != nil {
 		return false, err
 	}
-	acc, ok := findAccount(cfg.Accounts, rec.AccountID)
-	if !ok {
-		err := fmt.Errorf("关联实例 #%d 不存在", rec.AccountID)
-		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
-		return false, err
+
+	candidates := rec.AccountIDs
+	if len(candidates) == 0 && rec.AccountID > 0 {
+		candidates = []int64{rec.AccountID}
 	}
-	if acc.InstanceStatus != domain.StatusRunning {
-		err := fmt.Errorf("实例 #%d 当前状态为 %s，需 Running 才能同步 DNS", rec.AccountID, acc.InstanceStatus)
-		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
+	if len(candidates) == 0 {
+		err := errors.New("未绑定任何目标实例")
+		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, err.Error())
 		return false, err
 	}
 
-	var ip string
-	if rec.RecordType == "AAAA" {
-		verified, vErr := e.store.IsAccountIPv6Verified(ctx, rec.AccountID)
-		if vErr != nil || !verified {
-			err := fmt.Errorf("实例 #%d IPv6 地址尚未确认（或最近查询失败），跳过 AAAA 同步", rec.AccountID)
-			_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
-			return false, err
+	var chosen domain.Account
+	var chosenIP string
+	var reasons []string
+	for _, candID := range candidates {
+		acc, ip, candErr := e.resolveHealthyCandidate(ctx, cfg.Accounts, rec, candID)
+		if candErr == nil {
+			chosen = acc
+			chosenIP = ip
+			break
 		}
-		ip = strings.TrimSpace(acc.PublicIPv6)
-	} else {
-		ip = strings.TrimSpace(acc.PublicIP)
+		reasons = append(reasons, candErr.Error())
 	}
-	if ip == "" {
-		err := fmt.Errorf("实例 #%d 暂无 %s 公网地址", rec.AccountID, rec.RecordType)
-		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
-		return false, err
-	}
-	if rec.ProbePort > 0 {
-		if err := ddns.ProbeTCP(ctx, ip, rec.ProbePort, 3*time.Second); err != nil {
-			wrapErr := fmt.Errorf("TCP 探活 %s:%d 失败: %w", ip, rec.ProbePort, err)
-			_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, wrapErr.Error())
-			return false, wrapErr
-		}
+	if chosenIP == "" {
+		combinedErr := fmt.Errorf("所有编排实例均不可用: %s", strings.Join(reasons, "; "))
+		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, combinedErr.Error())
+		return false, combinedErr
 	}
 
 	// Re-check extension enablement and cancellation right before calling Cloudflare API.
@@ -366,16 +408,45 @@ func (e *DDNSExtension) syncRecordLocked(ctx context.Context, recordID int64, re
 		return false, ErrExtensionDisabled
 	}
 
-	changed, err := e.client.SyncRecord(ctx, rec.APIToken, rec.ZoneID, rec.Name, rec.RecordType, ip, rec.TTL, rec.Proxied)
+	changed, err := e.client.SyncRecord(ctx, token, rec.ZoneID, rec.Name, rec.RecordType, chosenIP, rec.TTL, rec.Proxied)
 	if err != nil {
-		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.LastIP, err.Error())
+		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, err.Error())
 		return false, err
 	}
-	_ = e.store.UpdateDDNSStatus(ctx, rec.ID, ip, "")
+	_ = e.store.UpdateDDNSStatus(ctx, rec.ID, chosen.ID, chosenIP, "")
 	if changed {
-		_ = e.store.AddLog(ctx, "info", fmt.Sprintf("[扩展:DDNS] %s (%s) -> %s", rec.Name, rec.RecordType, ip))
+		_ = e.store.AddLog(ctx, "info", fmt.Sprintf("[扩展:DDNS] %s (%s) -> %s (实例 #%d)", rec.Name, rec.RecordType, chosenIP, chosen.ID))
 	}
 	return changed, nil
+}
+
+func (e *DDNSExtension) resolveHealthyCandidate(ctx context.Context, accounts []domain.Account, rec *ddns.RecordConfig, accountID int64) (domain.Account, string, error) {
+	acc, ok := findAccount(accounts, accountID)
+	if !ok {
+		return domain.Account{}, "", fmt.Errorf("#%d 不存在", accountID)
+	}
+	if acc.InstanceStatus != domain.StatusRunning {
+		return domain.Account{}, "", fmt.Errorf("#%d %s", accountID, acc.InstanceStatus)
+	}
+	var ip string
+	if rec.RecordType == "AAAA" {
+		verified, vErr := e.store.IsAccountIPv6Verified(ctx, accountID)
+		if vErr != nil || !verified {
+			return domain.Account{}, "", fmt.Errorf("#%d IPv6 未确认", accountID)
+		}
+		ip = strings.TrimSpace(acc.PublicIPv6)
+	} else {
+		ip = strings.TrimSpace(acc.PublicIP)
+	}
+	if ip == "" {
+		return domain.Account{}, "", fmt.Errorf("#%d 暂无 %s 公网地址", accountID, rec.RecordType)
+	}
+	if rec.ProbePort > 0 {
+		if err := ddns.ProbeTCP(ctx, ip, rec.ProbePort, 3*time.Second); err != nil {
+			return domain.Account{}, "", fmt.Errorf("#%d 探活 %s:%d 失败", accountID, ip, rec.ProbePort)
+		}
+	}
+	return acc, ip, nil
 }
 
 func findAccount(accounts []domain.Account, id int64) (domain.Account, bool) {
