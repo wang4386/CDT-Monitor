@@ -693,7 +693,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
     ['keys', <KeyRound />, 'API Key'],
     ['backup', <Archive />, '备份'],
     ['extensions', <Blocks />, '扩展'],
-    ...(ddnsEnabled ? [['ddns', <Globe2 />, 'DDNS'] as const] : []),
+    ...(ddnsEnabled ? [['ddns', <Waypoints />, 'DDNS'] as const] : []),
     ['logs', <FileClock />, '日志'],
     ['about', <Info />, '关于'],
   ]

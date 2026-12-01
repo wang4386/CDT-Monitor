@@ -95,9 +95,10 @@ func (e *DDNSExtension) deleteAccount(w http.ResponseWriter, r *http.Request) {
 // tested before it is saved.
 func (e *DDNSExtension) testAccount(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		AccountID   int64             `json:"account_id"`
-		Provider    string            `json:"provider"`
-		Credentials map[string]string `json:"credentials"`
+		AccountID            int64             `json:"account_id"`
+		Provider             string            `json:"provider"`
+		Credentials          map[string]string `json:"credentials"`
+		UseStoredGlobalToken bool              `json:"use_stored_global_token"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -105,6 +106,19 @@ func (e *DDNSExtension) testAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	providerID := strings.TrimSpace(req.Provider)
 	creds := map[string]string{}
+	if req.UseStoredGlobalToken {
+		stored, tErr := e.store.GetDefaultDDNSToken(r.Context())
+		if tErr != nil {
+			writeError(w, http.StatusBadRequest, "test_ddns_account_failed", tErr.Error())
+			return
+		}
+		if stored == "" {
+			writeError(w, http.StatusBadRequest, "test_ddns_account_failed", "尚未配置全局 Cloudflare 密钥")
+			return
+		}
+		providerID = "cloudflare"
+		creds["api_token"] = stored
+	}
 	if req.AccountID > 0 {
 		acct, err := e.store.GetProviderAccount(r.Context(), req.AccountID, true)
 		if err != nil {

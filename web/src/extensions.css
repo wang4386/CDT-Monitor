@@ -248,7 +248,7 @@
   display: inline-flex;
   gap: 2px;
   padding: 3px;
-  margin-bottom: 12px;
+  margin-bottom: 0;
   border-radius: 10px;
   background: var(--surface-muted);
 }
@@ -367,4 +367,35 @@
   color: var(--blue);
   text-decoration: underline;
   text-underline-offset: 3px;
+}
+
+/* DDNS header toolbar: subtabs left, actions right; wraps neatly on mobile. */
+.ext-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.ext-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.ext-actions .button {
+  flex: none;
+}
+
+/* Global token input matches the small buttons beside it (40px). */
+.ext-config-card__form .input-shell {
+  min-height: 40px;
+  border-radius: 10px;
+}
+
+.ext-config-card__form .input-shell input {
+  height: 38px;
+  font-size: 13px;
 }

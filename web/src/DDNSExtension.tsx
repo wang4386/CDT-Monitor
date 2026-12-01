@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useState } from 'react'
-import { ArrowDown, ArrowUp, Edit2, Globe2, KeyRound, LoaderCircle, Plus, RefreshCw, Shield, ShieldCheck, Trash2, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Edit2, Waypoints, KeyRound, LoaderCircle, Plus, RefreshCw, Shield, ShieldCheck, Trash2, X } from 'lucide-react'
 import { api } from './api'
 import { ElegantSelect, Field, Segmented, SelectField, ToggleRow } from './controls'
 import type { Account } from './types'
@@ -150,6 +150,17 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
     }
   }
 
+  const testGlobalToken = async () => {
+    const typed = defaultTokenInput.trim()
+    if (!typed && !defaultTokenConfigured) {
+      notify('请先输入或保存全局 Cloudflare Token', 'error')
+      return
+    }
+    await testCredentials('global', typed
+      ? { provider: 'cloudflare', credentials: { api_token: typed } }
+      : { use_stored_global_token: true })
+  }
+
   const clearGlobalToken = async () => {
     setSavingConfig(true)
     try {
@@ -292,7 +303,7 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
     setEditingAccount({ ...acct, credentials: {} })
   }
 
-  const testCredentials = async (key: string, payload: { account_id?: number; provider?: string; credentials?: Record<string, string> }) => {
+  const testCredentials = async (key: string, payload: { account_id?: number; provider?: string; credentials?: Record<string, string>; use_stored_global_token?: boolean }) => {
     setTestingKey(key)
     setAccountTest(null)
     try {
@@ -362,13 +373,20 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
     <div className="settings-section">
       <div className="section-title-row">
         <div className="section-title">
-          <span><Globe2 /></span>
+          <span><Waypoints /></span>
           <div>
             <p>DDNS</p>
             <h3>动态域名与实例编排</h3>
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+      </div>
+
+      <div className="ext-toolbar">
+        <div className="ext-subtabs" role="tablist" aria-label="DDNS 设置分类">
+          <button type="button" role="tab" aria-selected={subtab === 'records'} className={subtab === 'records' ? 'active' : ''} onClick={() => setSubtab('records')}>编排</button>
+          <button type="button" role="tab" aria-selected={subtab === 'accounts'} className={subtab === 'accounts' ? 'active' : ''} onClick={() => setSubtab('accounts')}>账号</button>
+        </div>
+        <div className="ext-actions">
           <button type="button" className="button button--secondary button--small" onClick={() => void load()} disabled={loading}>
             {loading ? <LoaderCircle className="spin" /> : <RefreshCw />}刷新
           </button>
@@ -382,11 +400,6 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
             </button>
           )}
         </div>
-      </div>
-
-      <div className="ext-subtabs" role="tablist" aria-label="DDNS 设置分类">
-        <button type="button" role="tab" aria-selected={subtab === 'records'} className={subtab === 'records' ? 'active' : ''} onClick={() => setSubtab('records')}>编排</button>
-        <button type="button" role="tab" aria-selected={subtab === 'accounts'} className={subtab === 'accounts' ? 'active' : ''} onClick={() => setSubtab('accounts')}>账号</button>
       </div>
 
       {subtab === 'records' && (
@@ -521,7 +534,7 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
                 {editingProvider === 'cloudflare' && (
                   <ToggleRow title="启用 Cloudflare 代理（橙云，TTL 自动设 Auto）" icon={<Shield />} checked={editing.proxied} onChange={(checked) => setEditing({ ...editing, proxied: checked, ttl: checked ? 1 : (editing.ttl === 1 ? 60 : editing.ttl) })} />
                 )}
-                <ToggleRow title="启用自动同步" icon={<Globe2 />} checked={editing.enabled} onChange={(checked) => setEditing({ ...editing, enabled: checked })} />
+                <ToggleRow title="启用自动同步" icon={<Waypoints />} checked={editing.enabled} onChange={(checked) => setEditing({ ...editing, enabled: checked })} />
               </div>
               <div className="ext-ddns-form__actions">
                 <button type="button" className="button button--secondary button--small" onClick={() => setEditing(null)}>取消</button>
@@ -606,6 +619,9 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
                 />
               </Field>
               <div className="ext-config-card__btns">
+                <button type="button" className="button button--secondary button--small" onClick={() => void testGlobalToken()} disabled={testingKey === 'global'}>
+                  {testingKey === 'global' ? <LoaderCircle className="spin" /> : <ShieldCheck />}校验
+                </button>
                 <button type="button" className="button button--primary button--small" onClick={() => void saveGlobalToken()} disabled={savingConfig}>
                   {savingConfig ? <LoaderCircle className="spin" /> : null}保存密钥
                 </button>
@@ -616,6 +632,11 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
                 )}
               </div>
             </div>
+            {accountTest?.key === 'global' && (
+              <p className={`ext-test-result ${accountTest.ok ? 'ext-test-result--ok' : 'ext-test-result--err'}`}>
+                {accountTest.ok ? <ShieldCheck /> : <X />}{accountTest.message}
+              </p>
+            )}
           </section>
 
           {editingAccount && (
