@@ -18,22 +18,27 @@ import (
 const defaultCloudflareAPI = "https://api.cloudflare.com/client/v4"
 
 type RecordConfig struct {
-	ID              int64     `json:"id"`
-	Name            string    `json:"name"`
-	ZoneID          string    `json:"zone_id"`
-	APIToken        string    `json:"api_token,omitempty"`
-	TokenConfigured bool      `json:"token_configured"`
-	RecordType      string    `json:"record_type"` // "A" or "AAAA"
-	Proxied         bool      `json:"proxied"`
-	TTL             int       `json:"ttl"`
-	ProbePort       int       `json:"probe_port"`
-	AccountID       int64     `json:"account_id"`
-	AccountIDs      []int64   `json:"account_ids,omitempty"`
-	ActiveAccountID int64     `json:"active_account_id,omitempty"`
-	Enabled         bool      `json:"enabled"`
-	LastIP          string    `json:"last_ip,omitempty"`
-	LastSyncAt      time.Time `json:"last_sync_at,omitempty"`
-	LastError       string    `json:"last_error,omitempty"`
+	ID              int64  `json:"id"`
+	Name            string `json:"name"`
+	ZoneID          string `json:"zone_id"`
+	APIToken        string `json:"api_token,omitempty"`
+	TokenConfigured bool   `json:"token_configured"`
+	// ProviderAccountID references a ddns_provider_accounts row; 0 means the
+	// legacy Cloudflare path (record token or the global default token).
+	ProviderAccountID int64     `json:"provider_account_id"`
+	Provider          string    `json:"provider,omitempty"` // resolved from the account, display only
+	Color             string    `json:"color"`
+	RecordType        string    `json:"record_type"` // "A" or "AAAA"
+	Proxied           bool      `json:"proxied"`
+	TTL               int       `json:"ttl"`
+	ProbePort         int       `json:"probe_port"`
+	AccountID         int64     `json:"account_id"`
+	AccountIDs        []int64   `json:"account_ids,omitempty"`
+	ActiveAccountID   int64     `json:"active_account_id,omitempty"`
+	Enabled           bool      `json:"enabled"`
+	LastIP            string    `json:"last_ip,omitempty"`
+	LastSyncAt        time.Time `json:"last_sync_at,omitempty"`
+	LastError         string    `json:"last_error,omitempty"`
 }
 
 type CloudflareClient struct {
@@ -277,4 +282,110 @@ func ProbeTCP(ctx context.Context, ip string, port int, timeout time.Duration) e
 	}
 	_ = conn.Close()
 	return nil
+}
+
+// --- Provider interface implementation (account-backed records) ---
+
+type cfZone struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type cfZonesResponse struct {
+	Success    bool      `json:"success"`
+	Errors     []cfError `json:"errors"`
+	Result     []cfZone  `json:"result"`
+	ResultInfo struct {
+		TotalCount int `json:"total_count"`
+	} `json:"result_info"`
+}
+
+// ListZones returns zones visible to the token, optionally filtered by an
+// exact zone name. It also reports the total count for validation summaries.
+func (c *CloudflareClient) ListZones(ctx context.Context, token, name string) ([]cfZone, int, error) {
+	endpoint := fmt.Sprintf("%s/zones?per_page=50", c.baseURL)
+	if strings.TrimSpace(name) != "" {
+		endpoint += "&name=" + url.QueryEscape(strings.TrimSpace(name))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, 0, fmt.Errorf("cloudflare list zones failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var parsed cfZonesResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, 0, err
+	}
+	if !parsed.Success {
+		return nil, 0, formatCFErrors(parsed.Errors)
+	}
+	return parsed.Result, parsed.ResultInfo.TotalCount, nil
+}
+
+type cloudflareProvider struct {
+	client *CloudflareClient
+}
+
+func (p *cloudflareProvider) ID() string { return "cloudflare" }
+
+func (p *cloudflareProvider) token(creds map[string]string) (string, error) {
+	return requireCreds("cloudflare", creds, "api_token")
+}
+
+func (p *cloudflareProvider) Validate(ctx context.Context, creds map[string]string) (string, error) {
+	token, err := p.token(creds)
+	if err != nil {
+		return "", err
+	}
+	zones, total, err := p.client.ListZones(ctx, token, "")
+	if err != nil {
+		return "", err
+	}
+	names := make([]string, 0, len(zones))
+	for _, z := range zones {
+		names = append(names, z.Name)
+	}
+	return summarizeZones(names, total), nil
+}
+
+func (p *cloudflareProvider) ResolveZone(ctx context.Context, creds map[string]string, fqdn string) (Zone, error) {
+	token, err := p.token(creds)
+	if err != nil {
+		return Zone{}, err
+	}
+	for _, candidate := range zoneCandidates(fqdn) {
+		zones, _, err := p.client.ListZones(ctx, token, candidate)
+		if err != nil {
+			return Zone{}, err
+		}
+		for _, z := range zones {
+			if strings.EqualFold(z.Name, candidate) {
+				return Zone{ID: z.ID, Name: z.Name}, nil
+			}
+		}
+	}
+	return Zone{}, fmt.Errorf("Cloudflare 账号下未找到 %s 所属的 Zone", fqdn)
+}
+
+func (p *cloudflareProvider) SyncRecord(ctx context.Context, creds map[string]string, zone Zone, fqdn, recordType, ip string, ttl int, proxied bool) (bool, error) {
+	token, err := p.token(creds)
+	if err != nil {
+		return false, err
+	}
+	if zone.ID == "" {
+		return false, errors.New("Cloudflare Zone ID 为空")
+	}
+	return p.client.SyncRecord(ctx, token, zone.ID, fqdn, recordType, ip, ttl, proxied)
 }

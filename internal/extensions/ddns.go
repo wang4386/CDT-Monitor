@@ -20,6 +20,7 @@ import (
 type DDNSExtension struct {
 	store     *store.Store
 	client    *ddns.CloudflareClient
+	providers map[string]ddns.Provider
 	logger    *slog.Logger
 	isEnabled func(context.Context) bool
 	wrapCtx   func(context.Context) (context.Context, context.CancelFunc)
@@ -36,10 +37,11 @@ func NewDDNSExtension(st *store.Store, logger *slog.Logger, opts ...ddns.Option)
 		logger = slog.Default()
 	}
 	ext := &DDNSExtension{
-		store:    st,
-		client:   ddns.NewCloudflareClient(opts...),
-		logger:   logger,
-		recLocks: make(map[int64]chan struct{}),
+		store:     st,
+		client:    ddns.NewCloudflareClient(opts...),
+		providers: ddns.NewProviders(),
+		logger:    logger,
+		recLocks:  make(map[int64]chan struct{}),
 	}
 	ext.isEnabled = func(ctx context.Context) bool {
 		if ext.store == nil {
@@ -63,11 +65,11 @@ func (e *DDNSExtension) SetLifecycleContext(wrap func(context.Context) (context.
 func (e *DDNSExtension) Meta() Metadata {
 	return Metadata{
 		ID:          "ddns",
-		Name:        "Cloudflare DDNS",
-		Description: "根据 ECS 实例公网 IPv4 / IPv6 自动同步 Cloudflare DNS 解析记录（可选端口就绪探活）",
-		Version:     "1.0.0",
+		Name:        "DDNS",
+		Description: "根据 ECS 实例公网 IPv4 / IPv6 自动同步 DNS 解析记录（Cloudflare / DNSPod / 阿里云 / 华为云，可选端口就绪探活）",
+		Version:     "1.1.0",
 		Category:    "network",
-		Permissions: []string{"Cloudflare API (Zone:DNS:Edit)", "可选目标实例 TCP 端口探活"},
+		Permissions: []string{"所选 DNS 供应商 API（域名解析读写）", "可选目标实例 TCP 端口探活"},
 	}
 }
 
@@ -111,6 +113,13 @@ func (e *DDNSExtension) RegisterRoutes(mux *http.ServeMux, require func(scope st
 
 	mux.Handle("GET /api/v1/extensions/ddns/config", guard(e.getConfig))
 	mux.Handle("PUT /api/v1/extensions/ddns/config", guard(e.saveConfig))
+	mux.Handle("GET /api/v1/extensions/ddns/providers", guard(e.listProviders))
+	mux.Handle("GET /api/v1/extensions/ddns/accounts", guard(e.listAccounts))
+	mux.Handle("POST /api/v1/extensions/ddns/accounts", guard(e.saveAccount))
+	mux.Handle("PUT /api/v1/extensions/ddns/accounts/{id}", guard(e.saveAccount))
+	mux.Handle("DELETE /api/v1/extensions/ddns/accounts/{id}", guard(e.deleteAccount))
+	mux.Handle("POST /api/v1/extensions/ddns/accounts/test", guard(e.testAccount))
+	mux.Handle("GET /api/v1/extensions/ddns/membership", guard(e.membership))
 	mux.Handle("GET /api/v1/extensions/ddns/records", guard(e.listRecords))
 	mux.Handle("POST /api/v1/extensions/ddns/records", guard(e.saveRecord))
 	mux.Handle("PUT /api/v1/extensions/ddns/records/{id}", guard(e.saveRecord))
@@ -352,19 +361,25 @@ func (e *DDNSExtension) syncRecordLocked(ctx context.Context, recordID int64, re
 		return false, nil
 	}
 
-	token := strings.TrimSpace(rec.APIToken)
-	if token == "" {
-		defToken, tErr := e.store.GetDefaultDDNSToken(ctx)
-		if tErr != nil {
-			_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, tErr.Error())
-			return false, tErr
+	// Legacy records (no provider account) resolve a Cloudflare token from
+	// the record itself or the global default; account-backed records skip
+	// this entirely and authenticate through their provider account.
+	var token string
+	if rec.ProviderAccountID == 0 {
+		token = strings.TrimSpace(rec.APIToken)
+		if token == "" {
+			defToken, tErr := e.store.GetDefaultDDNSToken(ctx)
+			if tErr != nil {
+				_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, tErr.Error())
+				return false, tErr
+			}
+			token = strings.TrimSpace(defToken)
 		}
-		token = strings.TrimSpace(defToken)
-	}
-	if token == "" {
-		err := errors.New("未配置 Cloudflare API Token")
-		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, err.Error())
-		return false, err
+		if token == "" {
+			err := errors.New("未配置 Cloudflare API Token")
+			_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, err.Error())
+			return false, err
+		}
 	}
 
 	cfg, err := e.store.GetConfig(ctx)
@@ -408,7 +423,12 @@ func (e *DDNSExtension) syncRecordLocked(ctx context.Context, recordID int64, re
 		return false, ErrExtensionDisabled
 	}
 
-	changed, err := e.client.SyncRecord(ctx, token, rec.ZoneID, rec.Name, rec.RecordType, chosenIP, rec.TTL, rec.Proxied)
+	var changed bool
+	if rec.ProviderAccountID > 0 {
+		changed, err = e.syncViaProviderAccount(ctx, rec, chosenIP)
+	} else {
+		changed, err = e.client.SyncRecord(ctx, token, rec.ZoneID, rec.Name, rec.RecordType, chosenIP, rec.TTL, rec.Proxied)
+	}
 	if err != nil {
 		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, err.Error())
 		return false, err

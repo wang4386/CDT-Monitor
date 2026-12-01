@@ -177,6 +177,14 @@ CREATE TABLE IF NOT EXISTS ddns_records (
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_ddns_records_target ON ddns_records(LOWER(zone_id), LOWER(name), UPPER(record_type));
+CREATE TABLE IF NOT EXISTS ddns_provider_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    credentials TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
 `
 
 func (s *Store) Migrate(ctx context.Context) error {
@@ -206,10 +214,20 @@ func (s *Store) Migrate(ctx context.Context) error {
 	for _, col := range []struct{ name, definition string }{
 		{"account_ids", "TEXT NOT NULL DEFAULT ''"},
 		{"active_account_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"provider_account_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"color", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := s.ensureColumn(ctx, "ddns_records", col.name, col.definition); err != nil {
 			return err
 		}
+	}
+	// The uniqueness target gains provider_account_id so the same FQDN can be
+	// hosted on two different provider accounts (e.g. during a migration).
+	if _, err := s.db.ExecContext(ctx, `DROP INDEX IF EXISTS idx_ddns_records_target`); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_ddns_records_target ON ddns_records(LOWER(zone_id), LOWER(name), UPPER(record_type), provider_account_id)`); err != nil {
+		return err
 	}
 	if err := s.migrateLegacyStats(ctx); err != nil {
 		return err
