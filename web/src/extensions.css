@@ -255,3 +255,129 @@
     justify-content: flex-end;
   }
 }
+
+/* Phase A: secondary tabs inside the DDNS extension */
+.ext-subtabs {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  margin-bottom: 16px;
+  border-radius: 10px;
+  background: var(--surface-muted);
+}
+.ext-subtabs button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 6px 18px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background var(--duration-fast) ease, color var(--duration-fast) ease;
+}
+.ext-subtabs button.active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 3px rgba(16, 24, 40, 0.12);
+}
+
+.ext-record__dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.ext-color-picker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+}
+.ext-color-dot {
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  padding: 0;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.ext-color-dot.selected {
+  border-color: var(--ink);
+  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--ink);
+}
+.ext-color-dot--none {
+  background: var(--surface-muted);
+  position: relative;
+}
+.ext-color-dot--none::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 12px;
+  height: 2px;
+  background: var(--muted);
+  transform: translate(-50%, -50%) rotate(-45deg);
+}
+
+.ext-test-result {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+.ext-test-result svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+}
+.ext-test-result--ok { color: var(--green); }
+.ext-test-result--err { color: var(--red, #dc2626); }
+
+/* Dashboard card marker (rendered only while the DDNS extension is enabled) */
+.account-ddns-button {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: none !important;
+  outline: 0;
+  transform: none !important;
+  filter: none;
+  transition: color var(--duration-fast) ease;
+}
+.account-ddns-button i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+.account-ddns-button:hover, .account-ddns-button:active, .account-ddns-button:focus {
+  color: var(--ink);
+  background: transparent;
+  box-shadow: none !important;
+  outline: 0;
+  transform: none !important;
+}
+.account-ddns-button:focus-visible {
+  color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
