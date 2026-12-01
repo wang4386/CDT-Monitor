@@ -399,3 +399,20 @@
   height: 38px;
   font-size: 13px;
 }
+
+/* Mobile: keep the DDNS toolbar on one line — refresh collapses to an
+   icon-only button and paddings tighten. */
+@media (max-width: 640px) {
+  .ext-actions .button {
+    min-height: 36px;
+    padding: 0 10px;
+  }
+
+  .ext-actions__label {
+    display: none;
+  }
+
+  .ext-subtabs button {
+    padding: 5px 12px;
+  }
+}

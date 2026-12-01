@@ -388,7 +388,7 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
         </div>
         <div className="ext-actions">
           <button type="button" className="button button--secondary button--small" onClick={() => void load()} disabled={loading}>
-            {loading ? <LoaderCircle className="spin" /> : <RefreshCw />}刷新
+            {loading ? <LoaderCircle className="spin" /> : <RefreshCw />}<span className="ext-actions__label">刷新</span>
           </button>
           {subtab === 'records' ? (
             <button type="button" className="button button--primary button--small" onClick={openCreate} disabled={savedAccounts.length === 0}>
