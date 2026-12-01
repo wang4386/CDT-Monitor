@@ -106,7 +106,7 @@ func decodeDDNSAccountIDs(raw string, fallback int64) []int64 {
 
 func (s *Store) ListDDNSRecords(ctx context.Context, includeSecret bool) ([]ddns.RecordConfig, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT d.id, d.name, d.zone_id, d.api_token, d.record_type, d.proxied, d.ttl, d.probe_port, d.account_id, d.account_ids, d.active_account_id, d.enabled, d.last_ip, d.last_sync_at, d.last_error, d.provider_account_id, d.color, COALESCE(pa.provider, '')
+		SELECT d.id, d.name, d.zone_id, d.api_token, d.record_type, d.proxied, d.ttl, d.probe_port, d.account_id, d.account_ids, d.active_account_id, d.enabled, d.last_ip, d.last_sync_at, d.last_error, d.provider_account_id, d.color, COALESCE(pa.provider, ''), d.strategy, d.balance_threshold_gb, d.exhaust_percent
 		FROM ddns_records d LEFT JOIN ddns_provider_accounts pa ON pa.id = d.provider_account_id ORDER BY d.id ASC
 	`)
 	if err != nil {
@@ -120,7 +120,7 @@ func (s *Store) ListDDNSRecords(ctx context.Context, includeSecret bool) ([]ddns
 		var encToken, accountIDsRaw string
 		var proxied, enabled int
 		var syncAt int64
-		if err := rows.Scan(&r.ID, &r.Name, &r.ZoneID, &encToken, &r.RecordType, &proxied, &r.TTL, &r.ProbePort, &r.AccountID, &accountIDsRaw, &r.ActiveAccountID, &enabled, &r.LastIP, &syncAt, &r.LastError, &r.ProviderAccountID, &r.Color, &r.Provider); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.ZoneID, &encToken, &r.RecordType, &proxied, &r.TTL, &r.ProbePort, &r.AccountID, &accountIDsRaw, &r.ActiveAccountID, &enabled, &r.LastIP, &syncAt, &r.LastError, &r.ProviderAccountID, &r.Color, &r.Provider, &r.Strategy, &r.BalanceThresholdGB, &r.ExhaustPercent); err != nil {
 			return nil, err
 		}
 		r.Proxied = proxied == 1
@@ -155,6 +155,25 @@ func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int6
 	rec.Color = strings.TrimSpace(rec.Color)
 	if rec.Color != "" && !validDDNSColor(rec.Color) {
 		return 0, errors.New("颜色必须是 #RRGGBB 格式")
+	}
+	switch rec.Strategy {
+	case "", "priority":
+		rec.Strategy = "priority"
+	case "balance", "exhaust":
+	default:
+		return 0, fmt.Errorf("不支持的切换策略: %s", rec.Strategy)
+	}
+	if rec.BalanceThresholdGB <= 0 {
+		rec.BalanceThresholdGB = 10
+	}
+	if rec.BalanceThresholdGB > 100000 {
+		return 0, errors.New("差值阈值需在 0–100000 GB 之间")
+	}
+	if rec.ExhaustPercent <= 0 {
+		rec.ExhaustPercent = 95
+	}
+	if rec.ExhaustPercent < 50 || rec.ExhaustPercent > 100 {
+		return 0, errors.New("耗尽百分比需在 50–100 之间")
 	}
 	if rec.Name == "" {
 		return 0, errors.New("域名不能为空")
@@ -221,10 +240,12 @@ func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int6
 		var oldName, oldZone, oldType, oldAcctIDs string
 		var oldAcctID, oldProviderAccountID int64
 		var hasToken int
+		var oldStrategy string
+		var oldBalance, oldExhaust float64
 		err := s.db.QueryRowContext(ctx,
-			`SELECT name, zone_id, record_type, account_id, account_ids, api_token != '', provider_account_id FROM ddns_records WHERE id=?`,
+			`SELECT name, zone_id, record_type, account_id, account_ids, api_token != '', provider_account_id, strategy, balance_threshold_gb, exhaust_percent FROM ddns_records WHERE id=?`,
 			rec.ID,
-		).Scan(&oldName, &oldZone, &oldType, &oldAcctID, &oldAcctIDs, &hasToken, &oldProviderAccountID)
+		).Scan(&oldName, &oldZone, &oldType, &oldAcctID, &oldAcctIDs, &hasToken, &oldProviderAccountID, &oldStrategy, &oldBalance, &oldExhaust)
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, fmt.Errorf("DDNS 记录 #%d 不存在", rec.ID)
 		}
@@ -247,6 +268,9 @@ func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int6
 			!strings.EqualFold(oldType, rec.RecordType) ||
 			oldAcctID != rec.AccountID ||
 			oldProviderAccountID != rec.ProviderAccountID ||
+			oldStrategy != rec.Strategy ||
+			oldBalance != rec.BalanceThresholdGB ||
+			oldExhaust != rec.ExhaustPercent ||
 			string(oldBytes) != accountIDsJSON
 
 		var res sql.Result
@@ -255,16 +279,16 @@ func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int6
 			if targetChanged {
 				res, err = s.db.ExecContext(ctx, `
 					UPDATE ddns_records
-					SET name=?, zone_id=?, record_type=?, proxied=?, ttl=?, probe_port=?, account_id=?, account_ids=?, provider_account_id=?, color=?, active_account_id=0, enabled=?,
+					SET name=?, zone_id=?, record_type=?, proxied=?, ttl=?, probe_port=?, account_id=?, account_ids=?, provider_account_id=?, color=?, strategy=?, balance_threshold_gb=?, exhaust_percent=?, active_account_id=0, enabled=?,
 					    last_ip='', last_sync_at=0, last_error='', updated_at=unixepoch()
 					WHERE id=?
-				`, rec.Name, rec.ZoneID, rec.RecordType, boolInt(rec.Proxied), rec.TTL, rec.ProbePort, rec.AccountID, accountIDsJSON, rec.ProviderAccountID, rec.Color, boolInt(rec.Enabled), rec.ID)
+				`, rec.Name, rec.ZoneID, rec.RecordType, boolInt(rec.Proxied), rec.TTL, rec.ProbePort, rec.AccountID, accountIDsJSON, rec.ProviderAccountID, rec.Color, rec.Strategy, rec.BalanceThresholdGB, rec.ExhaustPercent, boolInt(rec.Enabled), rec.ID)
 			} else {
 				res, err = s.db.ExecContext(ctx, `
 					UPDATE ddns_records
-					SET name=?, zone_id=?, record_type=?, proxied=?, ttl=?, probe_port=?, account_id=?, account_ids=?, provider_account_id=?, color=?, enabled=?, updated_at=unixepoch()
+					SET name=?, zone_id=?, record_type=?, proxied=?, ttl=?, probe_port=?, account_id=?, account_ids=?, provider_account_id=?, color=?, strategy=?, balance_threshold_gb=?, exhaust_percent=?, enabled=?, updated_at=unixepoch()
 					WHERE id=?
-				`, rec.Name, rec.ZoneID, rec.RecordType, boolInt(rec.Proxied), rec.TTL, rec.ProbePort, rec.AccountID, accountIDsJSON, rec.ProviderAccountID, rec.Color, boolInt(rec.Enabled), rec.ID)
+				`, rec.Name, rec.ZoneID, rec.RecordType, boolInt(rec.Proxied), rec.TTL, rec.ProbePort, rec.AccountID, accountIDsJSON, rec.ProviderAccountID, rec.Color, rec.Strategy, rec.BalanceThresholdGB, rec.ExhaustPercent, boolInt(rec.Enabled), rec.ID)
 			}
 		} else {
 			encToken, encErr := s.Encrypt(token)
@@ -274,16 +298,16 @@ func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int6
 			if targetChanged {
 				res, err = s.db.ExecContext(ctx, `
 					UPDATE ddns_records
-					SET name=?, zone_id=?, api_token=?, record_type=?, proxied=?, ttl=?, probe_port=?, account_id=?, account_ids=?, active_account_id=0, enabled=?,
+					SET name=?, zone_id=?, api_token=?, record_type=?, proxied=?, ttl=?, probe_port=?, account_id=?, account_ids=?, provider_account_id=?, color=?, strategy=?, balance_threshold_gb=?, exhaust_percent=?, active_account_id=0, enabled=?,
 					    last_ip='', last_sync_at=0, last_error='', updated_at=unixepoch()
 					WHERE id=?
-				`, rec.Name, rec.ZoneID, encToken, rec.RecordType, boolInt(rec.Proxied), rec.TTL, rec.ProbePort, rec.AccountID, accountIDsJSON, rec.ProviderAccountID, rec.Color, boolInt(rec.Enabled), rec.ID)
+				`, rec.Name, rec.ZoneID, encToken, rec.RecordType, boolInt(rec.Proxied), rec.TTL, rec.ProbePort, rec.AccountID, accountIDsJSON, rec.ProviderAccountID, rec.Color, rec.Strategy, rec.BalanceThresholdGB, rec.ExhaustPercent, boolInt(rec.Enabled), rec.ID)
 			} else {
 				res, err = s.db.ExecContext(ctx, `
 					UPDATE ddns_records
-					SET name=?, zone_id=?, api_token=?, record_type=?, proxied=?, ttl=?, probe_port=?, account_id=?, account_ids=?, enabled=?, updated_at=unixepoch()
+					SET name=?, zone_id=?, api_token=?, record_type=?, proxied=?, ttl=?, probe_port=?, account_id=?, account_ids=?, provider_account_id=?, color=?, strategy=?, balance_threshold_gb=?, exhaust_percent=?, enabled=?, updated_at=unixepoch()
 					WHERE id=?
-				`, rec.Name, rec.ZoneID, encToken, rec.RecordType, boolInt(rec.Proxied), rec.TTL, rec.ProbePort, rec.AccountID, accountIDsJSON, rec.ProviderAccountID, rec.Color, boolInt(rec.Enabled), rec.ID)
+				`, rec.Name, rec.ZoneID, encToken, rec.RecordType, boolInt(rec.Proxied), rec.TTL, rec.ProbePort, rec.AccountID, accountIDsJSON, rec.ProviderAccountID, rec.Color, rec.Strategy, rec.BalanceThresholdGB, rec.ExhaustPercent, boolInt(rec.Enabled), rec.ID)
 			}
 		}
 		if err != nil {
@@ -317,9 +341,9 @@ func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int6
 		}
 	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO ddns_records(name, zone_id, api_token, record_type, proxied, ttl, probe_port, account_id, account_ids, enabled, provider_account_id, color)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, rec.Name, rec.ZoneID, encToken, rec.RecordType, boolInt(rec.Proxied), rec.TTL, rec.ProbePort, rec.AccountID, accountIDsJSON, boolInt(rec.Enabled), rec.ProviderAccountID, rec.Color)
+		INSERT INTO ddns_records(name, zone_id, api_token, record_type, proxied, ttl, probe_port, account_id, account_ids, enabled, provider_account_id, color, strategy, balance_threshold_gb, exhaust_percent)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, rec.Name, rec.ZoneID, encToken, rec.RecordType, boolInt(rec.Proxied), rec.TTL, rec.ProbePort, rec.AccountID, accountIDsJSON, boolInt(rec.Enabled), rec.ProviderAccountID, rec.Color, rec.Strategy, rec.BalanceThresholdGB, rec.ExhaustPercent)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			return 0, errors.New("同一 Zone、域名和记录类型已存在 DDNS 配置")

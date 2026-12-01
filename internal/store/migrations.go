@@ -216,6 +216,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		{"active_account_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"provider_account_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"color", "TEXT NOT NULL DEFAULT ''"},
+		{"strategy", "TEXT NOT NULL DEFAULT 'priority'"},
+		{"balance_threshold_gb", "REAL NOT NULL DEFAULT 10"},
+		{"exhaust_percent", "REAL NOT NULL DEFAULT 95"},
 	} {
 		if err := s.ensureColumn(ctx, "ddns_records", col.name, col.definition); err != nil {
 			return err

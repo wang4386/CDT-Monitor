@@ -397,23 +397,50 @@ func (e *DDNSExtension) syncRecordLocked(ctx context.Context, recordID int64, re
 		return false, err
 	}
 
-	var chosen domain.Account
-	var chosenIP string
-	var reasons []string
-	for _, candID := range candidates {
-		acc, ip, candErr := e.resolveHealthyCandidate(ctx, cfg.Accounts, rec, candID)
-		if candErr == nil {
-			chosen = acc
-			chosenIP = ip
-			break
+	// Gather every member's state, then let the record's strategy decide.
+	// Schedule linkage: members outside their advanced-schedule window are
+	// filtered out, and a member about to be stopped yields early.
+	loc := time.Local
+	if cfg.Timezone != "" {
+		if l, lErr := time.LoadLocation(cfg.Timezone); lErr == nil {
+			loc = l
 		}
-		reasons = append(reasons, candErr.Error())
 	}
-	if chosenIP == "" {
+	now := time.Now().In(loc)
+	infos := make([]candidateInfo, 0, len(candidates))
+	accountsByID := make(map[int64]domain.Account, len(candidates))
+	for _, candID := range candidates {
+		info := candidateInfo{ID: candID, InWindow: true}
+		acc, ip, candErr := e.resolveHealthyCandidate(ctx, cfg.Accounts, rec, candID)
+		if candErr != nil {
+			info.Reason = candErr.Error()
+		} else {
+			info.Healthy = true
+			info.IP = ip
+			info.UsedGB = acc.TrafficUsed
+			info.MaxGB = acc.MaxTraffic
+			info.InWindow, info.StopSoon = scheduleWindow(acc.StartCron, acc.StopCron, now)
+			accountsByID[candID] = acc
+		}
+		infos = append(infos, info)
+	}
+	choice := chooseCandidate(rec, infos)
+	if choice.Index < 0 {
+		reasons := make([]string, 0, len(infos))
+		for _, info := range infos {
+			switch {
+			case !info.Healthy:
+				reasons = append(reasons, info.Reason)
+			case !info.InWindow:
+				reasons = append(reasons, fmt.Sprintf("#%d 不在编排时段内", info.ID))
+			}
+		}
 		combinedErr := fmt.Errorf("所有编排实例均不可用: %s", strings.Join(reasons, "; "))
 		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, combinedErr.Error())
 		return false, combinedErr
 	}
+	chosen := accountsByID[infos[choice.Index].ID]
+	chosenIP := infos[choice.Index].IP
 
 	// Re-check extension enablement and cancellation right before calling Cloudflare API.
 	if err := ctx.Err(); err != nil {
@@ -435,7 +462,11 @@ func (e *DDNSExtension) syncRecordLocked(ctx context.Context, recordID int64, re
 	}
 	_ = e.store.UpdateDDNSStatus(ctx, rec.ID, chosen.ID, chosenIP, "")
 	if changed {
-		_ = e.store.AddLog(ctx, "info", fmt.Sprintf("[扩展:DDNS] %s (%s) -> %s (实例 #%d)", rec.Name, rec.RecordType, chosenIP, chosen.ID))
+		msg := fmt.Sprintf("[扩展:DDNS] %s (%s) -> %s (实例 #%d)", rec.Name, rec.RecordType, chosenIP, chosen.ID)
+		if chosen.ID != rec.ActiveAccountID && choice.Reason != "" && (rec.Strategy != "priority" || strings.HasPrefix(choice.Reason, "编排联动")) {
+			msg += "：" + choice.Reason
+		}
+		_ = e.store.AddLog(ctx, "info", msg)
 	}
 	return changed, nil
 }

@@ -25,20 +25,23 @@ type RecordConfig struct {
 	TokenConfigured bool   `json:"token_configured"`
 	// ProviderAccountID references a ddns_provider_accounts row; 0 means the
 	// legacy Cloudflare path (record token or the global default token).
-	ProviderAccountID int64     `json:"provider_account_id"`
-	Provider          string    `json:"provider,omitempty"` // resolved from the account, display only
-	Color             string    `json:"color"`
-	RecordType        string    `json:"record_type"` // "A" or "AAAA"
-	Proxied           bool      `json:"proxied"`
-	TTL               int       `json:"ttl"`
-	ProbePort         int       `json:"probe_port"`
-	AccountID         int64     `json:"account_id"`
-	AccountIDs        []int64   `json:"account_ids,omitempty"`
-	ActiveAccountID   int64     `json:"active_account_id,omitempty"`
-	Enabled           bool      `json:"enabled"`
-	LastIP            string    `json:"last_ip,omitempty"`
-	LastSyncAt        time.Time `json:"last_sync_at,omitempty"`
-	LastError         string    `json:"last_error,omitempty"`
+	ProviderAccountID  int64     `json:"provider_account_id"`
+	Provider           string    `json:"provider,omitempty"` // resolved from the account, display only
+	Color              string    `json:"color"`
+	Strategy           string    `json:"strategy"`
+	BalanceThresholdGB float64   `json:"balance_threshold_gb"`
+	ExhaustPercent     float64   `json:"exhaust_percent"`
+	RecordType         string    `json:"record_type"` // "A" or "AAAA"
+	Proxied            bool      `json:"proxied"`
+	TTL                int       `json:"ttl"`
+	ProbePort          int       `json:"probe_port"`
+	AccountID          int64     `json:"account_id"`
+	AccountIDs         []int64   `json:"account_ids,omitempty"`
+	ActiveAccountID    int64     `json:"active_account_id,omitempty"`
+	Enabled            bool      `json:"enabled"`
+	LastIP             string    `json:"last_ip,omitempty"`
+	LastSyncAt         time.Time `json:"last_sync_at,omitempty"`
+	LastError          string    `json:"last_error,omitempty"`
 }
 
 type CloudflareClient struct {
