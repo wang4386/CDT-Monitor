@@ -6,7 +6,7 @@ import type { ReactElement, ReactNode } from 'react'
 export function Field({ label, children }: { label: string; children: ReactNode }) {
   const id = useId()
   const linked = Children.map(children, (child) => {
-    if (!isValidElement(child) || !['input', 'textarea'].includes(String(child.type))) return child
+    if (!isValidElement(child) || !['input', 'textarea', 'select'].includes(String(child.type))) return child
     const element = child as ReactElement<{ id?: string }>
     return cloneElement(element, { id: element.props.id || id })
   })

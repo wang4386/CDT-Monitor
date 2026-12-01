@@ -106,6 +106,7 @@ func main() {
 
 	go backupcloud.New(st, logger, version).Run(ctx)
 	api := httpapi.New(st, eng, web.FS(), logger, httpapi.BuildInfo{Version: version, Commit: commit, BuiltAt: builtAt})
+	go api.Extensions().Run(ctx)
 	api.SetRestartFunc(func() {
 		time.Sleep(500 * time.Millisecond)
 		stop()

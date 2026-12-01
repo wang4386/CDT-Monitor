@@ -23,6 +23,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/engine"
+	"github.com/wang4386/CDT-Monitor/internal/extensions"
 	"github.com/wang4386/CDT-Monitor/internal/scheduler"
 	"github.com/wang4386/CDT-Monitor/internal/security"
 	"github.com/wang4386/CDT-Monitor/internal/store"
@@ -48,6 +49,7 @@ type Server struct {
 	limits       map[string]*rateWindow
 	passkeys     map[string]passkeySession
 	backupTokens map[string]time.Time
+	extensions   *extensions.Manager
 	restartFunc  func()
 	build        BuildInfo
 }
@@ -77,7 +79,8 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	if len(build) > 0 {
 		info = build[0]
 	}
-	s := &Server{store: st, engine: eng, assets: assets, logger: logger, limits: make(map[string]*rateWindow), passkeys: make(map[string]passkeySession), backupTokens: make(map[string]time.Time), build: info}
+	extMgr := extensions.NewManager(st, logger, extensions.NewDDNSExtension(st, logger))
+	s := &Server{store: st, engine: eng, assets: assets, logger: logger, limits: make(map[string]*rateWindow), passkeys: make(map[string]passkeySession), backupTokens: make(map[string]time.Time), extensions: extMgr, build: info}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
@@ -122,6 +125,7 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	mux.Handle("POST /api/v1/api-keys", s.require("admin", http.HandlerFunc(s.createAPIKey)))
 	mux.Handle("DELETE /api/v1/api-keys/{id}", s.require("admin", http.HandlerFunc(s.revokeAPIKey)))
 	mux.HandleFunc("GET /monitor.php", s.legacyMonitor)
+	s.extensions.RegisterRoutes(mux, s.require)
 	mux.Handle("/", s.staticHandler())
 	s.handler = s.securityHeaders(s.recover(mux))
 	return s
@@ -131,6 +135,8 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 // backup import flow. main supplies it; without it the restart endpoint
 // reports that a manual restart is required.
 func (s *Server) SetRestartFunc(fn func()) { s.restartFunc = fn }
+
+func (s *Server) Extensions() *extensions.Manager { return s.extensions }
 
 func (s *Server) Handler() http.Handler { return s.handler }
 

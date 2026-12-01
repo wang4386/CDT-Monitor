@@ -2,7 +2,7 @@ import { Children, cloneElement, isValidElement, lazy, Suspense, useCallback, us
 import type { CSSProperties, ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import {
-	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, CalendarClock, Check, ChevronDown, ChevronRight, CircleDollarSign,
+	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, Blocks, CalendarClock, Check, ChevronDown, ChevronRight, CircleDollarSign,
 	  Clock3, Cloud, Copy, Database, ExternalLink, Eye, EyeOff, FileClock, FileText, Fingerprint, Gauge,
 	  Globe2, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin,
   Mail, Menu, Play, Plus, Power, RefreshCw, Save, Search, Server, Settings, ShieldCheck,
@@ -12,6 +12,7 @@ import { APIError, api, fetchLatestReleaseFromGitHub, waitForJob } from './api'
 import TimePicker from './TimePicker'
 import { ThemeMenu } from './Appearance'
 import { BackupSettings } from './BackupSettings'
+import { ExtensionsSettings } from './ExtensionsSettings'
 import { decodeCreationOptions, decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
 import { Field, Segmented, ToggleRow } from './controls'
 import {
@@ -632,7 +633,7 @@ function InstanceSettingsModal({
 }
 
 function SettingsPanel({ initial, onClose, onSaved, notify }: { initial: Config; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
-  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'logs' | 'about'>('general')
+  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'extensions' | 'logs' | 'about'>('general')
   const [config, setConfig] = useState<Config>(() => structuredClone(initial))
   const [busy, setBusy] = useState(false)
   const save = async () => {
@@ -652,7 +653,7 @@ function SettingsPanel({ initial, onClose, onSaved, notify }: { initial: Config;
     finally { setBusy(false) }
   }
   const tabs = [
-    ['general', <Settings />, '系统'], ['accounts', <Server />, '实例'], ['notify', <Bell />, '通知'], ['keys', <KeyRound />, 'API Key'], ['backup', <Archive />, '备份'], ['logs', <FileClock />, '日志'], ['about', <Info />, '关于'],
+    ['general', <Settings />, '系统'], ['accounts', <Server />, '实例'], ['notify', <Bell />, '通知'], ['keys', <KeyRound />, 'API Key'], ['backup', <Archive />, '备份'], ['extensions', <Blocks />, '扩展'], ['logs', <FileClock />, '日志'], ['about', <Info />, '关于'],
   ] as const
   return (
     <div className="modal-layer" role="dialog" aria-modal="true" aria-label="系统设置">
@@ -666,6 +667,7 @@ function SettingsPanel({ initial, onClose, onSaved, notify }: { initial: Config;
           {tab === 'notify' && <NotificationSettings config={config} onChange={setConfig} notify={notify} />}
           {tab === 'keys' && <APIKeySettings notify={notify} />}
           {tab === 'backup' && <BackupSettings config={config} onChange={setConfig} notify={notify} />}
+          {tab === 'extensions' && <ExtensionsSettings accounts={initial.accounts} notify={notify} />}
           {tab === 'logs' && <LogSettings notify={notify} />}
           {tab === 'about' && <AboutSettings notify={notify} />}
         </div>

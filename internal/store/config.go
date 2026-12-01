@@ -320,13 +320,14 @@ func nullBoolInt(value *bool) any {
 }
 
 func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain.Account) error {
-	activeRows, err := tx.QueryContext(ctx, `SELECT id, access_key_id, region_id, instance_id, public_ip, public_ipv6, ip_updated_at, access_key_secret FROM accounts WHERE deleted_at=0`)
+	activeRows, err := tx.QueryContext(ctx, `SELECT id, access_key_id, region_id, instance_id, public_ip, public_ipv6, ip_updated_at, ipv6_verified, access_key_secret FROM accounts WHERE deleted_at=0`)
 	if err != nil {
 		return err
 	}
 	type existing struct {
 		id, key, region, instance, publicIP, publicIPv6 string
 		ipUpdatedAt                                     int64
+		ipv6Verified                                    int
 		secret                                          string
 	}
 	byID := map[int64]existing{}
@@ -335,7 +336,7 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 	for activeRows.Next() {
 		var id int64
 		var row existing
-		if err = activeRows.Scan(&id, &row.key, &row.region, &row.instance, &row.publicIP, &row.publicIPv6, &row.ipUpdatedAt, &row.secret); err != nil {
+		if err = activeRows.Scan(&id, &row.key, &row.region, &row.instance, &row.publicIP, &row.publicIPv6, &row.ipUpdatedAt, &row.ipv6Verified, &row.secret); err != nil {
 			activeRows.Close()
 			return err
 		}
@@ -404,14 +405,12 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 		}
 		if found {
 			id, _ := strconv.ParseInt(row.id, 10, 64)
-			publicIP, publicIPv6, ipUpdatedAt := row.publicIP, row.publicIPv6, row.ipUpdatedAt
+			publicIP, publicIPv6, ipUpdatedAt, ipv6Verified := row.publicIP, row.publicIPv6, row.ipUpdatedAt, row.ipv6Verified
 			if row.region != account.RegionID || row.instance != account.InstanceID {
-				publicIP, publicIPv6, ipUpdatedAt = "", "", 0
-			} else if !account.PublicIPUpdatedAt.IsZero() {
-				publicIP, publicIPv6, ipUpdatedAt = account.PublicIP, account.PublicIPv6, account.PublicIPUpdatedAt.Unix()
+				publicIP, publicIPv6, ipUpdatedAt, ipv6Verified = "", "", 0, 0
 			}
-			_, err = tx.ExecContext(ctx, `UPDATE accounts SET access_key_id=?, access_key_secret=?, region_id=?, instance_id=?, public_ip=?, public_ipv6=?, ip_updated_at=?, max_traffic=?, schedule_enabled=?, schedule_mode=?, start_time=?, stop_time=?, remark=?, site_type=?, keep_alive=?, shutdown_mode=?, daily_report=?, daily_report_time=?, start_cron=?, stop_cron=?, deleted_at=0 WHERE id=?`,
-				account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, publicIP, publicIPv6, ipUpdatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, id)
+			_, err = tx.ExecContext(ctx, `UPDATE accounts SET access_key_id=?, access_key_secret=?, region_id=?, instance_id=?, public_ip=?, public_ipv6=?, ip_updated_at=?, ipv6_verified=?, max_traffic=?, schedule_enabled=?, schedule_mode=?, start_time=?, stop_time=?, remark=?, site_type=?, keep_alive=?, shutdown_mode=?, daily_report=?, daily_report_time=?, start_cron=?, stop_cron=?, deleted_at=0 WHERE id=?`,
+				account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, publicIP, publicIPv6, ipUpdatedAt, ipv6Verified, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, id)
 			if err != nil {
 				return err
 			}
