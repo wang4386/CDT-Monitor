@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom'
 import {
 	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, Blocks, CalendarClock, Check, ChevronDown, ChevronRight, CircleDollarSign,
 	  Clock3, Cloud, Copy, Database, ExternalLink, Eye, EyeOff, FileClock, FileText, Fingerprint, Gauge,
-	  Globe2, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin,
+	  Globe2, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin, Waypoints,
   Mail, Menu, Play, Plus, Power, RefreshCw, Save, Search, Server, Settings, ShieldCheck,
   Trash2, UserCog, Webhook, X, Zap,
 } from 'lucide-react'
@@ -14,7 +14,7 @@ import { ThemeMenu } from './Appearance'
 import { BackupSettings } from './BackupSettings'
 import { ExtensionsSettings, type ExtensionStatus } from './ExtensionsSettings'
 import { decodeCreationOptions, decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
-import { Field, Segmented, ToggleRow } from './controls'
+import { ElegantSelect, Field, Segmented, SelectField, ToggleRow, type SelectOption } from './controls'
 import {
   APIKeyRecord, Account, AccountSummary, Config, History, Job, LogEntry, PasskeyRecord,
   StatusResponse, SystemInfo, defaultConfig, emptyAccount,
@@ -23,8 +23,6 @@ import {
 type Phase = 'loading' | 'setup' | 'login' | 'dashboard' | 'fatal'
 type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string }
 type PasskeyCeremony = { session_id: string; public_key: { publicKey: Record<string, unknown> } }
-type SelectOption = { value: string; label: string; meta?: string }
-type SelectPosition = { left: number; top: number; width: number; maxHeight: number; placement: 'up' | 'down' }
 
 const HistoryChart = lazy(() => import('./HistoryChart'))
 const DDNSExtension = lazy(() => import('./DDNSExtension'))
@@ -445,7 +443,7 @@ function AccountCard({ account, busy, keepAlive, billingEnabled, onAction, onCon
     <article className={`glass-card account-card ${account.over_threshold ? 'account-card--alert' : ''}`}>
 	      <header className="account-card__header">
         <div className={`status-icon ${statusTone}`}><Server size={20} /></div>
-	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><i style={{ background: ddnsEntry.color || '#64748b' }} /><Globe2 size={13} />DDNS</button>}</div></div>
+	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><i style={{ background: ddnsEntry.color || '#64748b' }} /><Waypoints size={13} />DDNS</button>}</div></div>
         <div className="account-card__side">
           <div className={`status-pill ${statusTone}`}><i />{statusLabel(account.instance_status)}</div>
           {billingEnabled && <div className="account-billing" aria-label="账单与余额"><div><span>本月费用</span><b>{account.monthly_cost === undefined ? '待同步' : `${currency}${account.monthly_cost.toFixed(2)}`}</b></div><div><span>账户余额</span><b>{account.balance === undefined ? '待同步' : `${currency}${account.balance.toFixed(2)}`}</b></div><small className={account.billing_error ? 'billing-error' : ''}>{account.billing_error || (hasBilling ? '已同步' : '待同步')}</small></div>}
@@ -1167,141 +1165,6 @@ function StepDots({ current }: { current: number }) { return <div className="ste
 function Metric({ icon, label, value, suffix, tone = 'neutral' }: { icon: React.ReactNode; label: string; value: string; suffix: string; tone?: string }) { return <article className={`metric metric--${tone}`}><span className="metric-icon">{icon}</span><div><label>{label}</label><strong>{value}<small>{suffix}</small></strong></div></article> }
 function SectionTitle({ icon, title, subtitle }: { icon: React.ReactNode; title: string; subtitle: string }) { return <div className="section-title"><span>{icon}</span><div><p>{subtitle}</p><h3>{title}</h3></div></div> }
 
-function SelectField({ label, value, options, onChange, searchable = false, searchPlaceholder = '搜索选项' }: { label: string; value: string; options: SelectOption[]; onChange: (value: string) => void; searchable?: boolean; searchPlaceholder?: string }) {
-  const id = useId()
-  return <div className="field"><label htmlFor={id}>{label}</label><ElegantSelect id={id} value={value} options={options} onChange={onChange} searchable={searchable} searchPlaceholder={searchPlaceholder} /></div>
-}
-
-function ElegantSelect({ id, value, options, onChange, searchable, searchPlaceholder }: { id: string; value: string; options: SelectOption[]; onChange: (value: string) => void; searchable: boolean; searchPlaceholder: string }) {
-  const listId = `${id}-listbox`
-  const rootRef = useRef<HTMLDivElement>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
-  const searchRef = useRef<HTMLInputElement>(null)
-  const [open, setOpen] = useState(false)
-  const [query, setQuery] = useState('')
-  const [activeIndex, setActiveIndex] = useState(0)
-  const [position, setPosition] = useState<SelectPosition | null>(null)
-  const selected = options.find((option) => option.value === value)
-  const normalizedQuery = query.trim().toLocaleLowerCase('zh-CN')
-  const filteredOptions = searchable && normalizedQuery
-    ? options.filter((option) => `${option.label} ${option.meta || ''} ${option.value}`.toLocaleLowerCase('zh-CN').includes(normalizedQuery))
-    : options
-  const activeOptionId = open && filteredOptions[activeIndex] ? `${listId}-option-${activeIndex}` : undefined
-
-  const updatePosition = useCallback(() => {
-    const root = rootRef.current
-    if (!root) return
-    const rect = root.getBoundingClientRect()
-    const isMobile = window.matchMedia('(max-width: 640px)').matches
-    const viewport = window.visualViewport
-    const visibleTop = viewport?.offsetTop ?? 0
-    const visibleBottom = Math.min(window.innerHeight, visibleTop + (viewport?.height ?? window.innerHeight))
-    const modal = root.closest('.modal-layer')
-    const footer = modal?.querySelector<HTMLElement>('.settings-footer, .instance-settings-modal > footer')
-    const footerTop = footer?.getBoundingClientRect().top ?? visibleBottom
-    const menuBottom = Math.min(visibleBottom - 12, footerTop - (isMobile ? 8 : 0))
-    const availableBelow = Math.max(0, menuBottom - rect.bottom - 8)
-    const availableAbove = Math.max(0, rect.top - visibleTop - 12)
-    const visibleLeft = viewport?.offsetLeft ?? 0
-    const visibleRight = Math.min(window.innerWidth, visibleLeft + (viewport?.width ?? window.innerWidth))
-    const menuWidth = isMobile ? Math.min(Math.max(rect.width, 160), visibleRight - visibleLeft - 24) : rect.width
-    const maxMenuHeight = isMobile ? 420 : 320
-    const estimatedHeight = Math.min(maxMenuHeight, filteredOptions.length * 52 + 16)
-    const placement = availableBelow >= estimatedHeight || availableBelow >= availableAbove ? 'down' : 'up'
-    const available = placement === 'down' ? availableBelow : availableAbove
-    const left = Math.min(Math.max(visibleLeft + 12, rect.left), Math.max(visibleLeft + 12, visibleRight - menuWidth - 12))
-    setPosition({
-      left,
-      top: placement === 'down' ? rect.bottom + 8 : rect.top - 8,
-      width: menuWidth,
-      maxHeight: Math.max(1, Math.min(maxMenuHeight, available - 8)),
-      placement,
-    })
-  }, [filteredOptions.length])
-
-  useLayoutEffect(() => {
-    if (!open) return
-    updatePosition()
-    window.addEventListener('resize', updatePosition)
-    window.addEventListener('scroll', updatePosition, true)
-    window.visualViewport?.addEventListener('resize', updatePosition)
-    window.visualViewport?.addEventListener('scroll', updatePosition)
-    return () => {
-      window.removeEventListener('resize', updatePosition)
-      window.removeEventListener('scroll', updatePosition, true)
-      window.visualViewport?.removeEventListener('resize', updatePosition)
-      window.visualViewport?.removeEventListener('scroll', updatePosition)
-    }
-  }, [open, updatePosition])
-
-  useEffect(() => {
-    if (!open) return
-    const handleOutside = (event: PointerEvent) => {
-      const target = event.target as Node
-      if (!rootRef.current?.contains(target) && !menuRef.current?.contains(target)) {
-        setOpen(false)
-        setQuery('')
-      }
-    }
-    document.addEventListener('pointerdown', handleOutside, true)
-    return () => document.removeEventListener('pointerdown', handleOutside, true)
-  }, [open])
-
-  useEffect(() => {
-    if (open && searchable) window.requestAnimationFrame(() => searchRef.current?.focus())
-  }, [open, searchable])
-
-  const openSelect = () => {
-    setQuery('')
-    setActiveIndex(Math.max(0, options.findIndex((option) => option.value === value)))
-    setOpen(true)
-  }
-  const closeSelect = (restoreFocus = false) => {
-    setOpen(false)
-    setQuery('')
-    if (restoreFocus) window.requestAnimationFrame(() => (rootRef.current?.querySelector('[role="combobox"]') as HTMLElement | null)?.focus())
-  }
-  const choose = (option: SelectOption) => {
-    onChange(option.value)
-    closeSelect(true)
-  }
-  const handleKeyDown = (event: React.KeyboardEvent) => {
-    if (!open && ['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(event.key)) {
-      event.preventDefault()
-      openSelect()
-      return
-    }
-    if (!open) return
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      closeSelect(true)
-    } else if (event.key === 'Tab') {
-      closeSelect()
-    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault()
-      if (filteredOptions.length) setActiveIndex((index) => (index + (event.key === 'ArrowDown' ? 1 : -1) + filteredOptions.length) % filteredOptions.length)
-    } else if (event.key === 'Enter' && filteredOptions[activeIndex]) {
-      event.preventDefault()
-      choose(filteredOptions[activeIndex])
-    }
-  }
-
-  const menu = position && (
-    <div ref={menuRef} id={listId} role="listbox" className={`select-popover select-popover--${position.placement}`} style={{ left: position.left, top: position.top, width: position.width, maxHeight: position.maxHeight }}>
-      {filteredOptions.length ? filteredOptions.map((option, index) => (
-        <button type="button" role="option" id={`${listId}-option-${index}`} aria-selected={option.value === value} className={`select-option ${index === activeIndex ? 'active' : ''}`} key={option.value} onMouseMove={() => setActiveIndex(index)} onClick={() => choose(option)}>
-          <span className="select-option__label">{option.label}</span>
-          <span className="select-option__aside">{option.meta && <code>{option.meta}</code>}{option.value === value && <Check aria-hidden="true" />}</span>
-        </button>
-      )) : <div className="select-empty"><Search aria-hidden="true" /><span>未找到匹配选项</span></div>}
-    </div>
-  )
-
-  return <div className={`select-control ${open ? 'open' : ''}`} ref={rootRef}>
-    {searchable && open ? <div className="select-search"><Search aria-hidden="true" /><input ref={searchRef} id={id} role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={listId} aria-activedescendant={activeOptionId} autoComplete="off" spellCheck={false} value={query} placeholder={searchPlaceholder} onChange={(event) => { setQuery(event.target.value); setActiveIndex(0) }} onKeyDown={handleKeyDown} /><ChevronDown className="select-chevron" aria-hidden="true" /></div> : <button id={id} type="button" role="combobox" aria-haspopup="listbox" aria-expanded={open} aria-controls={listId} aria-activedescendant={activeOptionId} className="select-trigger" onClick={() => open ? closeSelect() : openSelect()} onKeyDown={handleKeyDown}><span className="select-trigger__label">{selected?.label || value || '请选择'}</span>{selected?.meta && <code>{selected.meta}</code>}<ChevronDown className="select-chevron" aria-hidden="true" /></button>}
-    {open && menu && createPortal(menu, document.body)}
-  </div>
-}
 
 function PasswordField({ label, value, visible, onVisible, onChange, autoComplete }: { label: string; value: string; visible: boolean; onVisible: () => void; onChange: (value: string) => void; autoComplete: string }) { return <Field label={label}><LockKeyhole size={17} /><input type={visible ? 'text' : 'password'} value={value} onChange={(event) => onChange(event.target.value)} autoComplete={autoComplete} /><button type="button" className="input-action" onClick={onVisible} aria-label={visible ? '隐藏密码' : '显示密码'}>{visible ? <EyeOff /> : <Eye />}</button></Field> }
 function IconButton({ label, title, children, onClick, disabled, tone = 'default', className = '', ariaExpanded, ariaControls }: { label: string; title?: string; children: React.ReactNode; onClick: () => void; disabled?: boolean; tone?: string; className?: string; ariaExpanded?: boolean; ariaControls?: string }) { return <button className={`icon-button icon-button--${tone} ${className}`} aria-label={label} aria-expanded={ariaExpanded} aria-controls={ariaControls} title={title || label} onClick={onClick} disabled={disabled}>{children}</button> }

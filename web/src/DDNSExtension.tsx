@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useId, useState } from 'react'
 import { ArrowDown, ArrowUp, Edit2, Globe2, KeyRound, LoaderCircle, Plus, RefreshCw, Shield, ShieldCheck, Trash2, X } from 'lucide-react'
 import { api } from './api'
-import { Field, Segmented, ToggleRow } from './controls'
+import { ElegantSelect, Field, Segmented, SelectField, ToggleRow } from './controls'
 import type { Account } from './types'
 import './extensions.css'
 
@@ -16,6 +16,9 @@ export type DDNSRecord = {
   provider_account_id: number
   provider?: string
   color: string
+  strategy: string
+  balance_threshold_gb: number
+  exhaust_percent: number
   record_type: 'A' | 'AAAA'
   proxied: boolean
   ttl: number
@@ -49,6 +52,9 @@ const emptyRecordForm = (defaultAccountId: number): DDNSRecord => ({
   token_configured: false,
   provider_account_id: 0,
   color: '',
+  strategy: 'priority',
+  balance_threshold_gb: 10,
+  exhaust_percent: 95,
   record_type: 'A',
   proxied: false,
   ttl: 60,
@@ -78,6 +84,7 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
   const [syncingId, setSyncingId] = useState<number | null>(null)
   const [editing, setEditing] = useState<DDNSRecord | null>(null)
   const [candidateID, setCandidateID] = useState<number>(0)
+  const candidateSelectId = useId()
 
   const [defaultTokenConfigured, setDefaultTokenConfigured] = useState(false)
   const [defaultTokenInput, setDefaultTokenInput] = useState('')
@@ -397,15 +404,12 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
                 <Field label="域名 FQDN">
                   <input placeholder="hk.example.com" value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
                 </Field>
-                <div className="field">
-                  <label>DNS 账号</label>
-                  <select className="ext-select" value={editing.provider_account_id} onChange={(e) => setEditing({ ...editing, provider_account_id: Number(e.target.value) })}>
-                    <option value={0}>全局默认密钥（Cloudflare）</option>
-                    {dnsAccounts.map((a) => (
-                      <option key={a.id} value={a.id}>{a.name} · {providerName(a.provider)}</option>
-                    ))}
-                  </select>
-                </div>
+                <SelectField
+                  label="DNS 账号"
+                  value={String(editing.provider_account_id)}
+                  options={[{ value: '0', label: '全局默认密钥（Cloudflare）' }, ...dnsAccounts.map((a) => ({ value: String(a.id), label: `${a.name} · ${providerName(a.provider)}` }))]}
+                  onChange={(v) => setEditing({ ...editing, provider_account_id: Number(v) })}
+                />
                 {editing.provider_account_id === 0 ? (
                   <>
                     <Field label="Cloudflare Zone ID">
@@ -436,6 +440,26 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
                 <Field label="TCP 探活端口（0 关闭）">
                   <input type="number" min={0} max={65535} value={editing.probe_port} onChange={(e) => setEditing({ ...editing, probe_port: Math.max(0, Math.min(65535, Number(e.target.value) || 0)) })} />
                 </Field>
+                <SelectField
+                  label="切换策略"
+                  value={editing.strategy || 'priority'}
+                  options={[
+                    { value: 'priority', label: '优先级故障切换' },
+                    { value: 'balance', label: '流量差值均衡' },
+                    { value: 'exhaust', label: '额度耗尽接力' },
+                  ]}
+                  onChange={(v) => setEditing({ ...editing, strategy: v })}
+                />
+                {editing.strategy === 'balance' && (
+                  <Field label="差值阈值（GB）">
+                    <input type="number" min={1} max={100000} value={editing.balance_threshold_gb} onChange={(e) => setEditing({ ...editing, balance_threshold_gb: Math.max(1, Number(e.target.value) || 10) })} />
+                  </Field>
+                )}
+                {editing.strategy === 'exhaust' && (
+                  <Field label="耗尽阈值（用量 %）">
+                    <input type="number" min={50} max={100} value={editing.exhaust_percent} onChange={(e) => setEditing({ ...editing, exhaust_percent: Math.min(100, Math.max(50, Number(e.target.value) || 95)) })} />
+                  </Field>
+                )}
                 <div className="field">
                   <label>标识颜色（区分不同记录）</label>
                   <div className="ext-color-picker">
@@ -450,7 +474,11 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
               <div className="ext-priority-box">
                 <div className="ext-priority-box__head">
                   <strong>实例优先级编排（主 → 备自动切换）</strong>
-                  <span className="inline-hint">按顺序检查实例是否 Running（若填探活端口需 TCP 可达），自动将域名指向最靠前的健康实例，主节点恢复后自动切回。</span>
+                  <span className="inline-hint">{editing.strategy === 'balance'
+                    ? '候选按优先级排列；当前成员与用量最低成员的当月用量差超过阈值时，自动切换到用量最低的健康成员。成员的定时启停时段会自动避让。'
+                    : editing.strategy === 'exhaust'
+                      ? '当前成员当月用量达到耗尽阈值后，按优先级由下一位健康成员接力；全部接近耗尽时回退首位。成员的定时启停时段会自动避让。'
+                      : '按顺序检查实例是否 Running（若填探活端口需 TCP 可达），自动将域名指向最靠前的健康实例，主节点恢复后自动切回。成员的定时启停时段会自动避让。'}</span>
                 </div>
                 <div className="ext-priority-list">
                   {(editing.account_ids || []).length === 0 ? (
@@ -479,11 +507,9 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
                 </div>
                 {availableCandidates.length > 0 && (
                   <div className="ext-priority-add">
-                    <select className="ext-select ext-priority-add__select" value={candidateID || availableCandidates[0].id} onChange={(e) => setCandidateID(Number(e.target.value))}>
-                      {availableCandidates.map((a) => (
-                        <option key={a.id} value={a.id}>{accountLabel(a.id)}</option>
-                      ))}
-                    </select>
+                    <div className="ext-priority-add__select">
+                      <ElegantSelect id={candidateSelectId} value={String(candidateID || availableCandidates[0].id)} options={availableCandidates.map((a) => ({ value: String(a.id), label: accountLabel(a.id) }))} onChange={(v) => setCandidateID(Number(v))} searchable={false} searchPlaceholder="" />
+                    </div>
                     <button type="button" className="button button--secondary button--small" onClick={addCandidate}>
                       <Plus />添加实例
                     </button>
@@ -529,6 +555,7 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
                       </div>
                       <div className="ext-record__meta">
                         编排：{chain.map(accountShortLabel).join(' → ')} · TTL：{rec.ttl === 1 ? '自动' : `${rec.ttl}s`}
+                        {rec.strategy === 'balance' ? ` · 差值均衡（阈值 ${rec.balance_threshold_gb} GB）` : rec.strategy === 'exhaust' ? ` · 耗尽接力（${rec.exhaust_percent}%）` : ''}
                         {rec.probe_port > 0 ? ` · 探活 TCP:${rec.probe_port}` : ''}
                         {rec.last_ip ? ` · 当前解析：${rec.last_ip}` : ''}
                       </div>
@@ -597,18 +624,18 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
                 <Field label="账号名称">
                   <input placeholder="如：主域名 DNSPod" value={editingAccount.name} onChange={(e) => setEditingAccount({ ...editingAccount, name: e.target.value })} />
                 </Field>
-                <div className="field">
-                  <label>供应商</label>
-                  {editingAccount.id > 0 ? (
+                {editingAccount.id > 0 ? (
+                  <Field label="供应商">
                     <input value={providerName(editingAccount.provider)} disabled />
-                  ) : (
-                    <select className="ext-select" value={editingAccount.provider} onChange={(e) => setEditingAccount({ ...editingAccount, provider: e.target.value, credentials: {} })}>
-                      {providers.map((p) => (
-                        <option key={p.id} value={p.id}>{p.name}</option>
-                      ))}
-                    </select>
-                  )}
-                </div>
+                  </Field>
+                ) : (
+                  <SelectField
+                    label="供应商"
+                    value={editingAccount.provider}
+                    options={providers.map((p) => ({ value: p.id, label: p.name }))}
+                    onChange={(v) => setEditingAccount({ ...editingAccount, provider: v, credentials: {} })}
+                  />
+                )}
                 {(editingMeta?.fields || []).map((f) => {
                   const configured = Boolean(editingAccount.credentials_configured?.[f.key])
                   return (
