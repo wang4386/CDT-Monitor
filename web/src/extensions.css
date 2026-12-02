@@ -130,7 +130,12 @@
   background: var(--surface);
   box-shadow: inset 0 0 0 1px var(--line);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+}
+
+.ext-priority-box > * {
+  min-width: 0;
 }
 
 .ext-priority-box__head {
@@ -142,10 +147,12 @@
 
 .ext-priority-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
 
 .ext-priority-item {
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -180,7 +187,7 @@
 
 .ext-priority-add__select {
   flex: 1;
-  min-width: 220px;
+  min-width: min(220px, 100%);
 }
 
 .ext-records {
