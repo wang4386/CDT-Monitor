@@ -305,12 +305,21 @@ func bssEndpoint(siteType string) bssConfig {
 	return bssConfig{region: "cn-hangzhou", host: "business.aliyuncs.com"}
 }
 
+type rpcResponseError struct {
+	error
+	code    string
+	retried bool
+}
+
 func (c *Client) call(ctx context.Context, accessKeyID, secret, region, host, version, action string, extras map[string]string) (map[string]any, error) {
 	var last error
 	for attempt := 0; attempt < 3; attempt++ {
 		result, retry, err := c.callOnce(ctx, accessKeyID, secret, region, host, version, action, extras)
 		if err == nil {
 			return result, nil
+		}
+		if responseErr, ok := err.(*rpcResponseError); ok {
+			responseErr.retried = attempt > 0
 		}
 		last = err
 		if !retry || attempt == 2 {
@@ -363,13 +372,20 @@ func (c *Client) callOnce(ctx context.Context, accessKeyID, secret, region, host
 	if err = json.Unmarshal(body, &result); err != nil {
 		return nil, resp.StatusCode >= 500, fmt.Errorf("aliyun %s invalid response: %w", action, err)
 	}
+	code := stringValue(result["Code"])
 	if resp.StatusCode >= 400 {
 		message := compactMessage(result, body)
-		return nil, resp.StatusCode >= 500 || resp.StatusCode == 429 || isRetryableTimestampError(stringValue(result["Code"]), message), fmt.Errorf("aliyun %s http %d: %s", action, resp.StatusCode, message)
+		return nil, resp.StatusCode >= 500 || resp.StatusCode == 429 || isRetryableTimestampError(code, message), &rpcResponseError{
+			error: fmt.Errorf("aliyun %s http %d: %s", action, resp.StatusCode, message),
+			code:  code,
+		}
 	}
-	if code := stringValue(result["Code"]); code != "" && !isSuccessCode(code) {
+	if code != "" && !isSuccessCode(code) {
 		message := stringValue(result["Message"])
-		return nil, strings.Contains(strings.ToLower(code), "throttl") || isRetryableTimestampError(code, message), fmt.Errorf("aliyun %s %s: %s", action, code, message)
+		return nil, strings.Contains(strings.ToLower(code), "throttl") || isRetryableTimestampError(code, message), &rpcResponseError{
+			error: fmt.Errorf("aliyun %s %s: %s", action, code, message),
+			code:  code,
+		}
 	}
 	if action == "ListCdtInternetTraffic" && !hasTrafficDetails(result) {
 		return nil, true, errors.New("CDT response has no TrafficDetails")

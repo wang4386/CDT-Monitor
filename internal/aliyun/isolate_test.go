@@ -522,6 +522,70 @@ func TestIsolateSecurityGroupQuotaLimitFreesSlotAndPreservesAllOriginals(t *test
 	}
 }
 
+func TestIsolateFirstJoinPermissionDenial(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		firstCode  string
+		firstHTTP  int
+		wantDenied bool
+		wantLeaves int
+	}{
+		{name: "first join denied", wantDenied: true},
+		{name: "denial after uncertain response", firstCode: "InternalError", firstHTTP: http.StatusInternalServerError},
+		{name: "denial after freeing a slot", firstCode: "InstanceSecurityGroupLimitExceeded", firstHTTP: http.StatusBadRequest, wantLeaves: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var joins, leaves int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := r.ParseForm(); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				switch r.Form.Get("Action") {
+				case "DescribeInstances":
+					_, _ = io.WriteString(w, `{"Instances":{"Instance":[{"InstanceId":"i-test","VpcAttributes":{"VpcId":"vpc-1"},"SecurityGroupIds":{"SecurityGroupId":["sg-original","sg-other"]}}]}}`)
+				case "DescribeSecurityGroups":
+					_ = json.NewEncoder(w).Encode(map[string]any{"SecurityGroups": map[string]any{
+						"SecurityGroup": []map[string]string{{
+							"SecurityGroupId": "sg-iso", "SecurityGroupName": isolationSecurityGroupName,
+							"Description": isolationSecurityGroupDesc,
+						}},
+					}})
+				case "AuthorizeSecurityGroup", "AuthorizeSecurityGroupEgress":
+					_, _ = io.WriteString(w, `{"RequestId":"req-ok"}`)
+				case "JoinSecurityGroup":
+					joins++
+					if joins == 1 && tt.firstCode != "" {
+						w.WriteHeader(tt.firstHTTP)
+						_ = json.NewEncoder(w).Encode(map[string]string{"Code": tt.firstCode})
+					} else {
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, `{"Code":"Forbidden.RAM","Message":"Not authorized"}`)
+					}
+				case "LeaveSecurityGroup":
+					leaves++
+					_, _ = io.WriteString(w, `{"RequestId":"req-left"}`)
+				default:
+					t.Errorf("unexpected action: %s", r.Form.Get("Action"))
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			target, _ := url.Parse(srv.URL)
+			client := &Client{httpClient: &http.Client{Transport: &rewriteTransport{target: target, base: srv.Client().Transport}}}
+			account := domain.Account{AccessKeyID: "ak", RegionID: "cn-hongkong", InstanceID: "i-test"}
+			_, err := client.IsolateInstanceNetwork(t.Context(), account, "sk", nil)
+			if !IsPermissionError(err) || errors.Is(err, ErrIsolationJoinDenied) != tt.wantDenied {
+				t.Fatalf("error = %v, want definitive join denial = %t", err, tt.wantDenied)
+			}
+			if leaves != tt.wantLeaves {
+				t.Fatalf("leave requests = %d, want %d", leaves, tt.wantLeaves)
+			}
+		})
+	}
+}
+
 func TestVerifyIsolationPermissions(t *testing.T) {
 	account := domain.Account{AccessKeyID: "ak-perm", RegionID: "cn-hongkong", InstanceID: "i-perm"}
 	for _, denied := range []string{"", "DescribeInstances", "DescribeSecurityGroups"} {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -930,6 +931,77 @@ func TestIsolateRound3ReplacementKeepAliveEmptyIDUpgradeLegacyAndIPv6Reconcile(t
 			t.Fatalf("keep-alive must NOT start stopped instance when DescribeInstances failed and IPv6Protected=false: calls=%v", p.controlCalls)
 		}
 	})
+}
+
+func TestIsolationSnapshotAfterJoinFailure(t *testing.T) {
+	denied := fmt.Errorf("ecs:JoinSecurityGroup: %w", aliyun.ErrIsolationJoinDenied)
+	for _, tt := range []struct {
+		name        string
+		joinErr     error
+		hasSnapshot bool
+		wantRestore bool
+	}{
+		{name: "first join explicitly denied", joinErr: denied},
+		{name: "previous snapshot retained", joinErr: denied, hasSnapshot: true, wantRestore: true},
+		{name: "uncertain join outcome retained", joinErr: context.DeadlineExceeded, wantRestore: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			st, err := store.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			if err := st.Setup(ctx, domain.Config{
+				AdminPassword: "Strong-Password-42!", TrafficThreshold: 95, ShutdownMode: "StopCharging",
+				ThresholdAction: "isolate_network", APIInterval: 600, Timezone: "Asia/Shanghai",
+				Accounts: []domain.Account{{
+					AccessKeyID: "ak", AccessKeySecret: "sk", RegionID: "cn-hongkong",
+					InstanceID: "i-join-denied", MaxTraffic: 200,
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			previous, err := st.GetConfig(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			account := previous.Accounts[0]
+			if tt.hasSnapshot {
+				err := st.SaveNetworkIsolationState(ctx, account.ID, aliyun.IsolationState{
+					InstanceID: account.InstanceID, RegionID: account.RegionID,
+					IsolationGroupID: "sg-iso-test", OriginalGroupIDs: []string{"sg-original"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			provider := &isolateTestProvider{
+				traffic: 195, status: domain.StatusRunning, isolateErrAfterTap: tt.joinErr, restoreErr: denied,
+			}
+			eng := New(st, provider, notify.New(), slog.Default(), 1)
+			if _, err := eng.processAccount(ctx, account.ID, true); !errors.Is(err, tt.joinErr) {
+				t.Fatalf("isolation error = %v, want %v", err, tt.joinErr)
+			}
+			snapshot, found, err := st.GetNetworkIsolationState(ctx, account.ID)
+			if err != nil || found != tt.wantRestore {
+				t.Fatalf("snapshot exists = %t, want %t (error %v)", found, tt.wantRestore, err)
+			}
+			if tt.hasSnapshot && !slices.Equal(snapshot.OriginalGroupIDs, []string{"sg-original"}) {
+				t.Fatalf("previous group IDs were replaced: %v", snapshot.OriginalGroupIDs)
+			}
+			next := previous
+			next.Accounts = nil
+			err = eng.SaveConfig(ctx, previous, next)
+			if tt.wantRestore {
+				if !errors.Is(err, ErrIsolationRestore) || provider.restoreCalls != 1 {
+					t.Fatalf("expected restore before removal, got %d calls and error %v", provider.restoreCalls, err)
+				}
+			} else if err != nil || provider.restoreCalls != 0 {
+				t.Fatalf("removing unchanged instance called restore %d time(s): %v", provider.restoreCalls, err)
+			}
+		})
+	}
 }
 
 func TestSaveConfigWaitsForInFlightIsolationBeforeRemovingAccount(t *testing.T) {

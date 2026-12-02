@@ -663,14 +663,24 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 			if !ok {
 				return false, errors.New("current provider does not support network isolation")
 			}
+			hadSnapshot := hasIsoState
 			var snapshotErr error
 			newState, isoErr := isolator.IsolateInstanceNetwork(ctx, account, secret, func(state aliyun.IsolationState) error {
 				snapshotErr = persistBeforeApply(state)
 				return snapshotErr
 			})
 			if isoErr != nil {
-				// Group creation and rule authorization can fail before the
-				// callback, when there are no membership changes to record.
+				if !hadSnapshot && hasIsoState && errors.Is(isoErr, aliyun.ErrIsolationJoinDenied) {
+					clearCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					clearErr := e.store.ClearNetworkIsolationState(clearCtx, account.ID)
+					cancel()
+					if clearErr == nil {
+						isoState = aliyun.IsolationState{}
+						hasIsoState = false
+					} else {
+						isoErr = errors.Join(isoErr, fmt.Errorf("清理未生效的安全组快照失败: %w", clearErr))
+					}
+				}
 				return snapshotErr == nil, isoErr
 			}
 			if hasIsoState && len(isoState.OriginalGroupIDs) > 0 {

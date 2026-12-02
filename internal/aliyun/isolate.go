@@ -27,6 +27,9 @@ type IsolationState struct {
 // ErrNoValidOriginalGroups indicates every recorded original security group failed to reattach.
 var ErrNoValidOriginalGroups = errors.New("cannot restore network: no valid original security group attached")
 
+// ErrIsolationJoinDenied indicates that the first join was rejected without any membership change.
+var ErrIsolationJoinDenied = errors.New("首次加入安全组被拒绝")
+
 // NetworkIsolator is an optional Provider extension supporting zero-traffic
 // network isolation via security group replacement while keeping EIP attached.
 type NetworkIsolator interface {
@@ -37,10 +40,11 @@ type NetworkIsolator interface {
 
 // IsPermissionError reports whether an Aliyun API error is a RAM authorization / permission failure.
 func IsPermissionError(err error) bool {
-	if err == nil {
-		return false
-	}
-	lower := strings.ToLower(err.Error())
+	return err != nil && isPermissionFailure(err.Error())
+}
+
+func isPermissionFailure(message string) bool {
+	lower := strings.ToLower(message)
 	return strings.Contains(lower, "forbidden") ||
 		strings.Contains(lower, "nopermission") ||
 		strings.Contains(lower, "unauthorized") ||
@@ -126,6 +130,10 @@ func (c *Client) IsolateInstanceNetwork(ctx context.Context, account domain.Acco
 			"InstanceId":      account.InstanceID,
 			"SecurityGroupId": isoGroupID,
 		})
+		// A denied retry cannot rule out success on an earlier attempt.
+		if denied, ok := joinErr.(*rpcResponseError); ok && !denied.retried && isPermissionFailure(denied.code) {
+			return IsolationState{}, fmt.Errorf("%w: %w", ErrIsolationJoinDenied, wrapPermissionError("ecs:JoinSecurityGroup", joinErr))
+		}
 		if joinErr != nil && isInstanceSecurityGroupLimitError(joinErr) && len(originalIDs) > 1 {
 			// At the ECS security-group quota limit, detach one original group (keeping >=1 attached)
 			// after beforeApply saved all original IDs, then retry JoinSecurityGroup.
