@@ -3,6 +3,7 @@ package scheduler
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -11,6 +12,11 @@ import (
 var fiveFieldParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 
 func Parse(expression string) (cron.Schedule, error) {
+	// robfig/cron v3.0.1 slices at the first space when parsing a timezone.
+	// Reject a bare prefix before it can panic in the monitor worker.
+	if (strings.HasPrefix(expression, "TZ=") || strings.HasPrefix(expression, "CRON_TZ=")) && !strings.Contains(expression, " ") {
+		return nil, errors.New("cron timezone must be followed by an expression")
+	}
 	return fiveFieldParser.Parse(expression)
 }
 
