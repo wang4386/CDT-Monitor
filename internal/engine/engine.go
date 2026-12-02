@@ -57,6 +57,7 @@ type Engine struct {
 	workers      int
 	started      sync.Once
 	accountLocks sync.Map
+	now          func() time.Time
 }
 
 var ErrMonitorBusy = errors.New("monitor scheduler lease is held by another process")
@@ -66,7 +67,7 @@ func New(st *store.Store, provider aliyun.Provider, notifier *notify.Service, lo
 		workers = 4
 	}
 	owner, _ := security.NewToken(12)
-	return &Engine{store: st, provider: provider, notify: notifier, logger: logger, owner: owner, wake: make(chan struct{}, 1), workers: workers}
+	return &Engine{store: st, provider: provider, notify: notifier, logger: logger, owner: owner, wake: make(chan struct{}, 1), workers: workers, now: time.Now}
 }
 
 func (e *Engine) Start(ctx context.Context) {
@@ -295,7 +296,7 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 	if err != nil {
 		location = time.FixedZone("CST", 8*3600)
 	}
-	now := time.Now().In(location)
+	now := e.now().In(location)
 
 	actions := make([]string, 0, 2)
 	statusChangedBySchedule := false
@@ -479,13 +480,15 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 	}
 
 	effectiveKeepAlive := resolveKeepAlive(account, config)
-	if effectiveKeepAlive && !overThreshold && !statusChangedBySchedule && status == domain.StatusStopped && (!usesSimpleSchedule(account) || inTimeRange(now.Format("15:04"), account.StartTime, account.StopTime)) {
+	if effectiveKeepAlive && !overThreshold && !statusChangedBySchedule && status == domain.StatusStopped && inKeepAliveWindow(account, e.now().In(location)) {
 		key := fmt.Sprintf("keepalive:%d:%s", account.ID, now.Format("200601021504"))
 		fresh, recordErr := e.store.RecordActionEvent(ctx, key, account.ID, "keepalive", "attempting", "")
 		if recordErr != nil {
 			return "", recordErr
 		}
-		if fresh {
+		if fresh && !inKeepAliveWindow(account, e.now().In(location)) {
+			_ = e.store.DeleteActionEvent(ctx, key)
+		} else if fresh {
 			effectiveShutdownMode := resolveShutdownMode(account, config)
 			if err = e.provider.ControlInstance(ctx, account, secret, "start", effectiveShutdownMode); err != nil {
 				_ = e.store.DeleteActionEvent(ctx, key)
@@ -763,6 +766,16 @@ func dailyReportKey(account domain.Account, cycleDate string) string {
 		configuredTime = "00:00"
 	}
 	return fmt.Sprintf("daily_report:%d:%s:%s", account.ID, compactDate(cycleDate), scheduleTimeKey(configuredTime))
+}
+
+func inKeepAliveWindow(account domain.Account, now time.Time) bool {
+	if !account.ScheduleEnabled {
+		return true
+	}
+	if usesSimpleSchedule(account) {
+		return inTimeRange(now.Format("15:04"), account.StartTime, account.StopTime)
+	}
+	return scheduler.InRunningWindow(account.StartCron, account.StopCron, now)
 }
 
 func usesSimpleSchedule(account domain.Account) bool {

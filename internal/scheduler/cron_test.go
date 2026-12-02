@@ -11,7 +11,7 @@ func TestParseAcceptsFiveFieldCronOnly(t *testing.T) {
 			t.Errorf("Parse(%q): %v", expression, err)
 		}
 	}
-	for _, expression := range []string{"", "@monthly", "0 0 0 1 * *", "61 0 * * *"} {
+	for _, expression := range []string{"", "@monthly", "0 0 0 1 * *", "61 0 * * *", "TZ=UTC", "CRON_TZ=UTC"} {
 		if _, err := Parse(expression); err == nil {
 			t.Errorf("Parse(%q) unexpectedly succeeded", expression)
 		}
