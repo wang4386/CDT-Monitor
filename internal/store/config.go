@@ -85,17 +85,18 @@ func (s *Store) GetConfig(ctx context.Context) (domain.Config, error) {
 		apiInterval = minAPIIntervalSeconds
 	}
 	config := domain.Config{
-		TrafficThreshold:   intSetting(settings, "traffic_threshold", 95),
-		EnableScheduleMail: boolSetting(settings, "enable_schedule_email", false),
-		ShutdownMode:       valueOr(settings, "shutdown_mode", "KeepCharging"),
-		ThresholdAction:    valueOr(settings, "threshold_action", "stop_and_notify"),
-		KeepAlive:          boolSetting(settings, "keep_alive", false),
-		APIInterval:        apiInterval,
-		EnableBilling:      boolSetting(settings, "enable_billing", false),
-		Timezone:           valueOr(settings, "timezone", "Asia/Shanghai"),
-		EnableDailyReport:  boolSetting(settings, "enable_daily_report", false),
-		DailyReportTime:    valueOr(settings, "daily_report_time", "22:00"),
-		Accounts:           accounts,
+		TrafficThreshold:       intSetting(settings, "traffic_threshold", 95),
+		EnableScheduleMail:     boolSetting(settings, "enable_schedule_email", false),
+		ShutdownMode:           valueOr(settings, "shutdown_mode", "KeepCharging"),
+		ThresholdAction:        valueOr(settings, "threshold_action", "stop_and_notify"),
+		IsolationFailureAction: valueOr(settings, "isolation_failure_action", "notify_only"),
+		KeepAlive:              boolSetting(settings, "keep_alive", false),
+		APIInterval:            apiInterval,
+		EnableBilling:          boolSetting(settings, "enable_billing", false),
+		Timezone:               valueOr(settings, "timezone", "Asia/Shanghai"),
+		EnableDailyReport:      boolSetting(settings, "enable_daily_report", false),
+		DailyReportTime:        valueOr(settings, "daily_report_time", "22:00"),
+		Accounts:               accounts,
 		Backup: domain.BackupConfig{
 			WebDAVEnabled:            boolSetting(settings, "backup_webdav_enabled", false),
 			WebDAVURL:                valueOr(settings, "backup_webdav_url", ""),
@@ -191,8 +192,11 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 	if config.ShutdownMode != "KeepCharging" && config.ShutdownMode != "StopCharging" {
 		return errors.New("invalid shutdown mode")
 	}
-	if config.ThresholdAction != "stop_and_notify" && config.ThresholdAction != "notify_only" {
+	if config.ThresholdAction != "stop_and_notify" && config.ThresholdAction != "isolate_network" && config.ThresholdAction != "notify_only" {
 		return errors.New("invalid threshold action")
+	}
+	if config.IsolationFailureAction != "" && config.IsolationFailureAction != "notify_only" && config.IsolationFailureAction != "stop_and_notify" {
+		return errors.New("invalid isolation failure action")
 	}
 	if config.APIInterval < minAPIIntervalSeconds || config.APIInterval > 86400 {
 		return errors.New("api interval must be between 30 and 86400 seconds")
@@ -215,6 +219,25 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			}
 		} else if setup {
 			return errors.New("administrator password is required")
+		}
+
+		if !setup {
+			var prevAction string
+			_ = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='threshold_action'`).Scan(&prevAction)
+			if prevAction != "" && prevAction != config.ThresholdAction {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM action_events WHERE type='threshold' AND ((event_key LIKE 'threshold:%:active' AND event_key NOT LIKE 'threshold:%:%:active') OR event_key LIKE ?)`, "threshold:%:"+config.ThresholdAction+":active"); err != nil {
+					return err
+				}
+			}
+			if prevAction == "isolate_network" {
+				var prevFallback string
+				_ = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='isolation_failure_action'`).Scan(&prevFallback)
+				if config.ThresholdAction != prevAction || (config.IsolationFailureAction != "" && config.IsolationFailureAction != prevFallback) {
+					if _, err := tx.ExecContext(ctx, `DELETE FROM action_events WHERE type='threshold' AND event_key LIKE 'threshold:%:isolate_network:fallback:%'`); err != nil {
+						return err
+					}
+				}
+			}
 		}
 
 		values := map[string]string{
@@ -261,6 +284,11 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 		}
 		for key, value := range values {
 			if err := putSettingTx(ctx, tx, key, value); err != nil {
+				return err
+			}
+		}
+		if config.IsolationFailureAction != "" {
+			if err := putSettingTx(ctx, tx, "isolation_failure_action", config.IsolationFailureAction); err != nil {
 				return err
 			}
 		}

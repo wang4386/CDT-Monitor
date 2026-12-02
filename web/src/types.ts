@@ -45,7 +45,8 @@ export type Config = {
   traffic_threshold: number
   enable_schedule_notification: boolean
   shutdown_mode: 'KeepCharging' | 'StopCharging'
-  threshold_action: 'stop_and_notify' | 'notify_only'
+  threshold_action: 'stop_and_notify' | 'isolate_network' | 'notify_only'
+  isolation_failure_action?: 'notify_only' | 'stop_and_notify'
   keep_alive: boolean
   api_interval: number
   enable_billing: boolean
@@ -125,6 +126,7 @@ export const defaultConfig = (): Config => ({
   enable_schedule_notification: false,
   shutdown_mode: 'KeepCharging',
   threshold_action: 'stop_and_notify',
+  isolation_failure_action: 'notify_only',
   keep_alive: false,
   api_interval: 600,
   enable_billing: false,

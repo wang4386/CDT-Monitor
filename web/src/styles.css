@@ -798,3 +798,17 @@ h3 { letter-spacing: 0; }
   .cron-select .select-chevron { width: 14px; height: 14px; }
   .cron-editor__head > .cron-preview-button { min-height: 32px; padding: 0 8px; font-size: 11px; }
 }
+
+.isolation-panel { margin-top: 10px; display: grid; gap: 8px; }
+.isolation-warning, .isolation-check-error { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: 10px; font-size: 12px; line-height: 1.5; }
+.isolation-warning { color: var(--amber); background: var(--amber-soft); }
+.isolation-warning svg, .isolation-check-error > svg { flex: 0 0 auto; margin-top: 1px; }
+.isolation-check-error { color: var(--error-ink); background: var(--error-bg); }
+.isolation-check-error > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.isolation-check-error strong, .isolation-check-error span { display: block; }
+.isolation-check-error details { margin-top: 4px; }
+.isolation-check-error summary { cursor: pointer; }
+.isolation-check-error > button { align-self: center; flex: 0 0 auto; }
+.isolation-policy-details { font-size: 12px; color: var(--muted); }
+.isolation-policy-details > summary { cursor: pointer; user-select: none; }
+.isolation-policy-details > pre { margin: 8px 0 0; padding: 10px 12px; border-radius: 10px; background: var(--surface-muted); color: var(--ink); font-size: 11px; overflow: auto; }

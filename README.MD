@@ -9,7 +9,7 @@ CDT Monitor 是一个用于阿里云 CDT 流量监控、ECS 实例自动化控�
 
 - 多阿里云账号、地域和 ECS 实例集中管理。
 - CDT 国内/海外流量分类聚合与用量历史图表。
-- 可配置流量阈值，支持“停机并通知”和“仅通知”。
+- 可配置流量阈值，支持“停机并通知”、“仅断网并通知”（保持实例运行、避免 EIP 闲置费，次月或回落后自动恢复）和“仅通知”。
 - 普通停机 `KeepCharging` 和节省停机 `StopCharging`。
 - 每日定时开关机，任务延迟或进程重启后提供短窗口补偿。
 - 抢占式实例保活，阈值熔断优先于保活。
@@ -245,6 +245,8 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o cdt-monitor ./cmd/cdt-monit
 
 - 公网部署必须在反向代理或网关层启用 HTTPS。
 - 阿里云 RAM 用户只授予 CDT 查询、ECS 查询/启停和可选 BSS 查询所需的最小权限。
+- **可选「仅断网并通知」**：超限后切入隔离安全组，流量回落后恢复原安全组。启用或更换实例凭据时，只读预检实例与安全组，发现错误会拒绝保存。创建隔离组、写入规则、加入和退出安全组的权限在执行时校验。该模式需要额外授予 `ecs:DescribeSecurityGroups`、`ecs:CreateSecurityGroup`、`ecs:AuthorizeSecurityGroup`、`ecs:AuthorizeSecurityGroupEgress`、`ecs:JoinSecurityGroup` 和 `ecs:LeaveSecurityGroup`。
+- 断网失败时默认仅通知，并在后续监控中重试。可选择「停机并通知」，使用实例配置的停机模式，流量仍超限时保持停机。
 - IPv6 采集会先请求 `DescribeInstances` 的主网卡扩展字段；未返回地址时，按实例 ID 调用 `DescribeNetworkInterfaces` 查询主、副网卡。旧 RAM 策略需补充 `ecs:DescribeNetworkInterfaces` 读取权限，并授权对应 ENI 资源（[官方授权说明](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-describenetworkinterfaces)）。补查及分页最多等待 3 秒；权限不足或超时会记录警告，保留上次 IPv6，仍正常更新实例状态和 IPv4。成功查询确认无地址时才清除旧 IPv6。
 - 小组件只使用 `widget:read` Key；不要把 `instance:control` Key 放入公开脚本。
 - 定期撤销不再使用的 Key，并备份整个数据目录。

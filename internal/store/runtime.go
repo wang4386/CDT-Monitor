@@ -302,6 +302,15 @@ func (s *Store) RecordActionEvent(ctx context.Context, key string, accountID int
 	return count == 1, nil
 }
 
+func (s *Store) HasActionEvent(ctx context.Context, key string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM action_events WHERE event_key=?`, key).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (s *Store) DeleteActionEvent(ctx context.Context, key string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM action_events WHERE event_key=?`, key)
 	return err

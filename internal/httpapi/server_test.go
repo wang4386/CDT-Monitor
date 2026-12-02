@@ -1,8 +1,11 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/wang4386/CDT-Monitor/internal/aliyun"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/engine"
 	"github.com/wang4386/CDT-Monitor/internal/store"
@@ -298,5 +302,176 @@ func TestTriggerDailyReportEndpoint(t *testing.T) {
 	}
 	if job.Type != engine.JobDailyReport {
 		t.Fatalf("expected job type %s, got %s", engine.JobDailyReport, job.Type)
+	}
+}
+
+type httpIsolationMockProvider struct {
+	verifyErr    error
+	restoreErr   error
+	calls        int
+	restoreCalls int
+}
+
+func (m *httpIsolationMockProvider) GetTraffic(context.Context, domain.Account, string) (float64, error) {
+	return 0, nil
+}
+func (m *httpIsolationMockProvider) GetInstanceStatus(context.Context, domain.Account, string) (string, error) {
+	return domain.StatusRunning, nil
+}
+func (m *httpIsolationMockProvider) GetInstanceDetails(context.Context, domain.Account, string) (aliyun.InstanceDetails, error) {
+	return aliyun.InstanceDetails{Status: domain.StatusRunning}, nil
+}
+func (m *httpIsolationMockProvider) ControlInstance(context.Context, domain.Account, string, string, string) error {
+	return nil
+}
+func (m *httpIsolationMockProvider) GetAccountBalance(context.Context, domain.Account, string) (aliyun.BillingBalance, error) {
+	return aliyun.BillingBalance{}, nil
+}
+func (m *httpIsolationMockProvider) GetInstanceBill(context.Context, domain.Account, string, string) (aliyun.BillingBill, error) {
+	return aliyun.BillingBill{}, nil
+}
+func (m *httpIsolationMockProvider) IsolateInstanceNetwork(context.Context, domain.Account, string, func(aliyun.IsolationState) error) (aliyun.IsolationState, error) {
+	return aliyun.IsolationState{}, nil
+}
+func (m *httpIsolationMockProvider) RestoreInstanceNetwork(context.Context, domain.Account, string, aliyun.IsolationState) error {
+	m.restoreCalls++
+	return m.restoreErr
+}
+func (m *httpIsolationMockProvider) VerifyIsolationPermissions(context.Context, domain.Account, string) error {
+	m.calls++
+	return m.verifyErr
+}
+
+func TestCheckIsolationAndSaveConfigPermissionGating(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := domain.Config{
+		AdminPassword: "Strong-Password-42!", TrafficThreshold: 95, ShutdownMode: "StopCharging",
+		ThresholdAction: "stop_and_notify", APIInterval: 600, Timezone: "Asia/Shanghai",
+		Accounts: []domain.Account{
+			{AccessKeyID: "LTAI-iso-http", AccessKeySecret: "secret-iso-http", RegionID: "cn-hongkong", InstanceID: "i-iso-http", MaxTraffic: 200, SiteType: "china"},
+		},
+	}
+	if err := st.Setup(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	provider := &httpIsolationMockProvider{
+		verifyErr: fmt.Errorf("缺少阿里云权限 ecs:CreateSecurityGroup: %w", errors.New("Forbidden.RAM: denied")),
+	}
+	eng := engine.New(st, provider, nil, slog.Default(), 1)
+	server := &Server{store: st, engine: eng}
+
+	loaded, err := st.GetConfig(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	scrubConfig(&loaded)
+
+	// 1. check-isolation returns 403 when RAM permissions are missing.
+	checkBody, _ := json.Marshal(map[string]any{"accounts": loaded.Accounts})
+	reqCheckDeny := httptest.NewRequest(http.MethodPost, "/api/v1/config/check-isolation", strings.NewReader(string(checkBody)))
+	resCheckDeny := httptest.NewRecorder()
+	server.checkIsolation(resCheckDeny, reqCheckDeny)
+	if resCheckDeny.Code != http.StatusForbidden || !strings.Contains(resCheckDeny.Body.String(), "isolation_permission_denied") {
+		t.Fatalf("expected 403 isolation_permission_denied, got %d %s", resCheckDeny.Code, resCheckDeny.Body.String())
+	}
+
+	// 2. saveConfig switching to isolate_network must reject with 403 and NOT persist threshold_action.
+	loaded.ThresholdAction = "isolate_network"
+	saveBody, _ := json.Marshal(loaded)
+	reqSaveDeny := httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(string(saveBody)))
+	resSaveDeny := httptest.NewRecorder()
+	server.saveConfig(resSaveDeny, reqSaveDeny)
+	if resSaveDeny.Code != http.StatusForbidden || !strings.Contains(resSaveDeny.Body.String(), "isolation_permission_denied") {
+		t.Fatalf("expected saveConfig 403 isolation_permission_denied, got %d %s", resSaveDeny.Code, resSaveDeny.Body.String())
+	}
+	persisted, err := st.GetConfig(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.ThresholdAction != "stop_and_notify" {
+		t.Fatalf("rejected saveConfig must NOT persist isolate_network, got %q", persisted.ThresholdAction)
+	}
+
+	// 3. Once RAM permissions pass, both check-isolation and saveConfig succeed.
+	provider.verifyErr = nil
+	reqCheckOK := httptest.NewRequest(http.MethodPost, "/api/v1/config/check-isolation", strings.NewReader(string(checkBody)))
+	resCheckOK := httptest.NewRecorder()
+	server.checkIsolation(resCheckOK, reqCheckOK)
+	if resCheckOK.Code != http.StatusOK || !strings.Contains(resCheckOK.Body.String(), `"checked":1`) || !strings.Contains(resCheckOK.Body.String(), `"partial":true`) {
+		t.Fatalf("expected 200 partial check for one instance, got %d %s", resCheckOK.Code, resCheckOK.Body.String())
+	}
+	reqSaveOK := httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(string(saveBody)))
+	resSaveOK := httptest.NewRecorder()
+	server.saveConfig(resSaveOK, reqSaveOK)
+	if resSaveOK.Code != http.StatusOK {
+		t.Fatalf("expected saveConfig 200 OK, got %d %s", resSaveOK.Code, resSaveOK.Body.String())
+	}
+	persistedOK, err := st.GetConfig(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persistedOK.ThresholdAction != "isolate_network" {
+		t.Fatalf("expected persisted isolate_network, got %q", persistedOK.ThresholdAction)
+	}
+
+	// 4. Subsequent unrelated save under isolate_network must not re-run permission check when instances are unchanged.
+	callsBeforeNoopSave := provider.calls
+	reqSaveUnchanged := httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(string(saveBody)))
+	resSaveUnchanged := httptest.NewRecorder()
+	server.saveConfig(resSaveUnchanged, reqSaveUnchanged)
+	if resSaveUnchanged.Code != http.StatusOK {
+		t.Fatalf("expected unchanged saveConfig 200 OK, got %d %s", resSaveUnchanged.Code, resSaveUnchanged.Body.String())
+	}
+	if provider.calls != callsBeforeNoopSave {
+		t.Fatalf("expected no duplicate permission verification on unchanged accounts, got calls=%d want=%d", provider.calls, callsBeforeNoopSave)
+	}
+
+	// Removing an actively isolated account via PUT /api/v1/config must restore its SG first (and abort removal if restore fails).
+	accs, _ := st.ListAccounts(t.Context())
+	if len(accs) != 1 {
+		t.Fatalf("expected 1 account, got %d", len(accs))
+	}
+	if err := st.SaveNetworkIsolationState(t.Context(), accs[0].ID, aliyun.IsolationState{
+		InstanceID:       accs[0].InstanceID,
+		RegionID:         accs[0].RegionID,
+		IsolationGroupID: "sg-iso",
+		OriginalGroupIDs: []string{"sg-orig"},
+		Applied:          true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	removeCfg := cfg
+	removeCfg.ThresholdAction = "stop_and_notify"
+	removeCfg.Accounts = nil
+	removeBody, _ := json.Marshal(removeCfg)
+
+	provider.restoreErr = errors.New("temporary ecs failure")
+	reqFailRemove := httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(string(removeBody)))
+	resFailRemove := httptest.NewRecorder()
+	server.saveConfig(resFailRemove, reqFailRemove)
+	if resFailRemove.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when restore before deletion fails, got %d %s", resFailRemove.Code, resFailRemove.Body.String())
+	}
+	if stillHere, _ := st.ListAccounts(t.Context()); len(stillHere) != 1 {
+		t.Fatalf("account must NOT be deleted if network restore failed, got %d accounts", len(stillHere))
+	}
+
+	provider.restoreErr = nil
+	reqRemove := httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(string(removeBody)))
+	resRemove := httptest.NewRecorder()
+	server.saveConfig(resRemove, reqRemove)
+	if resRemove.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK once restore succeeds, got %d %s", resRemove.Code, resRemove.Body.String())
+	}
+	if provider.restoreCalls < 2 {
+		t.Fatalf("expected RestoreInstanceNetwork calls on removal, got %d", provider.restoreCalls)
+	}
+	if _, hasIso, _ := st.GetNetworkIsolationState(t.Context(), accs[0].ID); hasIso {
+		t.Fatal("expected network isolation record to be cleared after removal")
 	}
 }
