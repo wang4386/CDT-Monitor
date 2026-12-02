@@ -890,7 +890,7 @@ function CronScheduleEditor({ label, value, timezone, defaultCron, onChange }: {
 }
 
 function cronMode(value: string): 'off' | 'daily' | 'weekly' | 'monthly' | 'custom' {
-  if (!value.trim()) return 'off'
+  if (typeof value !== 'string' || !value.trim()) return 'off'
   const fields = value.trim().split(/\s+/)
   if (fields.length !== 5 || !/^\d+$/.test(fields[0]) || !/^\d+$/.test(fields[1]) || fields[3] !== '*') return 'custom'
   if (/^\d+$/.test(fields[2]) && fields[4] === '*') return 'monthly'
