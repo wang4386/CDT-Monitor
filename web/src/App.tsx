@@ -278,6 +278,23 @@ function Login({ onComplete }: { onComplete: () => Promise<void> }) {
   )
 }
 
+function sumUniqueTrafficUsed(accounts: AccountSummary[]): number {
+  const byScope = new Map<string, { used: number; ts: number }>()
+  for (const account of accounts) {
+    const scope = account.traffic_scope?.trim() || `account:${account.id}`
+    const flowUsed = Number.isFinite(account.flow_used) ? account.flow_used : 0
+    const parsedTs = account.last_updated ? Date.parse(account.last_updated) : 0
+    const ts = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : 0
+    const prev = byScope.get(scope)
+    if (!prev || (ts > 0 && (prev.ts === 0 || ts > prev.ts)) || (ts === prev.ts && flowUsed > prev.used)) {
+      byScope.set(scope, { used: flowUsed, ts })
+    }
+  }
+  let sum = 0
+  for (const entry of byScope.values()) sum += entry.used
+  return Math.round(sum * 100) / 100
+}
+
 function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, onConfigChange, notify, onLogout }: {
   status: StatusResponse; config: Config; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: (tab?: string) => void; onAdmin: () => void; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
 }) {
@@ -301,7 +318,14 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
   const [refreshingAll, setRefreshingAll] = useState(false)
   const running = status.accounts.filter((account) => account.instance_status === 'Running').length
   const warning = status.accounts.filter((account) => account.over_threshold).length
-  const used = status.accounts.reduce((sum, account) => sum + account.flow_used, 0)
+  const used = typeof status.total_flow_used === 'number' && Number.isFinite(status.total_flow_used)
+    ? status.total_flow_used
+    : sumUniqueTrafficUsed(status.accounts)
+  const scopeCounts = new Map<string, number>()
+  for (const account of status.accounts) {
+    const scope = account.traffic_scope?.trim()
+    if (scope) scopeCounts.set(scope, (scopeCounts.get(scope) ?? 0) + 1)
+  }
   const heartbeatAge = status.system_last_run ? Math.floor((Date.now() - new Date(status.system_last_run).getTime()) / 1000) : Infinity
 
   const openInstanceSettings = (accountSummary: AccountSummary) => {
@@ -412,7 +436,7 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
         <button className="empty-state" onClick={() => onSettings()}><Cloud /><h3>添加第一个云端实例</h3><p>进入设置完成 AccessKey 与实例信息配置</p><span>打开设置<ChevronRight size={16} /></span></button>
       ) : (
         <section className="account-grid">
-			          {status.accounts.map((account) => <AccountCard key={account.id} account={account} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} />)}
+			          {status.accounts.map((account) => <AccountCard key={account.id} account={account} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} />)}
         </section>
       )}
       {configuringAccount && (
@@ -434,7 +458,7 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
   )
 }
 
-function AccountCard({ account, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS }: { account: AccountSummary; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void }) {
+function AccountCard({ account, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS }: { account: AccountSummary; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void }) {
   const statusTone = statusClass(account.instance_status)
   const currency = account.currency === 'USD' ? '$' : '¥'
   const hasBilling = account.monthly_cost !== undefined || account.balance !== undefined
@@ -449,7 +473,7 @@ function AccountCard({ account, busy, keepAlive, billingEnabled, onAction, onCon
           {billingEnabled && <div className="account-billing" aria-label="账单与余额"><div><span>本月费用</span><b>{account.monthly_cost === undefined ? '待同步' : `${currency}${account.monthly_cost.toFixed(2)}`}</b></div><div><span>账户余额</span><b>{account.balance === undefined ? '待同步' : `${currency}${account.balance.toFixed(2)}`}</b></div><small className={account.billing_error ? 'billing-error' : ''}>{account.billing_error || (hasBilling ? '已同步' : '待同步')}</small></div>}
         </div>
       </header>
-      <div className="traffic-value"><div><span>本月 CDT 流量</span><strong>{account.flow_used.toFixed(2)}</strong><small> / {account.flow_total.toFixed(0)} GB</small></div><button className="mini-icon" onClick={onHistory} aria-label="查看历史流量"><HistoryIcon size={17} /></button></div>
+      <div className="traffic-value"><div><span>{sharedTraffic ? '本月 CDT 流量 · 账号共享' : '本月 CDT 流量'}</span><strong>{account.flow_used.toFixed(2)}</strong><small> / {account.flow_total.toFixed(0)} GB</small></div><button className="mini-icon" onClick={onHistory} aria-label="查看历史流量"><HistoryIcon size={17} /></button></div>
       <div className="progress-track"><i style={{ width: `${Math.min(100, account.percentage)}%` }} className={account.over_threshold ? 'danger' : account.percentage >= account.threshold * .8 ? 'warning' : ''} /></div>
       <div className="progress-meta"><span>{account.percentage.toFixed(2)}% 已使用</span><span>阈值 {account.threshold}%</span></div>
       <footer className="account-card__footer">

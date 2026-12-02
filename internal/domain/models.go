@@ -129,6 +129,7 @@ type BackupConfig struct {
 type AccountSummary struct {
 	ID              int64      `json:"id"`
 	Account         string     `json:"account"`
+	TrafficScope    string     `json:"traffic_scope,omitempty"`
 	Remark          string     `json:"remark"`
 	Region          string     `json:"region"`
 	RegionName      string     `json:"region_name"`

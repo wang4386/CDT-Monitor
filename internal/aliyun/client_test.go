@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,13 +17,20 @@ import (
 func TestTrafficClass(t *testing.T) {
 	cases := map[string]string{
 		"cn-hangzhou":    "china",
+		" cn-hangzhou ":  "china",
 		"cn-hongkong":    "international",
 		"ap-southeast-1": "international",
 	}
 	for region, expected := range cases {
-		if actual := trafficClass(region); actual != expected {
-			t.Fatalf("%s: got %s", region, actual)
+		if actual := TrafficClass(region); actual != expected {
+			t.Fatalf("%q: got %s", region, actual)
 		}
+	}
+	if v := number("NaN"); v != 0 || math.IsNaN(v) {
+		t.Fatalf("number(NaN) = %v", v)
+	}
+	if v := number("Inf"); v != 0 || math.IsInf(v, 0) {
+		t.Fatalf("number(Inf) = %v", v)
 	}
 }
 
@@ -363,5 +371,54 @@ func TestGetInstanceDetailsParsesIPv6FromNetworkInterfaceSets(t *testing.T) {
 	details, err := client.GetInstanceDetails(context.Background(), domain.Account{AccessKeyID: "LTAItest", RegionID: "cn-hongkong", InstanceID: "i-test"}, "secret")
 	if err != nil || details.IPv6Error != nil || details.PublicIP != "203.0.113.13" || details.PublicIPv6 != "2001:db8::13" || calls != 1 {
 		t.Fatalf("details=%#v err=%v", details, err)
+	}
+}
+
+func TestTrafficFromResponseRejectsNonFiniteOrNegativeTraffic(t *testing.T) {
+	for _, raw := range []any{"NaN", "Inf", "-Inf", "not-a-number", float64(-1)} {
+		result := map[string]any{"TrafficDetails": []any{
+			map[string]any{"BusinessRegionId": "cn-hongkong", "Traffic": raw},
+		}}
+		if _, err := trafficFromResponse(result, "international"); err == nil {
+			t.Fatalf("expected error for invalid CDT traffic value %#v", raw)
+		}
+	}
+}
+
+func TestGetTrafficCacheInvalidatesOnMonthRolloverOrClockRollback(t *testing.T) {
+	calls := 0
+	client := NewClient()
+	client.httpClient.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"TrafficDetails":[{"BusinessRegionId":"cn-hongkong","Traffic":1073741824}]}`)),
+			Header:     make(http.Header),
+			Request:    request,
+		}, nil
+	})
+
+	key := "LTAItest:international"
+	// Future wall-clock entry even without monotonic clock ahead must not satisfy cache.
+	client.traffic[key] = trafficCacheEntry{value: 99, createdAt: time.Now().Round(0).Add(2 * time.Minute)}
+	got, err := client.GetTraffic(context.Background(), domain.Account{AccessKeyID: "LTAItest", RegionID: "cn-hongkong"}, "secret")
+	if err != nil || got != 1 || calls != 1 {
+		t.Fatalf("clock rollback: got=%v err=%v calls=%d", got, err, calls)
+	}
+
+	// Billing month rollover helper at UTC+8 boundary.
+	beforeReset := time.Date(2026, 3, 31, 23, 59, 50, 0, cdtBillingZone)
+	afterReset := time.Date(2026, 4, 1, 0, 0, 5, 0, cdtBillingZone)
+	if sameCDTBillingMonth(beforeReset, afterReset) {
+		t.Fatal("expected month rollover across UTC+8 midnight to invalidate cache")
+	}
+
+	// Summing multiple huge finite Traffic rows must return an error on float64 overflow instead of +Inf.
+	overflowResp := map[string]any{"TrafficDetails": []any{
+		map[string]any{"BusinessRegionId": "cn-hongkong", "Traffic": 1e308},
+		map[string]any{"BusinessRegionId": "ap-southeast-1", "Traffic": 1e308},
+	}}
+	if _, err := trafficFromResponse(overflowResp, "international"); err == nil {
+		t.Fatal("expected error when summed CDT byte traffic overflows float64")
 	}
 }
