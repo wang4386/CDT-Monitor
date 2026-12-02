@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -57,6 +58,7 @@ type Engine struct {
 	workers      int
 	started      sync.Once
 	accountLocks sync.Map
+	now          func() time.Time
 }
 
 var ErrMonitorBusy = errors.New("monitor scheduler lease is held by another process")
@@ -66,7 +68,7 @@ func New(st *store.Store, provider aliyun.Provider, notifier *notify.Service, lo
 		workers = 4
 	}
 	owner, _ := security.NewToken(12)
-	return &Engine{store: st, provider: provider, notify: notifier, logger: logger, owner: owner, wake: make(chan struct{}, 1), workers: workers}
+	return &Engine{store: st, provider: provider, notify: notifier, logger: logger, owner: owner, wake: make(chan struct{}, 1), workers: workers, now: time.Now}
 }
 
 func (e *Engine) Start(ctx context.Context) {
@@ -295,7 +297,7 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 	if err != nil {
 		location = time.FixedZone("CST", 8*3600)
 	}
-	now := time.Now().In(location)
+	now := e.now().In(location)
 
 	actions := make([]string, 0, 2)
 	statusChangedBySchedule := false
@@ -354,16 +356,37 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 	if transient(account.InstanceStatus) {
 		interval = time.Minute
 	}
-	due := force || account.UpdatedAt.IsZero() || time.Since(account.UpdatedAt) >= interval || now.Minute() == 0 || statusChangedBySchedule
+	elapsed := time.Since(account.UpdatedAt)
+	due := force || account.UpdatedAt.IsZero() || elapsed >= interval || elapsed < -time.Minute || now.Minute() == 0 || statusChangedBySchedule
 	traffic, status := account.TrafficUsed, account.InstanceStatus
+	trafficUpdatedAt := account.UpdatedAt
+	type trafficAtProvider interface {
+		GetTrafficAt(ctx context.Context, account domain.Account, secret string) (float64, time.Time, error)
+	}
+	fetchTraffic := func() (float64, time.Time, error) {
+		if tp, ok := e.provider.(trafficAtProvider); ok {
+			val, at, err := tp.GetTrafficAt(ctx, account, secret)
+			if err == nil && at.IsZero() {
+				at = time.Now().UTC()
+			}
+			return val, at, err
+		}
+		startedAt := time.Now().UTC()
+		val, err := e.provider.GetTraffic(ctx, account, secret)
+		if err == nil && !sameCDTBillingMonthCST(startedAt, time.Now()) {
+			return 0, time.Time{}, errors.New("CDT traffic query straddled billing month boundary")
+		}
+		return val, startedAt, err
+	}
 	if due {
 		var trafficErr, statusErr, detailsErr error
 		var details aliyun.InstanceDetails
+		var trafficFetchedAt time.Time
 		var wait sync.WaitGroup
 		wait.Add(2)
 		go func() {
 			defer wait.Done()
-			traffic, trafficErr = e.provider.GetTraffic(ctx, account, secret)
+			traffic, trafficFetchedAt, trafficErr = fetchTraffic()
 		}()
 		go func() {
 			defer wait.Done()
@@ -385,6 +408,8 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 		if trafficErr != nil {
 			traffic = account.TrafficUsed
 			_ = e.store.AddLog(ctx, "error", fmt.Sprintf("流量查询失败 [%s]: %v", masked(account.AccessKeyID), trafficErr))
+		} else {
+			trafficUpdatedAt = trafficFetchedAt
 		}
 		if statusErr != nil || detailsErr != nil || status == "" {
 			status = account.InstanceStatus
@@ -394,10 +419,7 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 			}
 			_ = e.store.AddLog(ctx, "error", fmt.Sprintf("实例详情查询失败 [%s]: %v", masked(account.AccessKeyID), queryErr))
 		}
-		updatedAt := time.Now().UTC()
-		if trafficErr != nil {
-			updatedAt = account.UpdatedAt
-		}
+		updatedAt := trafficUpdatedAt
 		scheduledStart := slices.Contains(actions, "scheduled_start") || slices.Contains(actions, "cron_start")
 		scheduledStop := slices.Contains(actions, "scheduled_stop") || slices.Contains(actions, "cron_stop")
 		if statusChangedBySchedule {
@@ -409,23 +431,33 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 		}
 		if detailsErr == nil && statusErr == nil && account.InstanceID != "" {
 			ipUpdatedAt := time.Now().UTC()
-			if err = e.store.UpdateRuntimeWithIPs(ctx, account.ID, traffic, status, details.PublicIP, details.PublicIPv6, ipUpdatedAt, updatedAt); err != nil {
-				return "", err
+			updated, writeErr := e.store.UpdateRuntimeWithIPsForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, status, details.PublicIP, details.PublicIPv6, details.IPv6Error == nil, ipUpdatedAt, updatedAt)
+			if writeErr != nil {
+				return "", writeErr
+			}
+			if !updated {
+				return "account scope changed; skipped stale write", nil
 			}
 			account.PublicIP, account.PublicIPv6, account.PublicIPUpdatedAt = details.PublicIP, details.PublicIPv6, ipUpdatedAt
-		} else if err = e.store.UpdateRuntime(ctx, account.ID, traffic, status, updatedAt); err != nil {
-			return "", err
+		} else {
+			updated, writeErr := e.store.UpdateRuntimeForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, status, updatedAt, account.InstanceID != "")
+			if writeErr != nil {
+				return "", writeErr
+			}
+			if !updated {
+				return "account scope changed; skipped stale write", nil
+			}
 		}
 		if trafficErr == nil {
-			_ = e.store.AddTrafficStats(ctx, account.ID, traffic, now)
+			_, _ = e.store.AddTrafficStatsForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, now)
 		}
 		if statusChangedBySchedule {
 			if slices.Contains(actions, "scheduled_start") && trafficErr == nil {
-				_ = e.store.RecordTrafficSnapshot(ctx, account.ID, scheduleCycleDate(now, account.StartTime, account.StopTime), "start", traffic, now.Format("15:04"))
+				_, _ = e.store.RecordTrafficSnapshotForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, scheduleCycleDate(now, account.StartTime, account.StopTime), "start", traffic, now.Format("15:04"))
 			}
 			if slices.Contains(actions, "scheduled_stop") {
 				if trafficErr == nil {
-					_ = e.store.RecordTrafficSnapshot(ctx, account.ID, scheduleCycleDate(now, account.StartTime, account.StopTime), "stop", traffic, now.Format("15:04"))
+					_, _ = e.store.RecordTrafficSnapshotForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, scheduleCycleDate(now, account.StartTime, account.StopTime), "stop", traffic, now.Format("15:04"))
 				}
 				if config.EnableDailyReport && (account.DailyReport == nil || *account.DailyReport) {
 					reportKey := dailyReportKey(account, scheduleCycleDate(now, account.StartTime, account.StopTime))
@@ -443,11 +475,12 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 
 	percentage := usagePercent(traffic, account.MaxTraffic)
 	overThreshold := percentage >= float64(config.TrafficThreshold)
+	sameMonthSample := !trafficUpdatedAt.IsZero() && sameCDTBillingMonthCST(trafficUpdatedAt, time.Now())
 	thresholdKey := fmt.Sprintf("threshold:%d:active", account.ID)
 	if !overThreshold {
 		_ = e.store.DeleteActionEvent(ctx, thresholdKey)
 	}
-	if overThreshold && due {
+	if overThreshold && due && sameMonthSample {
 		key := thresholdKey
 		recorded, recordErr := e.store.RecordActionEvent(ctx, key, account.ID, "threshold", "detected", fmt.Sprintf("%.2f%%", percentage))
 		if recordErr != nil {
@@ -461,7 +494,7 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 					return "", err
 				}
 				status = domain.StatusStopping
-				_ = e.store.UpdateRuntime(ctx, account.ID, traffic, status, time.Now().UTC())
+				_, _ = e.store.UpdateRuntimeForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, status, trafficUpdatedAt)
 				actions = append(actions, "threshold_stop")
 			}
 			event := newEvent("threshold", "流量阈值告警", fmt.Sprintf("账号 %s 的流量使用率达到 %.2f%%。", masked(account.AccessKeyID), percentage), account.ID, map[string]string{
@@ -473,21 +506,24 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 	}
 
 	effectiveKeepAlive := resolveKeepAlive(account, config)
-	if effectiveKeepAlive && !overThreshold && !statusChangedBySchedule && status == domain.StatusStopped && (!usesSimpleSchedule(account) || inTimeRange(now.Format("15:04"), account.StartTime, account.StopTime)) {
+	if effectiveKeepAlive && !overThreshold && !statusChangedBySchedule && status == domain.StatusStopped && inKeepAliveWindow(account, e.now().In(location)) {
 		key := fmt.Sprintf("keepalive:%d:%s", account.ID, now.Format("200601021504"))
 		fresh, recordErr := e.store.RecordActionEvent(ctx, key, account.ID, "keepalive", "attempting", "")
 		if recordErr != nil {
 			return "", recordErr
 		}
-		if fresh {
+		if fresh && !inKeepAliveWindow(account, e.now().In(location)) {
+			_ = e.store.DeleteActionEvent(ctx, key)
+		} else if fresh {
 			effectiveShutdownMode := resolveShutdownMode(account, config)
 			if err = e.provider.ControlInstance(ctx, account, secret, "start", effectiveShutdownMode); err != nil {
 				_ = e.store.DeleteActionEvent(ctx, key)
 				return "", err
 			}
 			status = domain.StatusStarting
-			_ = e.store.UpdateRuntime(ctx, account.ID, traffic, status, time.Now().UTC())
-			_ = e.store.UpdateKeepAliveAt(ctx, account.ID, time.Now().UTC())
+			if updated, _ := e.store.UpdateRuntimeForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, status, trafficUpdatedAt); updated {
+				_ = e.store.UpdateKeepAliveAt(ctx, account.ID, time.Now().UTC())
+			}
 			actions = append(actions, "keepalive_start")
 			event := newEvent("keepalive", "实例保活启动", "检测到实例在允许运行时段意外停止，已发送启动指令。", account.ID, map[string]string{"账号": masked(account.AccessKeyID), "实例": account.InstanceID})
 			_ = e.store.AddOutbox(ctx, event, notify.EnabledChannels(config))
@@ -531,7 +567,7 @@ func (e *Engine) executeScheduledAction(ctx context.Context, config domain.Confi
 	if action == "stop" {
 		status = domain.StatusStopping
 	}
-	_ = e.store.UpdateRuntime(ctx, account.ID, account.TrafficUsed, status, time.Now().UTC())
+	_, _ = e.store.UpdateRuntimeForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, account.TrafficUsed, status, account.UpdatedAt)
 	_ = e.store.AddLog(ctx, "info", fmt.Sprintf("执行定时%s [%s]", map[string]string{"start": "开机", "stop": "关机"}[action], masked(account.AccessKeyID)))
 	if config.EnableScheduleMail {
 		event := newEvent("schedule", "定时任务已执行", fmt.Sprintf("实例定时%s指令已发送。", map[string]string{"start": "开机", "stop": "关机"}[action]), account.ID, map[string]string{"账号": masked(account.AccessKeyID), "实例": account.InstanceID})
@@ -554,7 +590,7 @@ func (e *Engine) executeCronScheduledAction(ctx context.Context, config domain.C
 	if action == "stop" {
 		status = domain.StatusStopping
 	}
-	_ = e.store.UpdateRuntime(ctx, account.ID, account.TrafficUsed, status, time.Now().UTC())
+	_, _ = e.store.UpdateRuntimeForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, account.TrafficUsed, status, account.UpdatedAt)
 	_ = e.store.AddLog(ctx, "info", fmt.Sprintf("执行 Cron 定时%s [%s] (%s)", map[string]string{"start": "开机", "stop": "关机"}[action], masked(account.AccessKeyID), expression))
 	if config.EnableScheduleMail {
 		event := newEvent("schedule", "定时任务已执行", fmt.Sprintf("实例 Cron 定时%s指令已发送。", map[string]string{"start": "开机", "stop": "关机"}[action]), account.ID, map[string]string{"账号": masked(account.AccessKeyID), "实例": account.InstanceID, "Cron": expression})
@@ -597,8 +633,10 @@ func (e *Engine) control(ctx context.Context, accountID int64, action, source st
 	if action == "stop" {
 		status = domain.StatusStopping
 	}
-	if err = e.store.UpdateRuntime(ctx, account.ID, account.TrafficUsed, status, time.Now().UTC()); err != nil {
-		return "", err
+	if updated, writeErr := e.store.UpdateRuntimeForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, account.TrafficUsed, status, account.UpdatedAt); writeErr != nil {
+		return "", writeErr
+	} else if !updated {
+		return "account configuration changed concurrently; skipped stale write", nil
 	}
 	message := fmt.Sprintf("%s控制实例 [%s]：%s", source, masked(account.AccessKeyID), action)
 	_ = e.store.AddLog(ctx, "audit", message)
@@ -759,6 +797,16 @@ func dailyReportKey(account domain.Account, cycleDate string) string {
 	return fmt.Sprintf("daily_report:%d:%s:%s", account.ID, compactDate(cycleDate), scheduleTimeKey(configuredTime))
 }
 
+func inKeepAliveWindow(account domain.Account, now time.Time) bool {
+	if !account.ScheduleEnabled {
+		return true
+	}
+	if usesSimpleSchedule(account) {
+		return inTimeRange(now.Format("15:04"), account.StartTime, account.StopTime)
+	}
+	return scheduler.InRunningWindow(account.StartCron, account.StopCron, now)
+}
+
 func usesSimpleSchedule(account domain.Account) bool {
 	if !account.ScheduleEnabled {
 		return false
@@ -799,10 +847,19 @@ func transient(status string) bool {
 }
 
 func usagePercent(traffic, maxTraffic float64) float64 {
+	traffic = finiteTrafficValue(traffic)
+	maxTraffic = finiteTrafficValue(maxTraffic)
 	if maxTraffic <= 0 {
 		return 0
 	}
-	return math.Round((traffic/maxTraffic)*10000) / 100
+	pct := (traffic / maxTraffic) * 100
+	if math.IsInf(pct, 1) {
+		return math.MaxFloat64
+	}
+	if math.IsNaN(pct) || math.IsInf(pct, 0) {
+		return 0
+	}
+	return roundTwoDecimals(pct)
 }
 
 func masked(accessKeyID string) string {
@@ -837,8 +894,8 @@ func (e *Engine) Summary(ctx context.Context) ([]domain.AccountSummary, time.Tim
 		}
 		percentage := usagePercent(account.TrafficUsed, account.MaxTraffic)
 		item := domain.AccountSummary{
-			ID: account.ID, Account: masked(account.AccessKeyID), Remark: account.Remark, Region: account.RegionID, RegionName: RegionName(account.RegionID),
-			FlowTotal: account.MaxTraffic, FlowUsed: math.Round(account.TrafficUsed*100) / 100, Percentage: percentage, Threshold: config.TrafficThreshold,
+			ID: account.ID, Account: masked(account.AccessKeyID), TrafficScope: trafficScopeKey(account.AccessKeyID, account.RegionID), Remark: account.Remark, Region: account.RegionID, RegionName: RegionName(account.RegionID),
+			FlowTotal: finiteTrafficValue(account.MaxTraffic), FlowUsed: roundTwoDecimals(account.TrafficUsed), Percentage: percentage, Threshold: config.TrafficThreshold,
 			OverThreshold: percentage >= float64(config.TrafficThreshold), InstanceStatus: account.InstanceStatus, PublicIP: account.PublicIP, PublicIPv6: account.PublicIPv6, LastUpdated: account.UpdatedAt,
 			Stale:     account.UpdatedAt.IsZero() || time.Since(account.UpdatedAt) > time.Duration(max(config.APIInterval*2, 180))*time.Second,
 			KeepAlive: account.KeepAlive, ShutdownMode: account.ShutdownMode, ScheduleEnabled: account.ScheduleEnabled, ScheduleMode: mode, StartTime: account.StartTime, StopTime: account.StopTime, DailyReport: account.DailyReport, DailyReportTime: account.DailyReportTime,
@@ -866,6 +923,124 @@ func (e *Engine) Summary(ctx context.Context) ([]domain.AccountSummary, time.Tim
 		result = append(result, item)
 	}
 	return result, lastRun, nil
+}
+
+func trafficScopeKey(accessKeyID, regionID string) string {
+	ak := strings.TrimSpace(accessKeyID)
+	if ak == "" {
+		return ""
+	}
+	class := aliyun.TrafficClass(strings.TrimSpace(regionID))
+	sum := sha256.Sum256([]byte(ak + "\x00" + class))
+	return fmt.Sprintf("%s:%x", class, sum[:8])
+}
+
+func finiteTrafficValue(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+func roundTwoDecimals(v float64) float64 {
+	v = finiteTrafficValue(v)
+	rounded := math.Round(v*100) / 100
+	if math.IsNaN(rounded) || math.IsInf(rounded, 0) {
+		return v
+	}
+	return rounded
+}
+
+func roundThreeDecimals(v float64) float64 {
+	v = finiteTrafficValue(v)
+	rounded := math.Round(v*1000) / 1000
+	if math.IsNaN(rounded) || math.IsInf(rounded, 0) {
+		return v
+	}
+	return rounded
+}
+
+func safeAddTraffic(a, b float64) float64 {
+	sum := finiteTrafficValue(a) + finiteTrafficValue(b)
+	if math.IsInf(sum, 1) {
+		return math.MaxFloat64
+	}
+	if math.IsInf(sum, -1) || math.IsNaN(sum) {
+		return 0
+	}
+	return sum
+}
+
+// AggregateTraffic sums used and total CDT traffic deduplicated by shared account+region class scope.
+func AggregateTraffic(accounts []domain.AccountSummary) (totalUsed, totalQuota float64) {
+	return AggregateTrafficAt(accounts, time.Time{})
+}
+
+// AggregateTrafficAt behaves like AggregateTraffic, but when maxValidTime is non-zero it
+// demotes future-dated timestamps (e.g., from host clock rollback) below valid non-future samples.
+func AggregateTrafficAt(accounts []domain.AccountSummary, maxValidTime time.Time) (totalUsed, totalQuota float64) {
+	type poolAgg struct {
+		used      float64
+		quota     float64
+		updatedAt time.Time
+		timeRank  int // 0=unset/zero, 1=future-skewed, 2=valid non-future
+	}
+	classifyTime := func(ts time.Time) int {
+		if ts.IsZero() || ts.Unix() <= 0 {
+			return 0
+		}
+		if !maxValidTime.IsZero() && ts.After(maxValidTime) {
+			return 1
+		}
+		return 2
+	}
+	byScope := make(map[string]poolAgg, len(accounts))
+	order := make([]string, 0, len(accounts))
+	for _, a := range accounts {
+		flowUsed := finiteTrafficValue(a.FlowUsed)
+		flowTotal := finiteTrafficValue(a.FlowTotal)
+		scope := strings.TrimSpace(a.TrafficScope)
+		if scope == "" {
+			scope = fmt.Sprintf("account:%d", a.ID)
+		}
+		rank := classifyTime(a.LastUpdated)
+		prev, seen := byScope[scope]
+		if !seen {
+			order = append(order, scope)
+			byScope[scope] = poolAgg{
+				used:      flowUsed,
+				quota:     flowTotal,
+				updatedAt: a.LastUpdated,
+				timeRank:  rank,
+			}
+			continue
+		}
+		if flowTotal > prev.quota {
+			prev.quota = flowTotal
+		}
+		switch {
+		case rank > prev.timeRank:
+			prev.used = flowUsed
+			prev.updatedAt = a.LastUpdated
+			prev.timeRank = rank
+		case rank == prev.timeRank && rank > 0:
+			if a.LastUpdated.After(prev.updatedAt) {
+				prev.used = flowUsed
+				prev.updatedAt = a.LastUpdated
+			} else if a.LastUpdated.Equal(prev.updatedAt) && flowUsed > prev.used {
+				prev.used = flowUsed
+			}
+		case rank == 0 && prev.timeRank == 0 && flowUsed > prev.used:
+			prev.used = flowUsed
+		}
+		byScope[scope] = prev
+	}
+	for _, scope := range order {
+		agg := byScope[scope]
+		totalUsed = safeAddTraffic(totalUsed, agg.used)
+		totalQuota = safeAddTraffic(totalQuota, agg.quota)
+	}
+	return roundTwoDecimals(totalUsed), roundTwoDecimals(totalQuota)
 }
 
 func RegionName(region string) string {
@@ -1018,29 +1193,37 @@ func (e *Engine) EnqueueDailyReport(ctx context.Context, force bool) (domain.Job
 }
 
 func (e *Engine) findStartTrafficFor24Hours(ctx context.Context, accountID int64, now time.Time) float64 {
-	if traffic, ok := e.store.Traffic24HoursAgo(ctx, accountID, now); ok {
-		return traffic
+	return e.findStartTrafficFor24HoursBaseline(ctx, accountID, now).Traffic
+}
+
+func (e *Engine) findStartTrafficFor24HoursBaseline(ctx context.Context, accountID int64, now time.Time) store.TrafficBaseline {
+	if base := e.store.Traffic24HoursAgoBaseline(ctx, accountID, now); base.Tier > 0 {
+		return base
 	}
-	if traffic, ok := e.store.EarliestTrafficSince(ctx, accountID, now.Add(-24*time.Hour).Unix()); ok {
-		return traffic
+	if base := e.store.EarliestTrafficSinceBaseline(ctx, accountID, now.Add(-24*time.Hour).Unix()); base.Tier > 0 {
+		return base
 	}
-	return 0
+	return store.TrafficBaseline{}
 }
 
 func (e *Engine) findStartTrafficForSchedule(ctx context.Context, accountID int64, now time.Time, startTime, stopTime string) float64 {
+	return e.findStartTrafficForScheduleBaseline(ctx, accountID, now, startTime, stopTime).Traffic
+}
+
+func (e *Engine) findStartTrafficForScheduleBaseline(ctx context.Context, accountID int64, now time.Time, startTime, stopTime string) store.TrafficBaseline {
 	parsed, err := parseClockTime(startTime)
 	if err != nil {
-		return e.findStartTrafficFor24Hours(ctx, accountID, now)
+		return e.findStartTrafficFor24HoursBaseline(ctx, accountID, now)
 	}
 	date := now
 	if overnightSchedule(startTime, stopTime) && now.Hour()*60+now.Minute() < parsed.Hour()*60+parsed.Minute() {
 		date = now.AddDate(0, 0, -1)
 	}
 	target := time.Date(date.Year(), date.Month(), date.Day(), parsed.Hour(), parsed.Minute(), 0, 0, now.Location())
-	if traffic, ok := e.store.TrafficAroundTime(ctx, accountID, target); ok {
-		return traffic
+	if base := e.store.TrafficAroundTimeBaseline(ctx, accountID, target); base.Tier > 0 {
+		return base
 	}
-	return e.findStartTrafficFor24Hours(ctx, accountID, now)
+	return e.findStartTrafficFor24HoursBaseline(ctx, accountID, now)
 }
 
 func formatTrafficGB(gb float64) string {
@@ -1057,6 +1240,18 @@ func formatTrafficGB(gb float64) string {
 }
 
 func (e *Engine) calculateInstanceConsumption(ctx context.Context, acc domain.Account, now time.Time, dateStr string, force bool) (float64, string) {
+	detail := e.calculateInstanceConsumptionDetail(ctx, acc, now, dateStr, force)
+	return detail.consumed, detail.periodDesc
+}
+
+type consumptionDetail struct {
+	consumed       float64
+	periodDesc     string
+	baselineTier   int
+	baselineOffset int64
+}
+
+func (e *Engine) calculateInstanceConsumptionDetail(ctx context.Context, acc domain.Account, now time.Time, dateStr string, force bool) consumptionDetail {
 	if usesSimpleSchedule(acc) && !force {
 		dateStr = scheduleCycleDate(now, acc.StartTime, acc.StopTime)
 	}
@@ -1068,25 +1263,30 @@ func (e *Engine) calculateInstanceConsumption(ctx context.Context, acc domain.Ac
 	}
 	consumed := 0.0
 	periodDesc := ""
+	var base store.TrafficBaseline
 	if force {
 		periodDesc = "测试推送（前24小时）"
-		startTraffic := e.findStartTrafficFor24Hours(ctx, acc.ID, now)
-		consumed = acc.TrafficUsed - startTraffic
+		base = e.findStartTrafficFor24HoursBaseline(ctx, acc.ID, now)
+		consumed = acc.TrafficUsed - base.Traffic
 	} else if usesSimpleSchedule(acc) {
 		periodDesc = fmt.Sprintf("定时时段 (%s ~ %s)", acc.StartTime, acc.StopTime)
-		startTraffic := snap.StartTraffic
-		if startTraffic < 0 {
-			startTraffic = e.findStartTrafficForSchedule(ctx, acc.ID, now, acc.StartTime, acc.StopTime)
+		if snap.StartTraffic >= 0 {
+			base = store.TrafficBaseline{Traffic: snap.StartTraffic, Tier: 4}
+		} else {
+			base = e.findStartTrafficForScheduleBaseline(ctx, acc.ID, now, acc.StartTime, acc.StopTime)
 		}
 		if snap.StopTraffic >= 0 {
-			consumed = snap.StopTraffic - startTraffic
+			consumed = snap.StopTraffic - base.Traffic
+			if snap.StartTraffic >= 0 {
+				base.Tier = 5
+			}
 		} else {
-			consumed = acc.TrafficUsed - startTraffic
+			consumed = acc.TrafficUsed - base.Traffic
 		}
 	} else {
 		periodDesc = "前24小时运行"
-		startTraffic := e.findStartTrafficFor24Hours(ctx, acc.ID, now)
-		consumed = acc.TrafficUsed - startTraffic
+		base = e.findStartTrafficFor24HoursBaseline(ctx, acc.ID, now)
+		consumed = acc.TrafficUsed - base.Traffic
 	}
 	if acc.TrafficUsed < 0 {
 		consumed = 0
@@ -1098,8 +1298,21 @@ func (e *Engine) calculateInstanceConsumption(ctx context.Context, acc domain.Ac
 			consumed = 0
 		}
 	}
-	consumed = math.Round(consumed*1000) / 1000
-	return consumed, periodDesc
+	consumed = roundThreeDecimals(consumed)
+	return consumptionDetail{
+		consumed:       consumed,
+		periodDesc:     periodDesc,
+		baselineTier:   base.Tier,
+		baselineOffset: base.OffsetSec,
+	}
+}
+
+var cdtBillingZone = time.FixedZone("CST", 8*3600)
+
+func sameCDTBillingMonthCST(a, b time.Time) bool {
+	ta := a.In(cdtBillingZone)
+	tb := b.In(cdtBillingZone)
+	return ta.Year() == tb.Year() && ta.Month() == tb.Month()
 }
 
 // Refresh the persisted traffic value before building a report. Standalone
@@ -1112,7 +1325,8 @@ func (e *Engine) refreshTrafficForReport(ctx context.Context, account domain.Acc
 	if maxAge < 0 {
 		maxAge = 10 * time.Minute
 	}
-	if account.TrafficUsed > 0 && !account.UpdatedAt.IsZero() {
+	wallNow := time.Now()
+	if account.TrafficUsed > 0 && !account.UpdatedAt.IsZero() && sameCDTBillingMonthCST(account.UpdatedAt, wallNow) {
 		age := time.Since(account.UpdatedAt)
 		if age >= 0 && age < maxAge {
 			return account, nil
@@ -1124,26 +1338,62 @@ func (e *Engine) refreshTrafficForReport(ctx context.Context, account domain.Acc
 	// A monitor job may have refreshed the account while this report waited
 	// for its per-account lock.
 	latest, err := e.store.GetAccount(ctx, account.ID)
-	if err == nil && latest.TrafficUsed > 0 && !latest.UpdatedAt.IsZero() && time.Since(latest.UpdatedAt) < maxAge {
-		return latest, nil
+	wallNow = time.Now()
+	if err == nil && latest.TrafficUsed > 0 && !latest.UpdatedAt.IsZero() && sameCDTBillingMonthCST(latest.UpdatedAt, wallNow) {
+		age := time.Since(latest.UpdatedAt)
+		if age >= 0 && age < maxAge {
+			return latest, nil
+		}
 	}
 
+	clearStaleMonth := func(a domain.Account) domain.Account {
+		if !a.UpdatedAt.IsZero() && !sameCDTBillingMonthCST(a.UpdatedAt, time.Now()) {
+			a.TrafficUsed = 0
+			a.UpdatedAt = time.Time{}
+		}
+		return a
+	}
 	secret, err := e.store.AccountSecret(ctx, account.ID)
 	if err != nil {
-		return account, err
+		return clearStaleMonth(account), err
 	}
-	traffic, err := e.provider.GetTraffic(ctx, account, secret)
+	type trafficAtProvider interface {
+		GetTrafficAt(ctx context.Context, account domain.Account, secret string) (float64, time.Time, error)
+	}
+	var traffic float64
+	var reqStartedAt time.Time
+	if tp, ok := e.provider.(trafficAtProvider); ok {
+		traffic, reqStartedAt, err = tp.GetTrafficAt(ctx, account, secret)
+		if err == nil && reqStartedAt.IsZero() {
+			reqStartedAt = time.Now().UTC()
+		}
+	} else {
+		reqStartedAt = time.Now().UTC()
+		traffic, err = e.provider.GetTraffic(ctx, account, secret)
+		if err == nil && !sameCDTBillingMonthCST(reqStartedAt, time.Now()) {
+			err = errors.New("CDT traffic query straddled billing month boundary")
+		}
+	}
 	if err != nil {
 		_ = e.store.AddLog(ctx, "error", fmt.Sprintf("日报流量查询失败 [%s]: %v", masked(account.AccessKeyID), err))
-		return account, err
+		return clearStaleMonth(account), err
 	}
-	updatedAt := time.Now().UTC()
-	if err = e.store.UpdateRuntime(ctx, account.ID, traffic, account.InstanceStatus, updatedAt); err != nil {
-		return account, err
+	if !sameCDTBillingMonthCST(reqStartedAt, time.Now()) {
+		return clearStaleMonth(account), errors.New("CDT traffic sample is from previous billing month")
 	}
-	_ = e.store.AddTrafficStats(ctx, account.ID, traffic, now)
+	updated, err := e.store.UpdateTrafficForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, reqStartedAt)
+	if err != nil {
+		return clearStaleMonth(account), err
+	}
+	if !updated {
+		if current, getErr := e.store.GetAccount(ctx, account.ID); getErr == nil {
+			return clearStaleMonth(current), nil
+		}
+		return clearStaleMonth(account), nil
+	}
+	_, _ = e.store.AddTrafficStatsForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, now)
 	account.TrafficUsed = traffic
-	account.UpdatedAt = updatedAt
+	account.UpdatedAt = reqStartedAt
 	return account, nil
 }
 
@@ -1161,12 +1411,55 @@ func (e *Engine) refreshTrafficForDailyReport(ctx context.Context, account domai
 }
 
 type instanceReportItem struct {
-	account     domain.Account
-	consumed    float64
-	periodDesc  string
-	monthlyCost *float64
-	balance     *float64
-	currency    string
+	account        domain.Account
+	consumed       float64
+	periodDesc     string
+	baselineTier   int
+	baselineOffset int64
+	monthlyCost    *float64
+	balance        *float64
+	currency       string
+}
+
+type reportWindowAgg struct {
+	consumed       float64
+	baselineTier   int
+	baselineOffset int64
+	updatedAt      time.Time
+	timeRank       int
+	isFresh        bool
+}
+
+func classifyReportTime(ts, maxValidTime time.Time) int {
+	if ts.IsZero() || ts.Unix() <= 0 {
+		return 0
+	}
+	if !maxValidTime.IsZero() && ts.After(maxValidTime) {
+		return 1
+	}
+	return 2
+}
+
+// betterPoolReportSample uses a strict lexicographical order on (timeRank, isFresh,
+// baselineTier, -baselineOffset, updatedAt, consumed) so winner selection is associative
+// and independent of account iteration order.
+func betterPoolReportSample(cand, prev reportWindowAgg) bool {
+	if cand.timeRank != prev.timeRank {
+		return cand.timeRank > prev.timeRank
+	}
+	if cand.isFresh != prev.isFresh {
+		return cand.isFresh
+	}
+	if cand.baselineTier != prev.baselineTier {
+		return cand.baselineTier > prev.baselineTier
+	}
+	if cand.baselineTier > 0 && cand.baselineOffset != prev.baselineOffset {
+		return cand.baselineOffset < prev.baselineOffset
+	}
+	if cand.timeRank > 0 && !cand.updatedAt.Equal(prev.updatedAt) {
+		return cand.updatedAt.After(prev.updatedAt)
+	}
+	return cand.consumed > prev.consumed
 }
 
 func (e *Engine) generateAndSendDailyReport(ctx context.Context, force bool, targetAccountID ...int64) (string, error) {
@@ -1347,13 +1640,15 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 			return "", fmt.Errorf("refresh scheduled report traffic: %w", refreshErr)
 		}
 		acc = refreshed
-		consumed, periodDesc := e.calculateInstanceConsumption(ctx, acc, now, dateStr, force)
+		detail := e.calculateInstanceConsumptionDetail(ctx, acc, now, dateStr, force)
 
 		item := instanceReportItem{
-			account:    acc,
-			consumed:   consumed,
-			periodDesc: periodDesc,
-			currency:   "¥",
+			account:        acc,
+			consumed:       detail.consumed,
+			periodDesc:     detail.periodDesc,
+			baselineTier:   detail.baselineTier,
+			baselineOffset: detail.baselineOffset,
+			currency:       "¥",
 		}
 		if acc.SiteType == "international" {
 			item.currency = "$"
@@ -1393,8 +1688,23 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 	}
 
 	totalConsumed := 0.0
-	totalMonthTraffic := 0.0
-	totalMaxTraffic := 0.0
+	maxValidTime := time.Now().UTC().Add(time.Minute)
+	windowLatest := make(map[string]time.Time, len(items))
+	for _, it := range items {
+		scope := trafficScopeKey(it.account.AccessKeyID, it.account.RegionID)
+		if scope == "" {
+			scope = fmt.Sprintf("account:%d", it.account.ID)
+		}
+		windowKey := scope + "\x00" + it.periodDesc
+		if classifyReportTime(it.account.UpdatedAt, maxValidTime) == 2 {
+			if prevTS, seen := windowLatest[windowKey]; !seen || it.account.UpdatedAt.After(prevTS) {
+				windowLatest[windowKey] = it.account.UpdatedAt
+			}
+		}
+	}
+	consumedByScopeWindow := make(map[string]reportWindowAgg, len(items))
+	consumedOrder := make([]string, 0, len(items))
+	monthSummaries := make([]domain.AccountSummary, 0, len(items))
 	totalCostCNY := 0.0
 	totalCostUSD := 0.0
 	totalBalanceCNY := 0.0
@@ -1403,9 +1713,35 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 	hasBalance := false
 
 	for _, it := range items {
-		totalConsumed += it.consumed
-		totalMonthTraffic += it.account.TrafficUsed
-		totalMaxTraffic += it.account.MaxTraffic
+		scope := trafficScopeKey(it.account.AccessKeyID, it.account.RegionID)
+		if scope == "" {
+			scope = fmt.Sprintf("account:%d", it.account.ID)
+		}
+		monthSummaries = append(monthSummaries, domain.AccountSummary{
+			ID:           it.account.ID,
+			TrafficScope: scope,
+			FlowUsed:     it.account.TrafficUsed,
+			FlowTotal:    it.account.MaxTraffic,
+			LastUpdated:  it.account.UpdatedAt,
+		})
+		windowKey := scope + "\x00" + it.periodDesc
+		rank := classifyReportTime(it.account.UpdatedAt, maxValidTime)
+		latestTS, hasLatest := windowLatest[windowKey]
+		isFresh := rank == 2 && (!hasLatest || !it.account.UpdatedAt.Before(latestTS.Add(-2*time.Minute)))
+		cand := reportWindowAgg{
+			consumed:       finiteTrafficValue(it.consumed),
+			baselineTier:   it.baselineTier,
+			baselineOffset: it.baselineOffset,
+			updatedAt:      it.account.UpdatedAt,
+			timeRank:       rank,
+			isFresh:        isFresh,
+		}
+		if prev, seen := consumedByScopeWindow[windowKey]; !seen {
+			consumedOrder = append(consumedOrder, windowKey)
+			consumedByScopeWindow[windowKey] = cand
+		} else if betterPoolReportSample(cand, prev) {
+			consumedByScopeWindow[windowKey] = cand
+		}
 		if it.monthlyCost != nil {
 			hasCost = true
 			if it.currency == "$" {
@@ -1423,9 +1759,11 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 			}
 		}
 	}
-	totalConsumed = math.Round(totalConsumed*100) / 100
-	totalMonthTraffic = math.Round(totalMonthTraffic*100) / 100
-	totalMaxTraffic = math.Round(totalMaxTraffic*100) / 100
+	for _, key := range consumedOrder {
+		totalConsumed = safeAddTraffic(totalConsumed, consumedByScopeWindow[key].consumed)
+	}
+	totalConsumed = roundTwoDecimals(totalConsumed)
+	totalMonthTraffic, totalMaxTraffic := AggregateTrafficAt(monthSummaries, maxValidTime)
 
 	var sb strings.Builder
 	sb.WriteString("【CDT Monitor 每日消费与流量日报】\n")

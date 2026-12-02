@@ -9,6 +9,7 @@ CDT Monitor 是一个用于阿里云 CDT 流量监控、ECS 实例自动化控�
 
 - 多阿里云账号、地域和 ECS 实例集中管理。
 - CDT 国内/海外流量分类聚合与用量历史图表。
+- 同一阿里云账号下多台实例共享同一 CDT 流量池时，总量按流量池去重统计，只计一次；实例卡片会标注「账号共享」。
 - 可配置流量阈值，支持“停机并通知”和“仅通知”。
 - 普通停机 `KeepCharging` 和节省停机 `StopCharging`。
 - 每日定时开关机，任务延迟或进程重启后提供短窗口补偿。
@@ -22,6 +23,8 @@ CDT Monitor 是一个用于阿里云 CDT 流量监控、ECS 实例自动化控�
 - 自动清理日志/统计，健康检查和 JSON 容器日志。
 - 原 PHP SQLite 数据库可原地升级；启动前请先备份 `data/data.sqlite`。
 - 日报推送，精准掌握每台实例流量消耗情况
+- 数据备份与恢复：本地导出/导入、口令加密备份，以及 WebDAV / S3 云端备份。
+- 可选扩展机制（默认关闭）：内置 DDNS 扩展支持 Cloudflare、DNSPod、阿里云 DNS、华为云 DNS 四家服务商，支持优先级故障切换、流量差值均衡与额度耗尽接力，并与定时开关机编排联动。
 ## 截图
 | ![https://assets.qninq.cn/qning/Mj50xXuE.webp](https://assets.qninq.cn/qning/Mj50xXuE.webp) | ![https://assets.qninq.cn/qning/049BVuDm.webp](https://assets.qninq.cn/qning/049BVuDm.webp) | ![https://assets.qninq.cn/qning/vPQwvG0F.webp](https://assets.qninq.cn/qning/vPQwvG0F.webp) |
 |---|---|---|
@@ -145,6 +148,16 @@ Windows：
 新版不会重排账号或日志自增 ID。账号主键保持稳定，历史统计不会因为保存配置而重新绑定。
 
 > `data/master.key` 是解密凭据的必要文件，必须与 SQLite 一起备份。丢失该文件后无法恢复已加密 Secret。
+
+## 可选扩展：DDNS
+
+扩展在「设置 → 扩展」中按需启用，默认关闭；关闭时核心功能与界面不受任何影响。
+
+内置的 DDNS 扩展启用后，设置中会出现 DDNS 页（含「编排 / 账号」两个次级页签）：
+
+- 账号页维护 DNS 服务商账号（Cloudflare、DNSPod、阿里云 DNS、华为云 DNS），凭据加密保存，并可一键校验连通性与可见域名；未绑定账号的记录可使用全局 Cloudflare 密钥。
+- 编排页把一条 DNS 记录绑定到一组候选实例：实例运行且 IP 可用时自动把解析切到当前生效成员，成员异常时自动切换。切换策略可选优先级故障切换、流量差值均衡（默认差值 10 GB）或额度耗尽接力（默认 95%）；成员临近定时停机时会自动提前切走。
+- 已绑定的实例会在控制台卡片 IP 旁出现带分组色点的 DDNS 标记，点击可直达 DDNS 设置。
 
 ## API Key 与小组件 API
 

@@ -2,15 +2,19 @@ import { Children, cloneElement, isValidElement, lazy, Suspense, useCallback, us
 import type { CSSProperties, ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import {
-	  Activity, AlertTriangle, ArrowLeft, ArrowRight, Bell, CalendarClock, Check, ChevronDown, ChevronRight, CircleDollarSign,
+	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, Blocks, CalendarClock, Check, ChevronDown, ChevronRight, CircleDollarSign,
 	  Clock3, Cloud, Copy, Database, ExternalLink, Eye, EyeOff, FileClock, FileText, Fingerprint, Gauge,
-	  Globe2, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin,
+	  Globe2, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin, Waypoints,
   Mail, Menu, Play, Plus, Power, RefreshCw, Save, Search, Server, Settings, ShieldCheck,
   Trash2, UserCog, Webhook, X, Zap,
 } from 'lucide-react'
 import { APIError, api, fetchLatestReleaseFromGitHub, waitForJob } from './api'
 import TimePicker from './TimePicker'
 import { ThemeMenu } from './Appearance'
+import { BackupSettings } from './BackupSettings'
+import { ExtensionsSettings, type ExtensionStatus } from './ExtensionsSettings'
+import { decodeCreationOptions, decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
+import { ElegantSelect, Field, Segmented, SelectField, ToggleRow, type SelectOption } from './controls'
 import {
   APIKeyRecord, Account, AccountSummary, Config, History, Job, LogEntry, PasskeyRecord,
   StatusResponse, SystemInfo, defaultConfig, emptyAccount,
@@ -19,10 +23,9 @@ import {
 type Phase = 'loading' | 'setup' | 'login' | 'dashboard' | 'fatal'
 type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string }
 type PasskeyCeremony = { session_id: string; public_key: { publicKey: Record<string, unknown> } }
-type SelectOption = { value: string; label: string; meta?: string }
-type SelectPosition = { left: number; top: number; width: number; maxHeight: number; placement: 'up' | 'down' }
 
 const HistoryChart = lazy(() => import('./HistoryChart'))
+const DDNSExtension = lazy(() => import('./DDNSExtension'))
 
 const regions: SelectOption[] = [
   ['cn-hongkong', '中国香港'], ['cn-hangzhou', '华东 1（杭州）'], ['cn-shanghai', '华东 2（上海）'],
@@ -45,6 +48,7 @@ export default function App() {
   const [fatal, setFatal] = useState('')
   const [toasts, setToasts] = useState<Toast[]>([])
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<string>('general')
   const [adminOpen, setAdminOpen] = useState(false)
   const [historyAccount, setHistoryAccount] = useState<AccountSummary | null>(null)
 
@@ -110,7 +114,7 @@ export default function App() {
         status={status}
         config={config!}
         onRefresh={refreshStatus}
-        onSettings={() => setSettingsOpen(true)}
+        onSettings={(tab) => { setSettingsTab(tab ?? 'general'); setSettingsOpen(true) }}
         onAdmin={() => setAdminOpen(true)}
         onHistory={setHistoryAccount}
         onConfigChange={setConfig}
@@ -120,6 +124,7 @@ export default function App() {
       {settingsOpen && config && (
         <SettingsPanel
           initial={config}
+          initialTab={settingsTab}
           onClose={() => setSettingsOpen(false)}
           onSaved={(next) => { setConfig(next); setSettingsOpen(false); void refreshStatus(true) }}
           notify={notify}
@@ -273,17 +278,54 @@ function Login({ onComplete }: { onComplete: () => Promise<void> }) {
   )
 }
 
+function sumUniqueTrafficUsed(accounts: AccountSummary[]): number {
+  const byScope = new Map<string, { used: number; ts: number }>()
+  for (const account of accounts) {
+    const scope = account.traffic_scope?.trim() || `account:${account.id}`
+    const flowUsed = Number.isFinite(account.flow_used) ? account.flow_used : 0
+    const parsedTs = account.last_updated ? Date.parse(account.last_updated) : 0
+    const ts = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : 0
+    const prev = byScope.get(scope)
+    if (!prev || (ts > 0 && (prev.ts === 0 || ts > prev.ts)) || (ts === prev.ts && flowUsed > prev.used)) {
+      byScope.set(scope, { used: flowUsed, ts })
+    }
+  }
+  let sum = 0
+  for (const entry of byScope.values()) sum += entry.used
+  return Math.round(sum * 100) / 100
+}
+
 function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, onConfigChange, notify, onLogout }: {
-  status: StatusResponse; config: Config; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: () => void; onAdmin: () => void; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
+  status: StatusResponse; config: Config; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: (tab?: string) => void; onAdmin: () => void; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
 }) {
   const [configuringAccount, setConfiguringAccount] = useState<Account | null>(null)
+  const [ddnsMembership, setDDNSMembership] = useState<Record<string, { record_id: number; name: string; color: string }>>({})
+  useEffect(() => {
+    let cancelled = false
+    api<{ extensions: ExtensionStatus[] }>('/api/v1/extensions')
+      .then(async (res) => {
+        if (cancelled || !Array.isArray(res?.extensions)) return
+        if (!res.extensions.some((ext) => ext.id === 'ddns' && ext.enabled)) return
+        const m = await api<{ membership: Record<string, { record_id: number; name: string; color: string }> }>('/api/v1/extensions/ddns/membership')
+        if (!cancelled && m?.membership && typeof m.membership === 'object') setDDNSMembership(m.membership)
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
 	const [ipSelection, setIPSelection] = useState<{ account: AccountSummary; anchor: HTMLElement } | null>(null)
   const [busy, setBusy] = useState<Record<number, string>>({})
   const [mobileMenu, setMobileMenu] = useState(false)
   const [refreshingAll, setRefreshingAll] = useState(false)
   const running = status.accounts.filter((account) => account.instance_status === 'Running').length
   const warning = status.accounts.filter((account) => account.over_threshold).length
-  const used = status.accounts.reduce((sum, account) => sum + account.flow_used, 0)
+  const used = typeof status.total_flow_used === 'number' && Number.isFinite(status.total_flow_used)
+    ? status.total_flow_used
+    : sumUniqueTrafficUsed(status.accounts)
+  const scopeCounts = new Map<string, number>()
+  for (const account of status.accounts) {
+    const scope = account.traffic_scope?.trim()
+    if (scope) scopeCounts.set(scope, (scopeCounts.get(scope) ?? 0) + 1)
+  }
   const heartbeatAge = status.system_last_run ? Math.floor((Date.now() - new Date(status.system_last_run).getTime()) / 1000) : Infinity
 
   const openInstanceSettings = (accountSummary: AccountSummary) => {
@@ -391,10 +433,10 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
 
       <div className="section-heading"><div><p className="eyebrow">MANAGED INSTANCES</p><h2>实例与流量</h2></div><span>{status.accounts.length} 个配置</span></div>
       {status.accounts.length === 0 ? (
-        <button className="empty-state" onClick={onSettings}><Cloud /><h3>添加第一个云端实例</h3><p>进入设置完成 AccessKey 与实例信息配置</p><span>打开设置<ChevronRight size={16} /></span></button>
+        <button className="empty-state" onClick={() => onSettings()}><Cloud /><h3>添加第一个云端实例</h3><p>进入设置完成 AccessKey 与实例信息配置</p><span>打开设置<ChevronRight size={16} /></span></button>
       ) : (
         <section className="account-grid">
-			          {status.accounts.map((account) => <AccountCard key={account.id} account={account} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} />)}
+			          {status.accounts.map((account) => <AccountCard key={account.id} account={account} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} />)}
         </section>
       )}
       {configuringAccount && (
@@ -416,7 +458,7 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
   )
 }
 
-function AccountCard({ account, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP }: { account: AccountSummary; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void }) {
+function AccountCard({ account, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS }: { account: AccountSummary; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void }) {
   const statusTone = statusClass(account.instance_status)
   const currency = account.currency === 'USD' ? '$' : '¥'
   const hasBilling = account.monthly_cost !== undefined || account.balance !== undefined
@@ -425,13 +467,13 @@ function AccountCard({ account, busy, keepAlive, billingEnabled, onAction, onCon
     <article className={`glass-card account-card ${account.over_threshold ? 'account-card--alert' : ''}`}>
 	      <header className="account-card__header">
         <div className={`status-icon ${statusTone}`}><Server size={20} /></div>
-	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button></div></div>
+	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><i style={{ background: ddnsEntry.color || '#64748b' }} /><Waypoints size={13} />DDNS</button>}</div></div>
         <div className="account-card__side">
           <div className={`status-pill ${statusTone}`}><i />{statusLabel(account.instance_status)}</div>
           {billingEnabled && <div className="account-billing" aria-label="账单与余额"><div><span>本月费用</span><b>{account.monthly_cost === undefined ? '待同步' : `${currency}${account.monthly_cost.toFixed(2)}`}</b></div><div><span>账户余额</span><b>{account.balance === undefined ? '待同步' : `${currency}${account.balance.toFixed(2)}`}</b></div><small className={account.billing_error ? 'billing-error' : ''}>{account.billing_error || (hasBilling ? '已同步' : '待同步')}</small></div>}
         </div>
       </header>
-      <div className="traffic-value"><div><span>本月 CDT 流量</span><strong>{account.flow_used.toFixed(2)}</strong><small> / {account.flow_total.toFixed(0)} GB</small></div><button className="mini-icon" onClick={onHistory} aria-label="查看历史流量"><HistoryIcon size={17} /></button></div>
+      <div className="traffic-value"><div><span>{sharedTraffic ? '本月 CDT 流量 · 账号共享' : '本月 CDT 流量'}</span><strong>{account.flow_used.toFixed(2)}</strong><small> / {account.flow_total.toFixed(0)} GB</small></div><button className="mini-icon" onClick={onHistory} aria-label="查看历史流量"><HistoryIcon size={17} /></button></div>
       <div className="progress-track"><i style={{ width: `${Math.min(100, account.percentage)}%` }} className={account.over_threshold ? 'danger' : account.percentage >= account.threshold * .8 ? 'warning' : ''} /></div>
       <div className="progress-meta"><span>{account.percentage.toFixed(2)}% 已使用</span><span>阈值 {account.threshold}%</span></div>
       <footer className="account-card__footer">
@@ -628,10 +670,30 @@ function InstanceSettingsModal({
   )
 }
 
-function SettingsPanel({ initial, onClose, onSaved, notify }: { initial: Config; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
-  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'logs' | 'about'>('general')
+function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { initial: Config; initialTab?: string; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
+  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'extensions' | 'ddns' | 'logs' | 'about'>((initialTab as 'general' | undefined) || 'general')
   const [config, setConfig] = useState<Config>(() => structuredClone(initial))
   const [busy, setBusy] = useState(false)
+  const [enabledExtensions, setEnabledExtensions] = useState<string[]>([])
+
+  const syncEnabledExtensions = useCallback((list: ExtensionStatus[]) => {
+    const active = list.filter((ext) => ext.enabled).map((ext) => ext.id)
+    setEnabledExtensions(active)
+    setTab((current) => (current === 'ddns' && !active.includes('ddns') ? 'extensions' : current))
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    void api<{ extensions: ExtensionStatus[] }>('/api/v1/extensions')
+      .then((res) => {
+        if (!cancelled) syncEnabledExtensions(res.extensions || [])
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [syncEnabledExtensions])
+
+  const ddnsEnabled = enabledExtensions.includes('ddns')
+
   const save = async () => {
     setBusy(true)
     try {
@@ -648,9 +710,17 @@ function SettingsPanel({ initial, onClose, onSaved, notify }: { initial: Config;
     } catch (error) { notify(error instanceof Error ? error.message : '保存失败', 'error') }
     finally { setBusy(false) }
   }
-  const tabs = [
-    ['general', <Settings />, '系统'], ['accounts', <Server />, '实例'], ['notify', <Bell />, '通知'], ['keys', <KeyRound />, 'API Key'], ['logs', <FileClock />, '日志'], ['about', <Info />, '关于'],
-  ] as const
+  const tabs: Array<readonly [typeof tab, ReactElement, string]> = [
+    ['general', <Settings />, '系统'],
+    ['accounts', <Server />, '实例'],
+    ['notify', <Bell />, '通知'],
+    ['keys', <KeyRound />, 'API Key'],
+    ['backup', <Archive />, '备份'],
+    ['extensions', <Blocks />, '扩展'],
+    ...(ddnsEnabled ? [['ddns', <Waypoints />, 'DDNS'] as const] : []),
+    ['logs', <FileClock />, '日志'],
+    ['about', <Info />, '关于'],
+  ]
   return (
     <div className="modal-layer" role="dialog" aria-modal="true" aria-label="系统设置">
       <div className="modal-scrim" onClick={onClose} />
@@ -662,10 +732,23 @@ function SettingsPanel({ initial, onClose, onSaved, notify }: { initial: Config;
           {tab === 'accounts' && <AccountSettings config={config} onChange={setConfig} />}
           {tab === 'notify' && <NotificationSettings config={config} onChange={setConfig} notify={notify} />}
           {tab === 'keys' && <APIKeySettings notify={notify} />}
+          {tab === 'backup' && <BackupSettings config={config} onChange={setConfig} notify={notify} />}
+          {tab === 'extensions' && (
+            <ExtensionsSettings
+              notify={notify}
+              onStatusChange={syncEnabledExtensions}
+              onOpenExtension={(id) => { if (id === 'ddns') setTab('ddns') }}
+            />
+          )}
+          {tab === 'ddns' && ddnsEnabled && (
+            <Suspense fallback={<div className="subtle-empty"><LoaderCircle className="spin" />加载 DDNS 模块</div>}>
+              <DDNSExtension accounts={initial.accounts} notify={notify} />
+            </Suspense>
+          )}
           {tab === 'logs' && <LogSettings notify={notify} />}
           {tab === 'about' && <AboutSettings notify={notify} />}
         </div>
-        {(tab === 'general' || tab === 'accounts' || tab === 'notify') && <footer className="settings-footer"><button className="button button--primary" onClick={() => void save()} disabled={busy}>{busy ? <LoaderCircle className="spin" /> : <Save />}保存更改</button></footer>}
+        {(tab === 'general' || tab === 'accounts' || tab === 'notify' || tab === 'backup') && <footer className="settings-footer"><button className="button button--primary" onClick={() => void save()} disabled={busy}>{busy ? <LoaderCircle className="spin" /> : <Save />}保存更改</button></footer>}
       </section>
     </div>
   )
@@ -831,7 +914,7 @@ function CronScheduleEditor({ label, value, timezone, defaultCron, onChange }: {
 }
 
 function cronMode(value: string): 'off' | 'daily' | 'weekly' | 'monthly' | 'custom' {
-  if (!value.trim()) return 'off'
+  if (typeof value !== 'string' || !value.trim()) return 'off'
   const fields = value.trim().split(/\s+/)
   if (fields.length !== 5 || !/^\d+$/.test(fields[0]) || !/^\d+$/.test(fields[1]) || fields[3] !== '*') return 'custom'
   if (/^\d+$/.test(fields[2]) && fields[4] === '*') return 'monthly'
@@ -1106,154 +1189,8 @@ function StepDots({ current }: { current: number }) { return <div className="ste
 function Metric({ icon, label, value, suffix, tone = 'neutral' }: { icon: React.ReactNode; label: string; value: string; suffix: string; tone?: string }) { return <article className={`metric metric--${tone}`}><span className="metric-icon">{icon}</span><div><label>{label}</label><strong>{value}<small>{suffix}</small></strong></div></article> }
 function SectionTitle({ icon, title, subtitle }: { icon: React.ReactNode; title: string; subtitle: string }) { return <div className="section-title"><span>{icon}</span><div><p>{subtitle}</p><h3>{title}</h3></div></div> }
 
-function SelectField({ label, value, options, onChange, searchable = false, searchPlaceholder = '搜索选项' }: { label: string; value: string; options: SelectOption[]; onChange: (value: string) => void; searchable?: boolean; searchPlaceholder?: string }) {
-  const id = useId()
-  return <div className="field"><label htmlFor={id}>{label}</label><ElegantSelect id={id} value={value} options={options} onChange={onChange} searchable={searchable} searchPlaceholder={searchPlaceholder} /></div>
-}
 
-function ElegantSelect({ id, value, options, onChange, searchable, searchPlaceholder }: { id: string; value: string; options: SelectOption[]; onChange: (value: string) => void; searchable: boolean; searchPlaceholder: string }) {
-  const listId = `${id}-listbox`
-  const rootRef = useRef<HTMLDivElement>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
-  const searchRef = useRef<HTMLInputElement>(null)
-  const [open, setOpen] = useState(false)
-  const [query, setQuery] = useState('')
-  const [activeIndex, setActiveIndex] = useState(0)
-  const [position, setPosition] = useState<SelectPosition | null>(null)
-  const selected = options.find((option) => option.value === value)
-  const normalizedQuery = query.trim().toLocaleLowerCase('zh-CN')
-  const filteredOptions = searchable && normalizedQuery
-    ? options.filter((option) => `${option.label} ${option.meta || ''} ${option.value}`.toLocaleLowerCase('zh-CN').includes(normalizedQuery))
-    : options
-  const activeOptionId = open && filteredOptions[activeIndex] ? `${listId}-option-${activeIndex}` : undefined
-
-  const updatePosition = useCallback(() => {
-    const root = rootRef.current
-    if (!root) return
-    const rect = root.getBoundingClientRect()
-    const isMobile = window.matchMedia('(max-width: 640px)').matches
-    const viewport = window.visualViewport
-    const visibleTop = viewport?.offsetTop ?? 0
-    const visibleBottom = Math.min(window.innerHeight, visibleTop + (viewport?.height ?? window.innerHeight))
-    const modal = root.closest('.modal-layer')
-    const footer = modal?.querySelector<HTMLElement>('.settings-footer, .instance-settings-modal > footer')
-    const footerTop = footer?.getBoundingClientRect().top ?? visibleBottom
-    const menuBottom = Math.min(visibleBottom - 12, footerTop - (isMobile ? 8 : 0))
-    const availableBelow = Math.max(0, menuBottom - rect.bottom - 8)
-    const availableAbove = Math.max(0, rect.top - visibleTop - 12)
-    const visibleLeft = viewport?.offsetLeft ?? 0
-    const visibleRight = Math.min(window.innerWidth, visibleLeft + (viewport?.width ?? window.innerWidth))
-    const menuWidth = isMobile ? Math.min(Math.max(rect.width, 160), visibleRight - visibleLeft - 24) : rect.width
-    const maxMenuHeight = isMobile ? 420 : 320
-    const estimatedHeight = Math.min(maxMenuHeight, filteredOptions.length * 52 + 16)
-    const placement = availableBelow >= estimatedHeight || availableBelow >= availableAbove ? 'down' : 'up'
-    const available = placement === 'down' ? availableBelow : availableAbove
-    const left = Math.min(Math.max(visibleLeft + 12, rect.left), Math.max(visibleLeft + 12, visibleRight - menuWidth - 12))
-    setPosition({
-      left,
-      top: placement === 'down' ? rect.bottom + 8 : rect.top - 8,
-      width: menuWidth,
-      maxHeight: Math.max(1, Math.min(maxMenuHeight, available - 8)),
-      placement,
-    })
-  }, [filteredOptions.length])
-
-  useLayoutEffect(() => {
-    if (!open) return
-    updatePosition()
-    window.addEventListener('resize', updatePosition)
-    window.addEventListener('scroll', updatePosition, true)
-    window.visualViewport?.addEventListener('resize', updatePosition)
-    window.visualViewport?.addEventListener('scroll', updatePosition)
-    return () => {
-      window.removeEventListener('resize', updatePosition)
-      window.removeEventListener('scroll', updatePosition, true)
-      window.visualViewport?.removeEventListener('resize', updatePosition)
-      window.visualViewport?.removeEventListener('scroll', updatePosition)
-    }
-  }, [open, updatePosition])
-
-  useEffect(() => {
-    if (!open) return
-    const handleOutside = (event: PointerEvent) => {
-      const target = event.target as Node
-      if (!rootRef.current?.contains(target) && !menuRef.current?.contains(target)) {
-        setOpen(false)
-        setQuery('')
-      }
-    }
-    document.addEventListener('pointerdown', handleOutside, true)
-    return () => document.removeEventListener('pointerdown', handleOutside, true)
-  }, [open])
-
-  useEffect(() => {
-    if (open && searchable) window.requestAnimationFrame(() => searchRef.current?.focus())
-  }, [open, searchable])
-
-  const openSelect = () => {
-    setQuery('')
-    setActiveIndex(Math.max(0, options.findIndex((option) => option.value === value)))
-    setOpen(true)
-  }
-  const closeSelect = (restoreFocus = false) => {
-    setOpen(false)
-    setQuery('')
-    if (restoreFocus) window.requestAnimationFrame(() => (rootRef.current?.querySelector('[role="combobox"]') as HTMLElement | null)?.focus())
-  }
-  const choose = (option: SelectOption) => {
-    onChange(option.value)
-    closeSelect(true)
-  }
-  const handleKeyDown = (event: React.KeyboardEvent) => {
-    if (!open && ['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(event.key)) {
-      event.preventDefault()
-      openSelect()
-      return
-    }
-    if (!open) return
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      closeSelect(true)
-    } else if (event.key === 'Tab') {
-      closeSelect()
-    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault()
-      if (filteredOptions.length) setActiveIndex((index) => (index + (event.key === 'ArrowDown' ? 1 : -1) + filteredOptions.length) % filteredOptions.length)
-    } else if (event.key === 'Enter' && filteredOptions[activeIndex]) {
-      event.preventDefault()
-      choose(filteredOptions[activeIndex])
-    }
-  }
-
-  const menu = position && (
-    <div ref={menuRef} id={listId} role="listbox" className={`select-popover select-popover--${position.placement}`} style={{ left: position.left, top: position.top, width: position.width, maxHeight: position.maxHeight }}>
-      {filteredOptions.length ? filteredOptions.map((option, index) => (
-        <button type="button" role="option" id={`${listId}-option-${index}`} aria-selected={option.value === value} className={`select-option ${index === activeIndex ? 'active' : ''}`} key={option.value} onMouseMove={() => setActiveIndex(index)} onClick={() => choose(option)}>
-          <span className="select-option__label">{option.label}</span>
-          <span className="select-option__aside">{option.meta && <code>{option.meta}</code>}{option.value === value && <Check aria-hidden="true" />}</span>
-        </button>
-      )) : <div className="select-empty"><Search aria-hidden="true" /><span>未找到匹配选项</span></div>}
-    </div>
-  )
-
-  return <div className={`select-control ${open ? 'open' : ''}`} ref={rootRef}>
-    {searchable && open ? <div className="select-search"><Search aria-hidden="true" /><input ref={searchRef} id={id} role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={listId} aria-activedescendant={activeOptionId} autoComplete="off" spellCheck={false} value={query} placeholder={searchPlaceholder} onChange={(event) => { setQuery(event.target.value); setActiveIndex(0) }} onKeyDown={handleKeyDown} /><ChevronDown className="select-chevron" aria-hidden="true" /></div> : <button id={id} type="button" role="combobox" aria-haspopup="listbox" aria-expanded={open} aria-controls={listId} aria-activedescendant={activeOptionId} className="select-trigger" onClick={() => open ? closeSelect() : openSelect()} onKeyDown={handleKeyDown}><span className="select-trigger__label">{selected?.label || value || '请选择'}</span>{selected?.meta && <code>{selected.meta}</code>}<ChevronDown className="select-chevron" aria-hidden="true" /></button>}
-    {open && menu && createPortal(menu, document.body)}
-  </div>
-}
-
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  const id = useId()
-  const linked = Children.map(children, (child) => {
-    if (!isValidElement(child) || !['input', 'textarea'].includes(String(child.type))) return child
-    const element = child as ReactElement<{ id?: string }>
-    return cloneElement(element, { id: element.props.id || id })
-  })
-  return <div className="field"><label htmlFor={id}>{label}</label><div className="input-shell">{linked}</div></div>
-}
 function PasswordField({ label, value, visible, onVisible, onChange, autoComplete }: { label: string; value: string; visible: boolean; onVisible: () => void; onChange: (value: string) => void; autoComplete: string }) { return <Field label={label}><LockKeyhole size={17} /><input type={visible ? 'text' : 'password'} value={value} onChange={(event) => onChange(event.target.value)} autoComplete={autoComplete} /><button type="button" className="input-action" onClick={onVisible} aria-label={visible ? '隐藏密码' : '显示密码'}>{visible ? <EyeOff /> : <Eye />}</button></Field> }
-function Segmented({ value, options, onChange }: { value: string; options: readonly (readonly [string, string])[]; onChange: (value: string) => void }) { return <div className="segmented">{options.map(([key, label]) => <button type="button" className={value === key ? 'active' : ''} key={key} onClick={() => onChange(key)}>{label}</button>)}</div> }
-function ToggleRow({ title, icon, checked, onChange }: { title: string; icon: React.ReactNode; checked: boolean; onChange: (checked: boolean) => void }) { return <label className="toggle-row"><span>{icon}</span><b>{title}</b><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} /><i className="toggle"><em /></i></label> }
 function IconButton({ label, title, children, onClick, disabled, tone = 'default', className = '', ariaExpanded, ariaControls }: { label: string; title?: string; children: React.ReactNode; onClick: () => void; disabled?: boolean; tone?: string; className?: string; ariaExpanded?: boolean; ariaControls?: string }) { return <button className={`icon-button icon-button--${tone} ${className}`} aria-label={label} aria-expanded={ariaExpanded} aria-controls={ariaControls} title={title || label} onClick={onClick} disabled={disabled}>{children}</button> }
 function ToastStack({ items }: { items: Toast[] }) { return <div className="toast-stack" aria-live="polite">{items.map((toast) => <div className={`toast toast--${toast.tone}`} key={toast.id}>{toast.tone === 'success' ? <Check /> : toast.tone === 'error' ? <AlertTriangle /> : <Activity />}{toast.message}</div>)}</div> }
 
@@ -1261,27 +1198,3 @@ function statusClass(status: string) { if (status === 'Running') return 'positiv
 function statusLabel(status: string) { return ({ Running: '运行中', Stopped: '已停止', Starting: '启动中', Stopping: '停止中', Pending: '等待中', Unknown: '未知' } as Record<string, string>)[status] || status }
 function formatTime(value: string) { return new Date(value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }
 function formatDate(value: string) { return new Date(value).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) }
-function passkeyAvailable() { return location.protocol === 'https:' && window.isSecureContext && 'PublicKeyCredential' in window && 'credentials' in navigator }
-function decodeBase64(value: unknown) { if (typeof value !== 'string') return value; const binary = atob(value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4)); return Uint8Array.from(binary, (character) => character.charCodeAt(0)).buffer }
-function decodeRequestOptions(options: Record<string, unknown>): PublicKeyCredentialRequestOptions {
-  const result: Record<string, unknown> = { ...options, challenge: decodeBase64(options.challenge) }
-  if (Array.isArray(options.allowCredentials)) result.allowCredentials = options.allowCredentials.map((item) => ({ ...(item as Record<string, unknown>), id: decodeBase64((item as Record<string, unknown>).id) }))
-  return result as unknown as PublicKeyCredentialRequestOptions
-}
-function decodeCreationOptions(options: Record<string, unknown>): PublicKeyCredentialCreationOptions {
-  const user = (options.user || {}) as Record<string, unknown>
-  const result: Record<string, unknown> = { ...options, challenge: decodeBase64(options.challenge), user: { ...user, id: decodeBase64(user.id) } }
-  if (Array.isArray(options.excludeCredentials)) result.excludeCredentials = options.excludeCredentials.map((item) => ({ ...(item as Record<string, unknown>), id: decodeBase64((item as Record<string, unknown>).id) }))
-  return result as unknown as PublicKeyCredentialCreationOptions
-}
-function base64url(value: ArrayBuffer) { const bytes = new Uint8Array(value); let binary = ''; bytes.forEach((byte) => { binary += String.fromCharCode(byte) }); return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '') }
-function serializeCredential(credential: PublicKeyCredential) {
-  const response = credential.response
-  const payload: Record<string, unknown> = { id: credential.id, rawId: base64url(credential.rawId), type: credential.type, clientExtensionResults: credential.getClientExtensionResults(), response: { clientDataJSON: base64url(response.clientDataJSON) } }
-  if (response instanceof AuthenticatorAttestationResponse) {
-    payload.response = { ...payload.response as Record<string, unknown>, attestationObject: base64url(response.attestationObject), transports: response.getTransports?.() }
-  } else if (response instanceof AuthenticatorAssertionResponse) {
-    payload.response = { ...payload.response as Record<string, unknown>, authenticatorData: base64url(response.authenticatorData), signature: base64url(response.signature), userHandle: response.userHandle ? base64url(response.userHandle) : null }
-  }
-  return payload
-}

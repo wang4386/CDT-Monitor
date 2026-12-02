@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -23,6 +24,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/engine"
+	"github.com/wang4386/CDT-Monitor/internal/extensions"
 	"github.com/wang4386/CDT-Monitor/internal/scheduler"
 	"github.com/wang4386/CDT-Monitor/internal/security"
 	"github.com/wang4386/CDT-Monitor/internal/store"
@@ -39,15 +41,18 @@ type contextKey string
 const principalKey contextKey = "principal"
 
 type Server struct {
-	store    *store.Store
-	engine   *engine.Engine
-	logger   *slog.Logger
-	assets   fs.FS
-	handler  http.Handler
-	mu       sync.Mutex
-	limits   map[string]*rateWindow
-	passkeys map[string]passkeySession
-	build    BuildInfo
+	store        *store.Store
+	engine       *engine.Engine
+	logger       *slog.Logger
+	assets       fs.FS
+	handler      http.Handler
+	mu           sync.Mutex
+	limits       map[string]*rateWindow
+	passkeys     map[string]passkeySession
+	backupTokens map[string]time.Time
+	extensions   *extensions.Manager
+	restartFunc  func()
+	build        BuildInfo
 }
 
 type BuildInfo struct {
@@ -75,12 +80,23 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	if len(build) > 0 {
 		info = build[0]
 	}
-	s := &Server{store: st, engine: eng, assets: assets, logger: logger, limits: make(map[string]*rateWindow), passkeys: make(map[string]passkeySession), build: info}
+	extMgr := extensions.NewManager(st, logger, extensions.NewDDNSExtension(st, logger))
+	s := &Server{store: st, engine: eng, assets: assets, logger: logger, limits: make(map[string]*rateWindow), passkeys: make(map[string]passkeySession), backupTokens: make(map[string]time.Time), extensions: extMgr, build: info}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("GET /api/v1/system/init-status", s.initStatus)
 	mux.Handle("GET /api/v1/system/info", s.require("admin", http.HandlerFunc(s.systemInfo)))
+	mux.Handle("GET /api/v1/system/storage", s.require("admin", http.HandlerFunc(s.storageInfo)))
+	mux.Handle("POST /api/v1/backup/export", s.require("admin", http.HandlerFunc(s.exportBackup)))
+	mux.Handle("POST /api/v1/backup/import", s.require("admin", http.HandlerFunc(s.importBackup)))
+	mux.Handle("POST /api/v1/backup/restart", s.require("admin", http.HandlerFunc(s.restartForImport)))
+	mux.Handle("POST /api/v1/backup/passkeys/begin", s.require("admin", http.HandlerFunc(s.beginBackupPasskey)))
+	mux.Handle("POST /api/v1/backup/passkeys/complete", s.require("admin", http.HandlerFunc(s.completeBackupPasskey)))
+	mux.Handle("POST /api/v1/backup/cloud/test", s.require("admin", http.HandlerFunc(s.cloudTest)))
+	mux.Handle("POST /api/v1/backup/cloud/upload", s.require("admin", http.HandlerFunc(s.cloudUpload)))
+	mux.Handle("GET /api/v1/backup/cloud/list", s.require("admin", http.HandlerFunc(s.cloudList)))
+	mux.Handle("POST /api/v1/backup/cloud/download", s.require("admin", http.HandlerFunc(s.cloudDownload)))
 	mux.HandleFunc("POST /api/v1/setup", s.setup)
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
 	mux.HandleFunc("POST /api/v1/auth/passkeys/begin", s.beginPasskeyLogin)
@@ -110,10 +126,18 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	mux.Handle("POST /api/v1/api-keys", s.require("admin", http.HandlerFunc(s.createAPIKey)))
 	mux.Handle("DELETE /api/v1/api-keys/{id}", s.require("admin", http.HandlerFunc(s.revokeAPIKey)))
 	mux.HandleFunc("GET /monitor.php", s.legacyMonitor)
+	s.extensions.RegisterRoutes(mux, s.require)
 	mux.Handle("/", s.staticHandler())
 	s.handler = s.securityHeaders(s.recover(mux))
 	return s
 }
+
+// SetRestartFunc wires the process-level graceful shutdown used by the
+// backup import flow. main supplies it; without it the restart endpoint
+// reports that a manual restart is required.
+func (s *Server) SetRestartFunc(fn func()) { s.restartFunc = fn }
+
+func (s *Server) Extensions() *extensions.Manager { return s.extensions }
 
 func (s *Server) Handler() http.Handler { return s.handler }
 
@@ -521,14 +545,65 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "status_failed", err.Error())
 		return
 	}
-	etag := fmt.Sprintf(`W/"%d-%d"`, lastRun.Unix(), len(accounts))
-	if r.Header.Get("If-None-Match") == etag {
+	totalUsed, totalQuota := engine.AggregateTrafficAt(accounts, time.Now().UTC().Add(time.Minute))
+	payload, err := json.Marshal(map[string]any{
+		"accounts":         accounts,
+		"system_last_run":  lastRun,
+		"total_flow_used":  totalUsed,
+		"total_flow_total": totalQuota,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "status_failed", err.Error())
+		return
+	}
+	sum := sha256.Sum256(payload)
+	etag := fmt.Sprintf(`W/"%x"`, sum[:16])
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=15")
+	if ifNoneMatchMatches(r.Header.Values("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "private, max-age=15")
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": accounts, "system_last_run": lastRun})
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
+}
+
+func ifNoneMatchMatches(headerValues []string, currentETag string) bool {
+	currentOpaque := strings.TrimPrefix(currentETag, "W/")
+	for _, header := range headerValues {
+		for _, candidate := range splitIfNoneMatchTags(header) {
+			tag := strings.TrimSpace(candidate)
+			if tag == "" {
+				continue
+			}
+			if tag == "*" || strings.TrimPrefix(tag, "W/") == currentOpaque {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// splitIfNoneMatchTags splits comma-separated entity-tags without splitting inside quoted strings.
+// Per RFC 9110 §8.8.3, entity-tags have no backslash-escaping mechanism.
+func splitIfNoneMatchTags(header string) []string {
+	var tags []string
+	start := 0
+	inQuotes := false
+	for i := 0; i < len(header); i++ {
+		switch header[i] {
+		case '"':
+			inQuotes = !inQuotes
+		case ',':
+			if !inQuotes {
+				tags = append(tags, header[start:i])
+				start = i + 1
+			}
+		}
+	}
+	tags = append(tags, header[start:])
+	return tags
 }
 
 func (s *Server) widgetSummary(w http.ResponseWriter, r *http.Request) {
@@ -538,20 +613,27 @@ func (s *Server) widgetSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type compact struct {
-		ID         int64     `json:"id"`
-		Name       string    `json:"name"`
-		Status     string    `json:"status"`
-		Used       float64   `json:"used"`
-		Total      float64   `json:"total"`
-		Percentage float64   `json:"percentage"`
-		Updated    time.Time `json:"updated_at"`
+		ID           int64     `json:"id"`
+		Name         string    `json:"name"`
+		TrafficScope string    `json:"traffic_scope,omitempty"`
+		Status       string    `json:"status"`
+		Used         float64   `json:"used"`
+		Total        float64   `json:"total"`
+		Percentage   float64   `json:"percentage"`
+		Updated      time.Time `json:"updated_at"`
 	}
 	items := make([]compact, 0, len(accounts))
 	for _, account := range accounts {
-		items = append(items, compact{ID: account.ID, Name: firstNonEmpty(account.Remark, account.Account), Status: account.InstanceStatus, Used: account.FlowUsed, Total: account.FlowTotal, Percentage: account.Percentage, Updated: account.LastUpdated})
+		items = append(items, compact{ID: account.ID, Name: firstNonEmpty(account.Remark, account.Account), TrafficScope: account.TrafficScope, Status: account.InstanceStatus, Used: account.FlowUsed, Total: account.FlowTotal, Percentage: account.Percentage, Updated: account.LastUpdated})
 	}
+	totalUsed, totalQuota := engine.AggregateTrafficAt(accounts, time.Now().UTC().Add(time.Minute))
 	w.Header().Set("Cache-Control", "private, max-age=30")
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": items, "updated_at": lastRun})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"accounts":    items,
+		"updated_at":  lastRun,
+		"total_used":  totalUsed,
+		"total_total": totalQuota,
+	})
 }
 
 func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
@@ -977,6 +1059,18 @@ func applyConfigDefaults(config *domain.Config) {
 	if config.DailyReportTime == "" {
 		config.DailyReportTime = "22:00"
 	}
+	if config.Backup.WebDAVDir == "" {
+		config.Backup.WebDAVDir = "cdt-monitor"
+	}
+	if config.Backup.FTPDir == "" {
+		config.Backup.FTPDir = "cdt-monitor"
+	}
+	if config.Backup.ScheduleTime == "" {
+		config.Backup.ScheduleTime = "03:30"
+	}
+	if config.Backup.Retention == 0 {
+		config.Backup.Retention = 7
+	}
 	if config.Notifications.Email.Port == 0 {
 		config.Notifications.Email.Port = 465
 	}
@@ -1031,6 +1125,8 @@ func scrubConfig(config *domain.Config) {
 	config.Notifications.Telegram.ProxyPass = ""
 	config.Notifications.Webhook.Headers = ""
 	config.Notifications.Webhook.Secret = ""
+	config.Backup.WebDAVPassword = ""
+	config.Backup.FTPPassword = ""
 	for index := range config.Accounts {
 		config.Accounts[index].AccessKeySecret = ""
 	}

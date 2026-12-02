@@ -63,14 +63,14 @@ func TestApplyNotificationPreviewPrefersNewCredentials(t *testing.T) {
 
 func TestDailyReportNotificationPreviewUsesAllCurrentChannels(t *testing.T) {
 	saved := domain.Config{Notifications: domain.NotificationConfig{
-		Email: domain.EmailConfig{Host: "old.mail.example", Password: "old-mail-pass", Enabled: true},
+		Email:    domain.EmailConfig{Host: "old.mail.example", Password: "old-mail-pass", Enabled: true},
 		Telegram: domain.TelegramConfig{ChatID: "old-chat", Token: "saved-bot-token", Enabled: true},
-		Webhook: domain.WebhookConfig{URL: "https://old.example", Headers: `{"X-Saved":"value"}`, Secret: "saved-secret", Enabled: true},
+		Webhook:  domain.WebhookConfig{URL: "https://old.example", Headers: `{"X-Saved":"value"}`, Secret: "saved-secret", Enabled: true},
 	}}
 	draft := domain.NotificationConfig{
-		Email: domain.EmailConfig{Host: "new.mail.example", Enabled: true},
+		Email:    domain.EmailConfig{Host: "new.mail.example", Enabled: true},
 		Telegram: domain.TelegramConfig{ChatID: "new-chat", Enabled: true},
-		Webhook: domain.WebhookConfig{URL: "https://new.example", Enabled: true},
+		Webhook:  domain.WebhookConfig{URL: "https://new.example", Enabled: true},
 	}
 	for _, channel := range []string{"email", "telegram", "webhook"} {
 		saved = applyNotificationPreview(saved, channel, draft)

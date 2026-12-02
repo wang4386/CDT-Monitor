@@ -75,29 +75,70 @@ func NewClient() *Client {
 }
 
 func (c *Client) GetTraffic(ctx context.Context, account domain.Account, secret string) (float64, error) {
-	key := account.AccessKeyID + ":" + trafficClass(account.RegionID)
-	c.trafficMu.Lock()
-	if cached, ok := c.traffic[key]; ok && time.Since(cached.createdAt) < 45*time.Second {
-		c.trafficMu.Unlock()
-		return cached.value, nil
-	}
-	c.trafficMu.Unlock()
-	result, err := c.call(ctx, account.AccessKeyID, secret, "cn-hongkong", "cdt.aliyuncs.com", "2021-08-13", "ListCdtInternetTraffic", nil)
-	if err != nil {
-		return 0, err
-	}
-	value, err := trafficFromResponse(result, trafficClass(account.RegionID))
-	if err != nil {
-		return 0, err
-	}
-	c.trafficMu.Lock()
-	c.traffic[key] = trafficCacheEntry{value: value, createdAt: time.Now()}
-	c.trafficMu.Unlock()
-	return value, nil
+	value, _, err := c.GetTrafficAt(ctx, account, secret)
+	return value, err
 }
 
-func trafficClass(region string) string {
-	if strings.HasPrefix(region, "cn-") && region != "cn-hongkong" {
+// GetTrafficAt queries the shared CDT traffic pool (or cache) and returns the request timestamp.
+func (c *Client) GetTrafficAt(ctx context.Context, account domain.Account, secret string) (float64, time.Time, error) {
+	ak := strings.TrimSpace(account.AccessKeyID)
+	class := TrafficClass(account.RegionID)
+	key := ak + ":" + class
+	now := time.Now()
+	nowWall := now.Round(0)
+	c.trafficMu.Lock()
+	if cached, ok := c.traffic[key]; ok &&
+		!now.Before(cached.createdAt) &&
+		!nowWall.Before(cached.createdAt.Round(0)) &&
+		now.Sub(cached.createdAt) < 45*time.Second &&
+		sameCDTBillingMonth(cached.createdAt, now) {
+		c.trafficMu.Unlock()
+		return cached.value, cached.createdAt.UTC(), nil
+	}
+	c.trafficMu.Unlock()
+
+	for attempt := 0; attempt < 2; attempt++ {
+		reqStartedAt := time.Now()
+		result, err := c.call(ctx, ak, secret, "cn-hongkong", "cdt.aliyuncs.com", "2021-08-13", "ListCdtInternetTraffic", nil)
+		if err != nil {
+			return 0, time.Time{}, err
+		}
+		value, err := trafficFromResponse(result, class)
+		if err != nil {
+			return 0, time.Time{}, err
+		}
+		completedAt := time.Now()
+		if !sameCDTBillingMonth(reqStartedAt, completedAt) {
+			if attempt == 0 {
+				continue
+			}
+			return 0, time.Time{}, errors.New("CDT traffic query straddled billing month boundary")
+		}
+		c.trafficMu.Lock()
+		prev, ok := c.traffic[key]
+		if !ok ||
+			!sameCDTBillingMonth(prev.createdAt, reqStartedAt) ||
+			(!reqStartedAt.Before(prev.createdAt) && !reqStartedAt.Round(0).Before(prev.createdAt.Round(0))) {
+			c.traffic[key] = trafficCacheEntry{value: value, createdAt: reqStartedAt}
+		}
+		c.trafficMu.Unlock()
+		return value, reqStartedAt.UTC(), nil
+	}
+	return 0, time.Time{}, errors.New("CDT traffic query straddled billing month boundary")
+}
+
+var cdtBillingZone = time.FixedZone("CST", 8*3600)
+
+func sameCDTBillingMonth(a, b time.Time) bool {
+	ta := a.In(cdtBillingZone)
+	tb := b.In(cdtBillingZone)
+	return ta.Year() == tb.Year() && ta.Month() == tb.Month()
+}
+
+// TrafficClass maps an ECS region ID to its shared CDT billing pool ("china" or "international").
+func TrafficClass(region string) string {
+	trimmed := strings.TrimSpace(region)
+	if strings.HasPrefix(trimmed, "cn-") && trimmed != "cn-hongkong" {
 		return "china"
 	}
 	return "international"
@@ -445,8 +486,15 @@ func trafficFromResponse(result map[string]any, class string) (float64, error) {
 			continue
 		}
 		region := stringValue(obj["BusinessRegionId"])
-		if trafficClass(region) == class {
-			total += number(obj["Traffic"])
+		if TrafficClass(region) == class {
+			bytesVal, err := finiteTrafficNumber(obj["Traffic"])
+			if err != nil {
+				return 0, err
+			}
+			total += bytesVal
+			if math.IsInf(total, 0) {
+				return 0, errors.New("CDT traffic sum overflow")
+			}
 		}
 	}
 	return total / (1024 * 1024 * 1024), nil
@@ -541,19 +589,48 @@ func asSlice(value any) []any {
 	return nil
 }
 
+func finiteTrafficNumber(value any) (float64, error) {
+	var parsed float64
+	var err error
+	switch v := value.(type) {
+	case float64:
+		parsed = v
+	case json.Number:
+		parsed, err = v.Float64()
+		if err != nil {
+			return 0, fmt.Errorf("invalid CDT traffic number %q: %w", v.String(), err)
+		}
+	case string:
+		trimmed := strings.TrimSpace(v)
+		parsed, err = strconv.ParseFloat(trimmed, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid CDT traffic number %q: %w", v, err)
+		}
+	default:
+		return 0, fmt.Errorf("unexpected CDT traffic value %T", value)
+	}
+	if math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 {
+		return 0, fmt.Errorf("non-finite or negative CDT traffic value %v", parsed)
+	}
+	return parsed, nil
+}
+
 func number(value any) float64 {
+	var parsed float64
 	switch number := value.(type) {
 	case float64:
-		return number
+		parsed = number
 	case json.Number:
-		result, _ := number.Float64()
-		return result
+		parsed, _ = number.Float64()
 	case string:
-		result, _ := strconv.ParseFloat(number, 64)
-		return result
+		parsed, _ = strconv.ParseFloat(number, 64)
 	default:
 		return 0
 	}
+	if math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+		return 0
+	}
+	return parsed
 }
 
 func stringValue(value any) string {

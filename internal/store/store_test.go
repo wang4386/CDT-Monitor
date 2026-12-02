@@ -605,8 +605,13 @@ func TestTraffic24HoursAgoAndAroundTime(t *testing.T) {
 	ctx := context.Background()
 
 	now := time.Now().UTC()
-	t24Ago := now.Add(-24 * time.Hour)
-	t12Ago := now.Add(-12 * time.Hour)
+	// AddTrafficStats buckets hourly samples by truncated hour while
+	// TrafficAroundTime searches a ±45-minute window, so sample times
+	// must be hour-aligned: with an unaligned "12 hours ago" the bucket
+	// can land up to 59 minutes before the target and fall outside the
+	// window whenever the test runs late in an hour.
+	t24Ago := now.Add(-24 * time.Hour).Truncate(time.Hour)
+	t12Ago := now.Add(-12 * time.Hour).Truncate(time.Hour)
 
 	_ = st.AddTrafficStats(ctx, 201, 10.0, t24Ago)
 	_ = st.AddTrafficStats(ctx, 201, 12.5, t12Ago)
@@ -662,5 +667,90 @@ func TestTraffic24HoursAgoDoesNotUseCurrentDayDailySampleNearMidnight(t *testing
 	traffic, ok := st.Traffic24HoursAgo(ctx, 202, now)
 	if !ok || traffic != 10.0 {
 		t.Fatalf("expected previous day's baseline 10.0, got %v (ok=%v)", traffic, ok)
+	}
+}
+
+func TestSaveConfigResetsTrafficStateWhenTrafficScopeChanges(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := t.Context()
+
+	cfg := domain.Config{
+		AdminPassword: "Strong-Password-42!", TrafficThreshold: 95, ShutdownMode: "StopCharging", ThresholdAction: "stop_and_notify", APIInterval: 600, Timezone: "Asia/Shanghai",
+		Accounts: []domain.Account{
+			{AccessKeyID: "LTAI-scope-1", AccessKeySecret: "sec-1", RegionID: "cn-hongkong", InstanceID: "i-hk", MaxTraffic: 200, SiteType: "international"},
+		},
+	}
+	if err := st.Setup(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	accs, err := st.ListAccounts(ctx)
+	if err != nil || len(accs) != 1 {
+		t.Fatalf("ListAccounts = %v, err = %v", accs, err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpdateRuntime(ctx, accs[0].ID, 88.5, domain.StatusRunning, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddTrafficStats(ctx, accs[0].ID, 80.0, now.Add(-24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordTrafficSnapshot(ctx, accs[0].ID, now.Format("2006-01-02"), "start", 75.0, "08:00"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Saving the same AK + same CDT class (cn-hongkong -> ap-southeast-1) preserves traffic_used & updated_at.
+	sameClassCfg, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameClassCfg.Accounts[0].RegionID = "ap-southeast-1"
+	if err := st.SaveConfig(ctx, sameClassCfg); err != nil {
+		t.Fatal(err)
+	}
+	afterSame, _ := st.GetAccount(ctx, accs[0].ID)
+	if afterSame.TrafficUsed != 88.5 || !afterSame.UpdatedAt.Equal(now) {
+		t.Fatalf("expected preserved traffic across same CDT class, got used=%v updated=%v", afterSame.TrafficUsed, afterSame.UpdatedAt)
+	}
+
+	// Switching to china class (cn-hangzhou) changes traffic scope and must clear stale traffic_used, updated_at, history & snapshots.
+	diffClassCfg, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diffClassCfg.Accounts[0].RegionID = "cn-hangzhou"
+	if err := st.SaveConfig(ctx, diffClassCfg); err != nil {
+		t.Fatal(err)
+	}
+	afterDiff, _ := st.GetAccount(ctx, accs[0].ID)
+	if afterDiff.TrafficUsed != 0 || !afterDiff.UpdatedAt.IsZero() {
+		t.Fatalf("expected reset traffic on CDT class change, got used=%v updated=%v", afterDiff.TrafficUsed, afterDiff.UpdatedAt)
+	}
+	if _, ok := st.Traffic24HoursAgo(ctx, accs[0].ID, now); ok {
+		t.Fatal("expected traffic_hourly/daily baselines to be cleared on scope change")
+	}
+	if _, snapErr := st.GetTrafficSnapshot(ctx, accs[0].ID, now.Format("2006-01-02")); snapErr == nil {
+		t.Fatal("expected daily_traffic_snapshots to be cleared on scope change")
+	}
+
+	// Guarded runtime, IP, stats, and snapshot writes with old scope/instance must be rejected after edit.
+	updated, err := st.UpdateRuntimeForAccount(ctx, accs[0].ID, "LTAI-scope-1", "cn-hongkong", "i-hk", 99.0, domain.StatusRunning, time.Now().UTC())
+	if err != nil || updated {
+		t.Fatalf("expected stale scope runtime write to be ignored: updated=%v err=%v", updated, err)
+	}
+	updatedIP, err := st.UpdateRuntimeWithIPsForAccount(ctx, accs[0].ID, "LTAI-scope-1", "cn-hangzhou", "i-wrong", 99.0, domain.StatusRunning, "203.0.113.9", "", true, time.Now().UTC(), time.Now().UTC())
+	if err != nil || updatedIP {
+		t.Fatalf("expected stale instance_id IP write to be ignored: updated=%v err=%v", updatedIP, err)
+	}
+	wroteStats, err := st.AddTrafficStatsForAccount(ctx, accs[0].ID, "LTAI-scope-1", "cn-hongkong", "i-hk", 99.0, now)
+	if err != nil || wroteStats {
+		t.Fatalf("expected stale stats write to be ignored: wrote=%v err=%v", wroteStats, err)
+	}
+	wroteSnap, err := st.RecordTrafficSnapshotForAccount(ctx, accs[0].ID, "LTAI-scope-1", "cn-hongkong", "i-hk", now.Format("2006-01-02"), "start", 99.0, "08:00")
+	if err != nil || wroteSnap {
+		t.Fatalf("expected stale snapshot write to be ignored: wrote=%v err=%v", wroteSnap, err)
 	}
 }

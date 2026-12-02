@@ -157,6 +157,34 @@ CREATE TABLE IF NOT EXISTS daily_traffic_snapshots (
     updated_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(account_id, date_str)
 );
+CREATE TABLE IF NOT EXISTS ddns_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    zone_id TEXT NOT NULL DEFAULT '',
+    api_token TEXT NOT NULL DEFAULT '',
+    record_type TEXT NOT NULL DEFAULT 'A',
+    proxied INTEGER NOT NULL DEFAULT 0,
+    ttl INTEGER NOT NULL DEFAULT 60,
+    probe_port INTEGER NOT NULL DEFAULT 0,
+    account_id INTEGER NOT NULL DEFAULT 0,
+    account_ids TEXT NOT NULL DEFAULT '',
+    active_account_id INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_ip TEXT NOT NULL DEFAULT '',
+    last_sync_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ddns_records_target ON ddns_records(LOWER(zone_id), LOWER(name), UPPER(record_type));
+CREATE TABLE IF NOT EXISTS ddns_provider_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    credentials TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
 `
 
 func (s *Store) Migrate(ctx context.Context) error {
@@ -170,6 +198,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		{"public_ip", "TEXT NOT NULL DEFAULT ''"},
 		{"public_ipv6", "TEXT NOT NULL DEFAULT ''"},
 		{"ip_updated_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"ipv6_verified", "INTEGER NOT NULL DEFAULT 0"},
 		{"keep_alive", "INTEGER"},
 		{"shutdown_mode", "TEXT NOT NULL DEFAULT ''"},
 		{"daily_report", "INTEGER"},
@@ -181,6 +210,27 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err := s.ensureColumn(ctx, "accounts", col.name, col.definition); err != nil {
 			return err
 		}
+	}
+	for _, col := range []struct{ name, definition string }{
+		{"account_ids", "TEXT NOT NULL DEFAULT ''"},
+		{"active_account_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"provider_account_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"color", "TEXT NOT NULL DEFAULT ''"},
+		{"strategy", "TEXT NOT NULL DEFAULT 'priority'"},
+		{"balance_threshold_gb", "REAL NOT NULL DEFAULT 10"},
+		{"exhaust_percent", "REAL NOT NULL DEFAULT 95"},
+	} {
+		if err := s.ensureColumn(ctx, "ddns_records", col.name, col.definition); err != nil {
+			return err
+		}
+	}
+	// The uniqueness target gains provider_account_id so the same FQDN can be
+	// hosted on two different provider accounts (e.g. during a migration).
+	if _, err := s.db.ExecContext(ctx, `DROP INDEX IF EXISTS idx_ddns_records_target`); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_ddns_records_target ON ddns_records(LOWER(zone_id), LOWER(name), UPPER(record_type), provider_account_id)`); err != nil {
+		return err
 	}
 	if err := s.migrateLegacyStats(ctx); err != nil {
 		return err

@@ -178,7 +178,9 @@ func TestStatusIncludesAssignedIPv6AndOmitsMissingIPv6(t *testing.T) {
 		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
 	}
 	var payload struct {
-		Accounts []map[string]json.RawMessage `json:"accounts"`
+		Accounts       []map[string]json.RawMessage `json:"accounts"`
+		TotalFlowUsed  float64                      `json:"total_flow_used"`
+		TotalFlowTotal float64                      `json:"total_flow_total"`
 	}
 	if err = json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
@@ -186,12 +188,82 @@ func TestStatusIncludesAssignedIPv6AndOmitsMissingIPv6(t *testing.T) {
 	if len(payload.Accounts) != 2 {
 		t.Fatalf("accounts = %#v", payload.Accounts)
 	}
+	if payload.TotalFlowUsed != 2 || payload.TotalFlowTotal != 400 {
+		t.Fatalf("totals = (%v, %v), want (2, 400)", payload.TotalFlowUsed, payload.TotalFlowTotal)
+	}
+	var scope string
+	if err = json.Unmarshal(payload.Accounts[0]["traffic_scope"], &scope); err != nil || scope == "" {
+		t.Fatalf("first traffic_scope = %q, err = %v", scope, err)
+	}
 	var ipv6 string
 	if err = json.Unmarshal(payload.Accounts[0]["public_ipv6"], &ipv6); err != nil || ipv6 != "2001:db8::1" {
 		t.Fatalf("first public_ipv6 = %q, err = %v", ipv6, err)
 	}
 	if _, exists := payload.Accounts[1]["public_ipv6"]; exists {
 		t.Fatalf("public_ipv6 should be omitted when not assigned: %#v", payload.Accounts[1])
+	}
+
+	etag := response.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("expected non-empty ETag header")
+	}
+	req304 := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req304.Header.Set("If-None-Match", etag)
+	res304 := httptest.NewRecorder()
+	server.status(res304, req304)
+	if res304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified for matching ETag, got %d", res304.Code)
+	}
+	if res304.Header().Get("ETag") != etag || res304.Header().Get("Cache-Control") == "" {
+		t.Fatalf("expected ETag and Cache-Control headers on 304 response, got ETag=%q Cache-Control=%q", res304.Header().Get("ETag"), res304.Header().Get("Cache-Control"))
+	}
+
+	// RFC 9110: comma-separated list and strong opaque tag should also match.
+	reqList304 := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	reqList304.Header.Set("If-None-Match", `"other", `+strings.TrimPrefix(etag, "W/"))
+	resList304 := httptest.NewRecorder()
+	server.status(resList304, reqList304)
+	if resList304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified for If-None-Match list, got %d", resList304.Code)
+	}
+
+	reqWildcard := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	reqWildcard.Header.Set("If-None-Match", "*")
+	resWildcard := httptest.NewRecorder()
+	server.status(resWildcard, reqWildcard)
+	if resWildcard.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified for If-None-Match *, got %d", resWildcard.Code)
+	}
+
+	reqQuotedWildcard := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	reqQuotedWildcard.Header.Set("If-None-Match", `"other,*,tag"`)
+	resQuotedWildcard := httptest.NewRecorder()
+	server.status(resQuotedWildcard, reqQuotedWildcard)
+	if resQuotedWildcard.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK when asterisk is inside quoted ETag, got %d", resQuotedWildcard.Code)
+	}
+
+	reqTrailingBackslash := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	reqTrailingBackslash.Header.Set("If-None-Match", `"old\", `+etag)
+	resTrailingBackslash := httptest.NewRecorder()
+	server.status(resTrailingBackslash, reqTrailingBackslash)
+	if resTrailingBackslash.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified when prior quoted ETag ends with literal backslash, got %d", resTrailingBackslash.Code)
+	}
+
+	// Per-instance update without advancing last_monitor_run must invalidate ETag.
+	if err = st.UpdateRuntimeWithIPs(t.Context(), accounts[1].ID, 1, domain.StatusStopped, "203.0.113.2", "", now, now); err != nil {
+		t.Fatal(err)
+	}
+	reqChanged := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	reqChanged.Header.Set("If-None-Match", etag)
+	resChanged := httptest.NewRecorder()
+	server.status(resChanged, reqChanged)
+	if resChanged.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK after instance status change, got %d", resChanged.Code)
+	}
+	if newETag := resChanged.Header().Get("ETag"); newETag == "" || newETag == etag {
+		t.Fatalf("expected updated ETag after instance mutation, got %q (prev %q)", newETag, etag)
 	}
 }
 

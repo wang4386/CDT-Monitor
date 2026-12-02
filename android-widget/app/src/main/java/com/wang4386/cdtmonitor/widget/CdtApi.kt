@@ -271,6 +271,8 @@ object CdtApi {
     data class StatusResponse(
         val accounts: List<StatusAccount>,
         val systemLastRun: String,
+        val totalFlowUsed: Double? = null,
+        val totalFlowTotal: Double? = null,
     )
 
     fun parseStatus(root: JSONObject): StatusResponse {
@@ -281,36 +283,43 @@ object CdtApi {
             val raw = rawAccounts.getJSONObject(index)
             accounts += StatusAccount(
                 id = raw.optLong("id", -1L),
-                account = raw.optString("account", ""),
-                remark = raw.optString("remark", ""),
-                regionName = raw.optString("region_name", ""),
-                region = raw.optString("region", ""),
-                flowTotal = raw.optDouble("flow_total", 0.0),
-                flowUsed = raw.optDouble("flow_used", 0.0),
-                percentage = raw.optDouble("percentage", 0.0),
+                account = raw.optNonNullString("account"),
+                trafficScope = raw.optNonNullString("traffic_scope"),
+                remark = raw.optNonNullString("remark"),
+                regionName = raw.optNonNullString("region_name"),
+                region = raw.optNonNullString("region"),
+                flowTotal = raw.optFiniteDouble("flow_total", 0.0),
+                flowUsed = raw.optFiniteDouble("flow_used", 0.0),
+                percentage = raw.optFiniteDouble("percentage", 0.0),
                 threshold = raw.optInt("threshold", 0),
                 overThreshold = raw.optBoolean("over_threshold", false),
-                instanceStatus = raw.optString("instance_status", "Unknown"),
-                publicIp = raw.optString("public_ip", ""),
-                publicIpv6 = raw.optString("public_ipv6", ""),
+                instanceStatus = raw.optNonNullString("instance_status", "Unknown"),
+                publicIp = raw.optNonNullString("public_ip"),
+                publicIpv6 = raw.optNonNullString("public_ipv6"),
                 monthlyCost = raw.optNullableDouble("monthly_cost"),
                 balance = raw.optNullableDouble("balance"),
-                currency = raw.optString("currency", ""),
-                billingError = raw.optString("billing_error", ""),
+                currency = raw.optNonNullString("currency"),
+                billingError = raw.optNonNullString("billing_error"),
                 keepAlive = if (raw.isNull("keep_alive")) null else raw.optBoolean("keep_alive"),
                 scheduleEnabled = raw.optBoolean("schedule_enabled", false),
-                startTime = raw.optString("start_time", ""),
-                stopTime = raw.optString("stop_time", ""),
-                lastUpdated = raw.optString("last_updated", ""),
+                startTime = raw.optNonNullString("start_time"),
+                stopTime = raw.optNonNullString("stop_time"),
+                lastUpdated = raw.optNonNullString("last_updated"),
                 stale = raw.optBoolean("stale", false),
             )
         }
-        return StatusResponse(accounts, root.optString("system_last_run", ""))
+        return StatusResponse(
+            accounts = accounts,
+            systemLastRun = root.optString("system_last_run", ""),
+            totalFlowUsed = root.optNullableDouble("total_flow_used"),
+            totalFlowTotal = root.optNullableDouble("total_flow_total"),
+        )
     }
 
     data class StatusAccount(
         val id: Long,
         val account: String,
+        val trafficScope: String = "",
         val remark: String,
         val regionName: String,
         val region: String,
@@ -358,8 +367,14 @@ object CdtApi {
         val traffic: Double,
     )
 
+    private fun JSONObject.optNonNullString(name: String, fallback: String = ""): String =
+        if (!has(name) || isNull(name)) fallback else optString(name, fallback)
+
+    private fun JSONObject.optFiniteDouble(name: String, fallback: Double = 0.0): Double =
+        if (!has(name) || isNull(name)) fallback else optDouble(name, Double.NaN).takeIf { it.isFinite() } ?: fallback
+
     private fun JSONObject.optNullableDouble(name: String): Double? =
-        if (isNull(name)) null else optDouble(name, Double.NaN).takeUnless { it.isNaN() }
+        if (!has(name) || isNull(name)) null else optDouble(name, Double.NaN).takeIf { it.isFinite() }
 }
 
 private fun statusLabel(status: String): String = when {

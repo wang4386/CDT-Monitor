@@ -100,12 +100,36 @@ type Config struct {
 	EnableDailyReport  bool               `json:"enable_daily_report"`
 	DailyReportTime    string             `json:"daily_report_time"`
 	Notifications      NotificationConfig `json:"notifications"`
+	Backup             BackupConfig       `json:"backup"`
 	Accounts           []Account          `json:"accounts"`
+}
+
+// BackupConfig holds the cloud-backup (WebDAV) settings shown in the
+// backup settings tab. The password is stored encrypted and never
+// returned to clients (see scrubConfig); PasswordConfigured mirrors the
+// notification-secret pattern.
+type BackupConfig struct {
+	WebDAVEnabled            bool   `json:"webdav_enabled"`
+	WebDAVURL                string `json:"webdav_url"`
+	WebDAVDir                string `json:"webdav_dir"`
+	WebDAVUsername           string `json:"webdav_username"`
+	WebDAVPassword           string `json:"webdav_password,omitempty"`
+	WebDAVPasswordConfigured bool   `json:"webdav_password_configured"`
+	FTPEnabled               bool   `json:"ftp_enabled"`
+	FTPHost                  string `json:"ftp_host"`
+	FTPDir                   string `json:"ftp_dir"`
+	FTPUsername              string `json:"ftp_username"`
+	FTPPassword              string `json:"ftp_password,omitempty"`
+	FTPPasswordConfigured    bool   `json:"ftp_password_configured"`
+	ScheduleEnabled          bool   `json:"schedule_enabled"`
+	ScheduleTime             string `json:"schedule_time"`
+	Retention                int    `json:"retention"`
 }
 
 type AccountSummary struct {
 	ID              int64      `json:"id"`
 	Account         string     `json:"account"`
+	TrafficScope    string     `json:"traffic_scope,omitempty"`
 	Remark          string     `json:"remark"`
 	Region          string     `json:"region"`
 	RegionName      string     `json:"region_name"`
@@ -191,4 +215,24 @@ type NotificationEvent struct {
 	AccountID int64             `json:"account_id,omitempty"`
 	Fields    map[string]string `json:"fields"`
 	CreatedAt time.Time         `json:"created_at"`
+}
+
+// StorageInfo describes the on-disk footprint of the data directory.
+// Returned by GET /api/v1/system/storage (admin only).
+type StorageInfo struct {
+	DataDir          string `json:"data_dir"`
+	DatabaseBytes    int64  `json:"database_bytes"`
+	WALBytes         int64  `json:"wal_bytes"`
+	MasterKeyPresent bool   `json:"master_key_present"`
+	TotalBytes       int64  `json:"total_bytes"`
+	PendingImport    bool   `json:"pending_import"`
+}
+
+// BackupManifest is stored as manifest.json inside every backup zip.
+// Format is versioned so future releases can reject or migrate old packs.
+type BackupManifest struct {
+	Format     int       `json:"format"`
+	App        string    `json:"app"`
+	Version    string    `json:"version"`
+	ExportedAt time.Time `json:"exported_at"`
 }
