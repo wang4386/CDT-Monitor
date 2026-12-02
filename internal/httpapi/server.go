@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -544,14 +545,65 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "status_failed", err.Error())
 		return
 	}
-	etag := fmt.Sprintf(`W/"%d-%d"`, lastRun.Unix(), len(accounts))
-	if r.Header.Get("If-None-Match") == etag {
+	totalUsed, totalQuota := engine.AggregateTrafficAt(accounts, time.Now().UTC().Add(time.Minute))
+	payload, err := json.Marshal(map[string]any{
+		"accounts":         accounts,
+		"system_last_run":  lastRun,
+		"total_flow_used":  totalUsed,
+		"total_flow_total": totalQuota,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "status_failed", err.Error())
+		return
+	}
+	sum := sha256.Sum256(payload)
+	etag := fmt.Sprintf(`W/"%x"`, sum[:16])
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=15")
+	if ifNoneMatchMatches(r.Header.Values("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "private, max-age=15")
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": accounts, "system_last_run": lastRun})
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
+}
+
+func ifNoneMatchMatches(headerValues []string, currentETag string) bool {
+	currentOpaque := strings.TrimPrefix(currentETag, "W/")
+	for _, header := range headerValues {
+		for _, candidate := range splitIfNoneMatchTags(header) {
+			tag := strings.TrimSpace(candidate)
+			if tag == "" {
+				continue
+			}
+			if tag == "*" || strings.TrimPrefix(tag, "W/") == currentOpaque {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// splitIfNoneMatchTags splits comma-separated entity-tags without splitting inside quoted strings.
+// Per RFC 9110 §8.8.3, entity-tags have no backslash-escaping mechanism.
+func splitIfNoneMatchTags(header string) []string {
+	var tags []string
+	start := 0
+	inQuotes := false
+	for i := 0; i < len(header); i++ {
+		switch header[i] {
+		case '"':
+			inQuotes = !inQuotes
+		case ',':
+			if !inQuotes {
+				tags = append(tags, header[start:i])
+				start = i + 1
+			}
+		}
+	}
+	tags = append(tags, header[start:])
+	return tags
 }
 
 func (s *Server) widgetSummary(w http.ResponseWriter, r *http.Request) {
@@ -561,20 +613,27 @@ func (s *Server) widgetSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type compact struct {
-		ID         int64     `json:"id"`
-		Name       string    `json:"name"`
-		Status     string    `json:"status"`
-		Used       float64   `json:"used"`
-		Total      float64   `json:"total"`
-		Percentage float64   `json:"percentage"`
-		Updated    time.Time `json:"updated_at"`
+		ID           int64     `json:"id"`
+		Name         string    `json:"name"`
+		TrafficScope string    `json:"traffic_scope,omitempty"`
+		Status       string    `json:"status"`
+		Used         float64   `json:"used"`
+		Total        float64   `json:"total"`
+		Percentage   float64   `json:"percentage"`
+		Updated      time.Time `json:"updated_at"`
 	}
 	items := make([]compact, 0, len(accounts))
 	for _, account := range accounts {
-		items = append(items, compact{ID: account.ID, Name: firstNonEmpty(account.Remark, account.Account), Status: account.InstanceStatus, Used: account.FlowUsed, Total: account.FlowTotal, Percentage: account.Percentage, Updated: account.LastUpdated})
+		items = append(items, compact{ID: account.ID, Name: firstNonEmpty(account.Remark, account.Account), TrafficScope: account.TrafficScope, Status: account.InstanceStatus, Used: account.FlowUsed, Total: account.FlowTotal, Percentage: account.Percentage, Updated: account.LastUpdated})
 	}
+	totalUsed, totalQuota := engine.AggregateTrafficAt(accounts, time.Now().UTC().Add(time.Minute))
 	w.Header().Set("Cache-Control", "private, max-age=30")
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": items, "updated_at": lastRun})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"accounts":    items,
+		"updated_at":  lastRun,
+		"total_used":  totalUsed,
+		"total_total": totalQuota,
+	})
 }
 
 func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wang4386/CDT-Monitor/internal/aliyun"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/security"
 )
@@ -320,7 +321,7 @@ func nullBoolInt(value *bool) any {
 }
 
 func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain.Account) error {
-	activeRows, err := tx.QueryContext(ctx, `SELECT id, access_key_id, region_id, instance_id, public_ip, public_ipv6, ip_updated_at, ipv6_verified, access_key_secret FROM accounts WHERE deleted_at=0`)
+	activeRows, err := tx.QueryContext(ctx, `SELECT id, access_key_id, region_id, instance_id, public_ip, public_ipv6, ip_updated_at, ipv6_verified, traffic_used, updated_at, access_key_secret FROM accounts WHERE deleted_at=0`)
 	if err != nil {
 		return err
 	}
@@ -328,6 +329,8 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 		id, key, region, instance, publicIP, publicIPv6 string
 		ipUpdatedAt                                     int64
 		ipv6Verified                                    int
+		trafficUsed                                     float64
+		updatedAt                                       int64
 		secret                                          string
 	}
 	byID := map[int64]existing{}
@@ -336,7 +339,7 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 	for activeRows.Next() {
 		var id int64
 		var row existing
-		if err = activeRows.Scan(&id, &row.key, &row.region, &row.instance, &row.publicIP, &row.publicIPv6, &row.ipUpdatedAt, &row.ipv6Verified, &row.secret); err != nil {
+		if err = activeRows.Scan(&id, &row.key, &row.region, &row.instance, &row.publicIP, &row.publicIPv6, &row.ipUpdatedAt, &row.ipv6Verified, &row.trafficUsed, &row.updatedAt, &row.secret); err != nil {
 			activeRows.Close()
 			return err
 		}
@@ -409,10 +412,22 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 			if row.region != account.RegionID || row.instance != account.InstanceID {
 				publicIP, publicIPv6, ipUpdatedAt, ipv6Verified = "", "", 0, 0
 			}
-			_, err = tx.ExecContext(ctx, `UPDATE accounts SET access_key_id=?, access_key_secret=?, region_id=?, instance_id=?, public_ip=?, public_ipv6=?, ip_updated_at=?, ipv6_verified=?, max_traffic=?, schedule_enabled=?, schedule_mode=?, start_time=?, stop_time=?, remark=?, site_type=?, keep_alive=?, shutdown_mode=?, daily_report=?, daily_report_time=?, start_cron=?, stop_cron=?, deleted_at=0 WHERE id=?`,
-				account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, publicIP, publicIPv6, ipUpdatedAt, ipv6Verified, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, id)
+			trafficUsed, updatedAt := row.trafficUsed, row.updatedAt
+			scopeChanged := strings.TrimSpace(row.key) != strings.TrimSpace(account.AccessKeyID) || aliyun.TrafficClass(row.region) != aliyun.TrafficClass(account.RegionID)
+			if scopeChanged {
+				trafficUsed, updatedAt = 0, 0
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE accounts SET access_key_id=?, access_key_secret=?, region_id=?, instance_id=?, public_ip=?, public_ipv6=?, ip_updated_at=?, ipv6_verified=?, traffic_used=?, updated_at=?, max_traffic=?, schedule_enabled=?, schedule_mode=?, start_time=?, stop_time=?, remark=?, site_type=?, keep_alive=?, shutdown_mode=?, daily_report=?, daily_report_time=?, start_cron=?, stop_cron=?, deleted_at=0 WHERE id=?`,
+				account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, publicIP, publicIPv6, ipUpdatedAt, ipv6Verified, trafficUsed, updatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, id)
 			if err != nil {
 				return err
+			}
+			if scopeChanged {
+				for _, table := range []string{"traffic_hourly", "traffic_daily", "daily_traffic_snapshots"} {
+					if _, err = tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE account_id=?`, table), id); err != nil {
+						return err
+					}
+				}
 			}
 			kept[id] = true
 		} else {
@@ -582,6 +597,41 @@ func (s *Store) UpdateRuntimeWithIP(ctx context.Context, id int64, traffic float
 func (s *Store) UpdateRuntimeWithIPs(ctx context.Context, id int64, traffic float64, status, publicIP, publicIPv6 string, ipUpdatedAt, updatedAt time.Time) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET traffic_used=?,instance_status=?,updated_at=?,public_ip=?,public_ipv6=?,ip_updated_at=? WHERE id=? AND deleted_at=0`, traffic, status, updatedAt.Unix(), publicIP, publicIPv6, ipUpdatedAt.Unix(), id)
 	return err
+}
+
+func (s *Store) UpdateRuntimeForAccount(ctx context.Context, id int64, accessKeyID, regionID, instanceID string, traffic float64, status string, updatedAt time.Time, resetIPv6 ...bool) (bool, error) {
+	query := `UPDATE accounts SET traffic_used=?,instance_status=?,updated_at=? WHERE id=? AND deleted_at=0 AND access_key_id=? AND region_id=? AND instance_id=?`
+	if len(resetIPv6) > 0 && resetIPv6[0] {
+		query = `UPDATE accounts SET traffic_used=?,instance_status=?,updated_at=?,ipv6_verified=0 WHERE id=? AND deleted_at=0 AND access_key_id=? AND region_id=? AND instance_id=?`
+	}
+	res, err := s.db.ExecContext(ctx, query, traffic, status, updatedAt.Unix(), id, accessKeyID, regionID, instanceID)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	return err == nil && affected > 0, err
+}
+
+func (s *Store) UpdateRuntimeWithIPsForAccount(ctx context.Context, id int64, accessKeyID, regionID, instanceID string, traffic float64, status, publicIP, publicIPv6 string, ipv6Verified bool, ipUpdatedAt, updatedAt time.Time) (bool, error) {
+	verifiedVal := 0
+	if ipv6Verified {
+		verifiedVal = 1
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE accounts SET traffic_used=?,instance_status=?,updated_at=?,public_ip=?,public_ipv6=?,ipv6_verified=?,ip_updated_at=? WHERE id=? AND deleted_at=0 AND access_key_id=? AND region_id=? AND instance_id=?`, traffic, status, updatedAt.Unix(), publicIP, publicIPv6, verifiedVal, ipUpdatedAt.Unix(), id, accessKeyID, regionID, instanceID)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	return err == nil && affected > 0, err
+}
+
+func (s *Store) UpdateTrafficForAccount(ctx context.Context, id int64, accessKeyID, regionID, instanceID string, traffic float64, updatedAt time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE accounts SET traffic_used=?,updated_at=? WHERE id=? AND deleted_at=0 AND access_key_id=? AND region_id=? AND instance_id=?`, traffic, updatedAt.Unix(), id, accessKeyID, regionID, instanceID)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	return err == nil && affected > 0, err
 }
 
 func (s *Store) UpdateKeepAliveAt(ctx context.Context, id int64, at time.Time) error {

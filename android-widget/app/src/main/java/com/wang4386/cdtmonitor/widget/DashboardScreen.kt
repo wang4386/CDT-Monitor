@@ -215,7 +215,14 @@ fun DashboardScreen(onOpenSettings: () -> Unit) {
                 }
             }
             if (accounts.isNotEmpty()) {
-                item { RingHeroCard(accounts, status?.systemLastRun.orEmpty()) }
+                item {
+                    RingHeroCard(
+                        accounts = accounts,
+                        lastRun = status?.systemLastRun.orEmpty(),
+                        totalFlowUsed = status?.totalFlowUsed,
+                        totalFlowTotal = status?.totalFlowTotal,
+                    )
+                }
                 if (chartAccount != null) {
                     item {
                         ChartCard(
@@ -324,11 +331,74 @@ private fun CardIcon(
     }
 }
 
+private fun parseTimestampMillis(raw: String): Long {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return 0L
+    // Normalize RFC3339 timestamps (e.g. 2026-12-02T09:50:00.123Z or +08:00) for API 24+ compatibility.
+    val tIdx = trimmed.indexOf('T').let { if (it >= 0) it else trimmed.indexOf('t') }
+    if (tIdx <= 0) return 0L
+    var dateTimePart = trimmed
+    var offsetMillis = 0L
+    when {
+        trimmed.endsWith("Z", ignoreCase = true) -> {
+            dateTimePart = trimmed.dropLast(1)
+        }
+        else -> {
+            val tzPos = maxOf(trimmed.lastIndexOf('+'), trimmed.lastIndexOf('-'))
+            if (tzPos > tIdx) {
+                val tzStr = trimmed.substring(tzPos)
+                val sign = if (tzStr.startsWith('-')) -1L else 1L
+                val clean = tzStr.substring(1).replace(":", "")
+                if (clean.length == 4) {
+                    val h = clean.substring(0, 2).toLongOrNull() ?: return 0L
+                    val m = clean.substring(2, 4).toLongOrNull() ?: return 0L
+                    offsetMillis = sign * (h * 3_600_000L + m * 60_000L)
+                    dateTimePart = trimmed.substring(0, tzPos)
+                }
+            }
+        }
+    }
+    val dotIdx = dateTimePart.indexOf('.')
+    if (dotIdx >= 0) {
+        dateTimePart = dateTimePart.substring(0, dotIdx)
+    }
+    return runCatching {
+        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+            isLenient = false
+        }
+        val base = fmt.parse(dateTimePart.replace('t', 'T'))?.time ?: return 0L
+        (base - offsetMillis).coerceAtLeast(0L)
+    }.getOrDefault(0L)
+}
+
 /** White hero card: animated ring gauge + fleet traffic legend. */
 @Composable
-private fun RingHeroCard(accounts: List<CdtApi.StatusAccount>, lastRun: String) {
-    val used = accounts.sumOf { it.flowUsed }
-    val total = accounts.sumOf { it.flowTotal }
+private fun RingHeroCard(
+    accounts: List<CdtApi.StatusAccount>,
+    lastRun: String,
+    totalFlowUsed: Double? = null,
+    totalFlowTotal: Double? = null,
+) {
+    val byScope = linkedMapOf<String, Triple<Double, Double, Long>>()
+    for (account in accounts) {
+        val scope = account.trafficScope.trim().ifBlank { "account:${account.id}" }
+        val flowUsed = account.flowUsed.takeIf { it.isFinite() } ?: 0.0
+        val flowTotal = account.flowTotal.takeIf { it.isFinite() } ?: 0.0
+        val ts = parseTimestampMillis(account.lastUpdated)
+        val prev = byScope[scope]
+        if (prev == null) {
+            byScope[scope] = Triple(flowUsed, flowTotal, ts)
+        } else {
+            val nextQuota = maxOf(prev.second, flowTotal)
+            val useCandidate = (ts > 0L && (prev.third == 0L || ts > prev.third)) || (ts == prev.third && flowUsed > prev.first)
+            val nextUsed = if (useCandidate) flowUsed else prev.first
+            val nextTs = if (useCandidate) ts else prev.third
+            byScope[scope] = Triple(nextUsed, nextQuota, nextTs)
+        }
+    }
+    val used = totalFlowUsed?.takeIf { it.isFinite() } ?: byScope.values.sumOf { it.first }
+    val total = totalFlowTotal?.takeIf { it.isFinite() } ?: byScope.values.sumOf { it.second }
     val pct = if (total > 0) used / total * 100.0 else 0.0
     val running = accounts.count { it.isRunning() }
 

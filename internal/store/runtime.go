@@ -99,6 +99,37 @@ func (s *Store) RecordTrafficSnapshot(ctx context.Context, accountID int64, date
 	return nil
 }
 
+func (s *Store) RecordTrafficSnapshotForAccount(ctx context.Context, accountID int64, accessKeyID, regionID, instanceID, dateStr, action string, traffic float64, timeStr string) (bool, error) {
+	if action != "start" && action != "stop" {
+		return false, nil
+	}
+	now := time.Now().Unix()
+	var written bool
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		var marker int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM accounts WHERE id=? AND deleted_at=0 AND access_key_id=? AND region_id=? AND instance_id=?`, accountID, accessKeyID, regionID, instanceID).Scan(&marker); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if action == "start" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO daily_traffic_snapshots(account_id, date_str, start_traffic, start_time, updated_at) VALUES(?,?,?,?,?) ON CONFLICT(account_id, date_str) DO UPDATE SET start_traffic=excluded.start_traffic, start_time=excluded.start_time, updated_at=excluded.updated_at`,
+				accountID, dateStr, traffic, timeStr, now); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO daily_traffic_snapshots(account_id, date_str, stop_traffic, stop_time, updated_at) VALUES(?,?,?,?,?) ON CONFLICT(account_id, date_str) DO UPDATE SET stop_traffic=excluded.stop_traffic, stop_time=excluded.stop_time, updated_at=excluded.updated_at`,
+				accountID, dateStr, traffic, timeStr, now); err != nil {
+				return err
+			}
+		}
+		written = true
+		return nil
+	})
+	return written, err
+}
+
 func (s *Store) GetTrafficSnapshot(ctx context.Context, accountID int64, dateStr string) (TrafficSnapshot, error) {
 	var snap TrafficSnapshot
 	err := s.db.QueryRowContext(ctx, `SELECT account_id, date_str, start_traffic, stop_traffic, start_time, stop_time FROM daily_traffic_snapshots WHERE account_id=? AND date_str=?`, accountID, dateStr).
@@ -106,45 +137,96 @@ func (s *Store) GetTrafficSnapshot(ctx context.Context, accountID int64, dateStr
 	return snap, err
 }
 
+type TrafficBaseline struct {
+	Traffic   float64
+	Tier      int
+	OffsetSec int64
+}
+
 func (s *Store) EarliestTrafficSince(ctx context.Context, accountID int64, since int64) (float64, bool) {
+	b := s.EarliestTrafficSinceBaseline(ctx, accountID, since)
+	return b.Traffic, b.Tier > 0
+}
+
+func (s *Store) EarliestTrafficSinceBaseline(ctx context.Context, accountID int64, since int64) TrafficBaseline {
 	var traffic float64
-	err := s.db.QueryRowContext(ctx, `SELECT traffic FROM traffic_hourly WHERE account_id=? AND recorded_at>=? ORDER BY recorded_at ASC LIMIT 1`, accountID, since).Scan(&traffic)
+	var recordedAt int64
+	err := s.db.QueryRowContext(ctx, `SELECT traffic, recorded_at FROM traffic_hourly WHERE account_id=? AND recorded_at>=? ORDER BY recorded_at ASC LIMIT 1`, accountID, since).Scan(&traffic, &recordedAt)
 	if err == nil {
-		return traffic, true
+		offset := recordedAt - since
+		if offset < 0 {
+			offset = -offset
+		}
+		return TrafficBaseline{Traffic: traffic, Tier: 1, OffsetSec: offset}
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT traffic FROM traffic_daily WHERE account_id=? AND recorded_at<=? ORDER BY recorded_at DESC LIMIT 1`, accountID, since).Scan(&traffic)
+	err = s.db.QueryRowContext(ctx, `SELECT traffic, recorded_at FROM traffic_daily WHERE account_id=? AND recorded_at<=? ORDER BY recorded_at DESC LIMIT 1`, accountID, since).Scan(&traffic, &recordedAt)
 	if err == nil {
-		return traffic, true
+		offset := since - recordedAt
+		if offset < 0 {
+			offset = -offset
+		}
+		return TrafficBaseline{Traffic: traffic, Tier: 1, OffsetSec: offset}
 	}
-	return 0, false
+	return TrafficBaseline{}
 }
 
 func (s *Store) Traffic24HoursAgo(ctx context.Context, accountID int64, now time.Time) (float64, bool) {
+	b := s.Traffic24HoursAgoBaseline(ctx, accountID, now)
+	return b.Traffic, b.Tier > 0
+}
+
+func (s *Store) Traffic24HoursAgoBaseline(ctx context.Context, accountID int64, now time.Time) TrafficBaseline {
 	target := now.Add(-24 * time.Hour).Unix()
 	var traffic float64
-	err := s.db.QueryRowContext(ctx, `SELECT traffic FROM traffic_hourly WHERE account_id=? AND recorded_at BETWEEN ? AND ? ORDER BY ABS(recorded_at-?) ASC LIMIT 1`, accountID, target-3600, target+3600, target).Scan(&traffic)
+	var recordedAt int64
+	err := s.db.QueryRowContext(ctx, `SELECT traffic, recorded_at FROM traffic_hourly WHERE account_id=? AND recorded_at BETWEEN ? AND ? ORDER BY ABS(recorded_at-?) ASC LIMIT 1`, accountID, target-3600, target+3600, target).Scan(&traffic, &recordedAt)
 	if err == nil {
-		return traffic, true
+		offset := recordedAt - target
+		if offset < 0 {
+			offset = -offset
+		}
+		return TrafficBaseline{Traffic: traffic, Tier: 3, OffsetSec: offset}
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT traffic FROM traffic_daily WHERE account_id=? AND recorded_at<=? ORDER BY recorded_at DESC LIMIT 1`, accountID, target).Scan(&traffic)
+	err = s.db.QueryRowContext(ctx, `SELECT traffic, recorded_at FROM traffic_daily WHERE account_id=? AND recorded_at<=? ORDER BY recorded_at DESC LIMIT 1`, accountID, target).Scan(&traffic, &recordedAt)
 	if err == nil {
-		return traffic, true
+		offset := target - recordedAt
+		if offset < 0 {
+			offset = -offset
+		}
+		return TrafficBaseline{Traffic: traffic, Tier: 2, OffsetSec: offset}
 	}
 	var earliestTraffic float64
 	var earliestTime int64
 	err = s.db.QueryRowContext(ctx, `SELECT traffic, recorded_at FROM traffic_hourly WHERE account_id=? ORDER BY recorded_at ASC LIMIT 1`, accountID).Scan(&earliestTraffic, &earliestTime)
 	if err == nil && now.Unix()-earliestTime >= 900 {
-		return earliestTraffic, true
+		offset := earliestTime - target
+		if offset < 0 {
+			offset = -offset
+		}
+		return TrafficBaseline{Traffic: earliestTraffic, Tier: 1, OffsetSec: offset}
 	}
-	return 0, false
+	return TrafficBaseline{}
 }
 
 func (s *Store) TrafficAroundTime(ctx context.Context, accountID int64, targetTime time.Time) (float64, bool) {
+	b := s.TrafficAroundTimeBaseline(ctx, accountID, targetTime)
+	return b.Traffic, b.Tier > 0
+}
+
+func (s *Store) TrafficAroundTimeBaseline(ctx context.Context, accountID int64, targetTime time.Time) TrafficBaseline {
 	target := targetTime.Unix()
 	var traffic float64
-	err := s.db.QueryRowContext(ctx, `SELECT traffic FROM traffic_hourly WHERE account_id=? AND recorded_at BETWEEN ? AND ? ORDER BY ABS(recorded_at-?) ASC, recorded_at ASC LIMIT 1`,
-		accountID, target-2700, target+2700, target).Scan(&traffic)
-	return traffic, err == nil
+	var recordedAt int64
+	err := s.db.QueryRowContext(ctx, `SELECT traffic, recorded_at FROM traffic_hourly WHERE account_id=? AND recorded_at BETWEEN ? AND ? ORDER BY ABS(recorded_at-?) ASC, recorded_at ASC LIMIT 1`,
+		accountID, target-2700, target+2700, target).Scan(&traffic, &recordedAt)
+	if err != nil {
+		return TrafficBaseline{}
+	}
+	offset := recordedAt - target
+	if offset < 0 {
+		offset = -offset
+	}
+	return TrafficBaseline{Traffic: traffic, Tier: 3, OffsetSec: offset}
 }
 
 func (s *Store) AddTrafficStats(ctx context.Context, accountID int64, traffic float64, now time.Time) error {
@@ -158,6 +240,31 @@ func (s *Store) AddTrafficStats(ctx context.Context, accountID int64, traffic fl
 		_, err := tx.ExecContext(ctx, `INSERT INTO traffic_daily(account_id,traffic,recorded_at) VALUES(?,?,?) ON CONFLICT(account_id,recorded_at) DO UPDATE SET traffic=excluded.traffic`, accountID, traffic, daily)
 		return err
 	})
+}
+
+func (s *Store) AddTrafficStatsForAccount(ctx context.Context, accountID int64, accessKeyID, regionID, instanceID string, traffic float64, now time.Time) (bool, error) {
+	hour := now.Truncate(time.Hour).Unix()
+	year, month, day := now.Date()
+	daily := time.Date(year, month, day, 0, 0, 0, 0, now.Location()).Unix()
+	var written bool
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		var marker int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM accounts WHERE id=? AND deleted_at=0 AND access_key_id=? AND region_id=? AND instance_id=?`, accountID, accessKeyID, regionID, instanceID).Scan(&marker); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO traffic_hourly(account_id,traffic,recorded_at) VALUES(?,?,?) ON CONFLICT(account_id,recorded_at) DO UPDATE SET traffic=excluded.traffic`, accountID, traffic, hour); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO traffic_daily(account_id,traffic,recorded_at) VALUES(?,?,?) ON CONFLICT(account_id,recorded_at) DO UPDATE SET traffic=excluded.traffic`, accountID, traffic, daily); err != nil {
+			return err
+		}
+		written = true
+		return nil
+	})
+	return written, err
 }
 
 func (s *Store) History(ctx context.Context, accountID int64) (domain.History, error) {
