@@ -736,13 +736,91 @@ function GeneralSettings({ config, onChange }: { config: Config; onChange: (conf
   const updateInterval = (value: string) => {
     onChange({ ...config, api_interval: value === 'custom' ? minCustomAPIInterval : Number(value) })
   }
+  const [isoCheck, setIsoCheck] = useState<{ state: 'idle' | 'checking' | 'partial' | 'error'; message?: string }>({ state: 'idle' })
+  const checkSeqRef = useRef(0)
+
+  const runIsolationCheck = useCallback(async (accounts: Account[]) => {
+    const seq = ++checkSeqRef.current
+    const hasInstance = accounts.some((a) => Boolean(a.instance_id?.trim()))
+    if (!hasInstance) {
+      setIsoCheck({ state: 'idle', message: '配置实例后可预检' })
+      return
+    }
+    setIsoCheck({ state: 'checking', message: '正在预检阿里云权限…' })
+    try {
+      const res = await api<{ checked: number }>('/api/v1/config/check-isolation', {
+        method: 'POST',
+        body: JSON.stringify({ accounts }),
+      })
+      if (checkSeqRef.current !== seq) return
+      setIsoCheck({ state: 'partial', message: `部分预检通过（${res.checked} 台实例）` })
+    } catch (error) {
+      if (checkSeqRef.current !== seq) return
+      setIsoCheck({ state: 'error', message: error instanceof Error ? error.message : '权限预检失败' })
+    }
+  }, [])
+
+  const selectThresholdAction = (value: string) => {
+    const nextAction = value as Config['threshold_action']
+    onChange({ ...config, threshold_action: nextAction })
+    if (nextAction === 'isolate_network') {
+      void runIsolationCheck(config.accounts)
+    } else {
+      checkSeqRef.current++
+      setIsoCheck({ state: 'idle' })
+    }
+  }
+
   return <div className="settings-section"><SectionTitle icon={<Gauge />} title="监控策略" subtitle="AUTOMATION POLICY" />
     <div className="form-grid settings-form">
       <Field label="告警阈值"><input type="number" min={1} max={100} value={config.traffic_threshold} onChange={(event) => onChange({ ...config, traffic_threshold: Number(event.target.value) })} /><span className="suffix">%</span></Field>
       <SelectField label="API 刷新间隔" value={intervalValue} options={[...refreshIntervals, { value: 'custom', label: '自定义' }]} onChange={updateInterval} />
       {intervalValue === 'custom' && <Field label="自定义间隔"><input type="number" min={minCustomAPIInterval} max={86400} step={1} value={config.api_interval} onChange={(event) => onChange({ ...config, api_interval: Math.max(minCustomAPIInterval, Math.min(86400, Number(event.target.value) || minCustomAPIInterval)) })} /><span className="suffix">秒</span></Field>}
       <Field label="系统时区"><input value={config.timezone} onChange={(event) => onChange({ ...config, timezone: event.target.value })} /></Field>
-      <div className="field"><label>阈值动作</label><Segmented value={config.threshold_action} options={[['stop_and_notify', '停机并通知'], ['notify_only', '仅通知']]} onChange={(value) => onChange({ ...config, threshold_action: value as Config['threshold_action'] })} /></div>
+      <div className="field field--wide">
+        <label>阈值动作</label>
+        <Segmented value={config.threshold_action} options={[['stop_and_notify', '停机并通知'], ['isolate_network', '仅断网并通知'], ['notify_only', '仅通知']]} onChange={selectThresholdAction} />
+        {config.threshold_action === 'isolate_network' && (
+          <div className="isolation-panel">
+            <div className="isolation-warning">
+              <AlertTriangle size={17} aria-hidden="true" />
+              <div><strong>仅验证读取权限</strong><span>创建和写入隔离组、切换及恢复安全组的权限在执行时校验。</span></div>
+            </div>
+            <div className={`isolation-check ${isoCheck.state === 'error' ? 'isolation-check--err' : ''}`}>
+              <span role="status">
+                {isoCheck.state === 'checking' && <LoaderCircle className="spin" size={14} />}
+                {isoCheck.state === 'error' && <AlertTriangle size={14} aria-hidden="true" />}
+                {isoCheck.state === 'error' ? `预检失败，无法启用。 ${isoCheck.message}` : isoCheck.message || '启用时进行部分预检'}
+              </span>
+              <button type="button" className="button button--secondary button--small" disabled={isoCheck.state === 'checking'} onClick={() => void runIsolationCheck(config.accounts)}>
+                重新预检
+              </button>
+            </div>
+            <details className="isolation-policy-details">
+              <summary>所需阿里云 RAM 权限</summary>
+              <pre>{JSON.stringify({
+                Version: '1',
+                Statement: [{
+                  Effect: 'Allow',
+                  Action: [
+                    'ecs:DescribeSecurityGroups',
+                    'ecs:CreateSecurityGroup',
+                    'ecs:AuthorizeSecurityGroup',
+                    'ecs:AuthorizeSecurityGroupEgress',
+                    'ecs:JoinSecurityGroup',
+                    'ecs:LeaveSecurityGroup',
+                  ],
+                  Resource: '*',
+                }],
+              }, null, 2)}</pre>
+            </details>
+            <div className="field">
+              <label>断网失败时</label>
+              <Segmented value={config.isolation_failure_action || 'notify_only'} options={[['notify_only', '仅通知'], ['stop_and_notify', '停机并通知']]} onChange={(value) => onChange({ ...config, isolation_failure_action: value as Config['isolation_failure_action'] })} />
+            </div>
+          </div>
+        )}
+      </div>
       <div className="field field--wide"><label>停机模式</label><Segmented value={config.shutdown_mode} options={[['KeepCharging', '普通停机'], ['StopCharging', '节省停机']]} onChange={(value) => onChange({ ...config, shutdown_mode: value as Config['shutdown_mode'] })} /></div>
     </div>
     <div className="toggle-list">

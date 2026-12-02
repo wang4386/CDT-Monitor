@@ -33,9 +33,11 @@ type Provider interface {
 }
 
 type InstanceDetails struct {
-	Status     string
-	PublicIP   string
-	PublicIPv6 string
+	Status           string
+	PublicIP         string
+	PublicIPv6       string
+	SecurityGroupIDs []string
+	HasSecondaryENI  bool
 	// An optional ENI lookup failure must not discard the instance status or IPv4.
 	IPv6Error error
 }
@@ -169,7 +171,14 @@ func (c *Client) GetInstanceDetails(ctx context.Context, account domain.Account,
 	if publicIPv6 == "" {
 		publicIPv6 = firstNetworkInterfaceIPv6(instance)
 	}
-	details := InstanceDetails{Status: stringValue(instance["Status"]), PublicIP: publicIP, PublicIPv6: publicIPv6}
+	_, secGroups, secondaryENI := inspectInstanceSecurity(instance)
+	details := InstanceDetails{
+		Status:           stringValue(instance["Status"]),
+		PublicIP:         publicIP,
+		PublicIPv6:       publicIPv6,
+		SecurityGroupIDs: secGroups,
+		HasSecondaryENI:  secondaryENI != "",
+	}
 	if details.PublicIPv6 == "" {
 		// Bound the whole optional lookup, including retries and pagination.
 		lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -378,7 +387,11 @@ func isSuccessCode(code string) bool {
 }
 
 func compactMessage(result map[string]any, raw []byte) string {
+	code := stringValue(result["Code"])
 	if message := stringValue(result["Message"]); message != "" {
+		if code != "" {
+			return code + ": " + message
+		}
 		return message
 	}
 	return string(raw)

@@ -21,6 +21,7 @@ import (
 
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/wang4386/CDT-Monitor/internal/aliyun"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/engine"
 	"github.com/wang4386/CDT-Monitor/internal/extensions"
@@ -46,6 +47,7 @@ type Server struct {
 	assets       fs.FS
 	handler      http.Handler
 	mu           sync.Mutex
+	configMu     sync.Mutex
 	limits       map[string]*rateWindow
 	passkeys     map[string]passkeySession
 	backupTokens map[string]time.Time
@@ -110,6 +112,7 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	mux.Handle("GET /api/v1/widget/summary", s.require("widget:read", http.HandlerFunc(s.widgetSummary)))
 	mux.Handle("GET /api/v1/config", s.require("admin", http.HandlerFunc(s.getConfig)))
 	mux.Handle("PUT /api/v1/config", s.require("admin", http.HandlerFunc(s.saveConfig)))
+	mux.Handle("POST /api/v1/config/check-isolation", s.require("admin", http.HandlerFunc(s.checkIsolation)))
 	mux.Handle("GET /api/v1/accounts/{id}/history", s.require("widget:read", http.HandlerFunc(s.history)))
 	mux.Handle("POST /api/v1/accounts/refresh", s.require("instance:control", http.HandlerFunc(s.refreshAll)))
 	mux.Handle("POST /api/v1/accounts/{id}/refresh", s.require("instance:control", http.HandlerFunc(s.refresh)))
@@ -194,6 +197,20 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 	if err := validateAccountCrons(config.Accounts); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_cron", err.Error())
 		return
+	}
+	if config.ThresholdAction == "isolate_network" {
+		initialized, err := s.store.IsInitialized(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "setup_failed", err.Error())
+			return
+		}
+		if initialized {
+			writeError(w, http.StatusBadRequest, "setup_failed", "系统已初始化")
+			return
+		}
+		if _, ok := s.runIsolationPreflight(w, r, config.Accounts); !ok {
+			return
+		}
 	}
 	if err := s.store.Setup(r.Context(), config); err != nil {
 		writeError(w, http.StatusBadRequest, "setup_failed", err.Error())
@@ -618,12 +635,87 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.store.SaveConfig(r.Context(), config); err != nil {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	prevConfig, err := s.store.GetConfig(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "config_failed", err.Error())
+		return
+	}
+	if config.ThresholdAction == "isolate_network" && needsIsolationPermissionCheck(prevConfig, config) {
+		if _, ok := s.runIsolationPreflight(w, r, config.Accounts); !ok {
+			return
+		}
+	}
+	if err := s.engine.SaveConfig(r.Context(), prevConfig, config); err != nil {
+		if errors.Is(err, engine.ErrIsolationRestore) {
+			if aliyun.IsPermissionError(err) {
+				writeError(w, http.StatusForbidden, "isolation_restore_denied", err.Error())
+				return
+			}
+			writeError(w, http.StatusBadRequest, "isolation_restore_failed", err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, "config_failed", err.Error())
 		return
 	}
 	_ = s.store.AddLog(r.Context(), "audit", "管理员更新系统配置")
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
+func needsIsolationPermissionCheck(prev, next domain.Config) bool {
+	if prev.ThresholdAction != "isolate_network" {
+		return true
+	}
+	prevByID := make(map[int64]domain.Account, len(prev.Accounts))
+	for _, a := range prev.Accounts {
+		prevByID[a.ID] = a
+	}
+	for _, acc := range next.Accounts {
+		inst := strings.TrimSpace(acc.InstanceID)
+		if inst == "" {
+			continue
+		}
+		if strings.TrimSpace(acc.AccessKeySecret) != "" {
+			return true
+		}
+		old, ok := prevByID[acc.ID]
+		if !ok ||
+			strings.TrimSpace(old.AccessKeyID) != strings.TrimSpace(acc.AccessKeyID) ||
+			strings.TrimSpace(old.RegionID) != strings.TrimSpace(acc.RegionID) ||
+			strings.TrimSpace(old.InstanceID) != inst {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) checkIsolation(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Accounts []domain.Account `json:"accounts"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if checked, ok := s.runIsolationPreflight(w, r, req.Accounts); ok {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "checked": checked, "partial": true})
+	}
+}
+
+func (s *Server) runIsolationPreflight(w http.ResponseWriter, r *http.Request, accounts []domain.Account) (int, bool) {
+	checkCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	checked, err := s.engine.VerifyNetworkIsolationPermissions(checkCtx, accounts)
+	if err != nil {
+		if aliyun.IsPermissionError(err) {
+			writeError(w, http.StatusForbidden, "isolation_permission_denied", err.Error())
+			return checked, false
+		}
+		writeError(w, http.StatusBadRequest, "isolation_check_failed", err.Error())
+		return checked, false
+	}
+	return checked, true
 }
 
 func (s *Server) history(w http.ResponseWriter, r *http.Request) {
@@ -982,6 +1074,9 @@ func pathInt64(w http.ResponseWriter, r *http.Request, name string) (int64, bool
 }
 
 func applyConfigDefaults(config *domain.Config) {
+	if config.Accounts == nil {
+		config.Accounts = []domain.Account{}
+	}
 	if config.TrafficThreshold == 0 {
 		config.TrafficThreshold = 95
 	}

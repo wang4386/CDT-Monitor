@@ -88,20 +88,21 @@ type NotificationConfig struct {
 }
 
 type Config struct {
-	AdminPassword      string             `json:"admin_password,omitempty"`
-	TrafficThreshold   int                `json:"traffic_threshold"`
-	EnableScheduleMail bool               `json:"enable_schedule_notification"`
-	ShutdownMode       string             `json:"shutdown_mode"`
-	ThresholdAction    string             `json:"threshold_action"`
-	KeepAlive          bool               `json:"keep_alive"`
-	APIInterval        int                `json:"api_interval"`
-	EnableBilling      bool               `json:"enable_billing"`
-	Timezone           string             `json:"timezone"`
-	EnableDailyReport  bool               `json:"enable_daily_report"`
-	DailyReportTime    string             `json:"daily_report_time"`
-	Notifications      NotificationConfig `json:"notifications"`
-	Backup             BackupConfig       `json:"backup"`
-	Accounts           []Account          `json:"accounts"`
+	AdminPassword          string             `json:"admin_password,omitempty"`
+	TrafficThreshold       int                `json:"traffic_threshold"`
+	EnableScheduleMail     bool               `json:"enable_schedule_notification"`
+	ShutdownMode           string             `json:"shutdown_mode"`
+	ThresholdAction        string             `json:"threshold_action"`
+	IsolationFailureAction string             `json:"isolation_failure_action"`
+	KeepAlive              bool               `json:"keep_alive"`
+	APIInterval            int                `json:"api_interval"`
+	EnableBilling          bool               `json:"enable_billing"`
+	Timezone               string             `json:"timezone"`
+	EnableDailyReport      bool               `json:"enable_daily_report"`
+	DailyReportTime        string             `json:"daily_report_time"`
+	Notifications          NotificationConfig `json:"notifications"`
+	Backup                 BackupConfig       `json:"backup"`
+	Accounts               []Account          `json:"accounts"`
 }
 
 // BackupConfig holds the cloud-backup (WebDAV) settings shown in the
