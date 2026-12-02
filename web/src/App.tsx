@@ -646,6 +646,19 @@ function InstanceSettingsModal({
   )
 }
 
+type IsolationCheck = { accounts: Account[] } & ({ state: 'checking' } | { state: 'error'; message: string })
+
+function sameIsolationAccounts(checked: Account[], current: Account[]) {
+  return checked.length === current.length && checked.every((account, index) => {
+    const next = current[index]
+    return account.id === next.id
+      && account.access_key_id.trim() === next.access_key_id.trim()
+      && (account.access_key_secret ?? '').trim() === (next.access_key_secret ?? '').trim()
+      && account.region_id.trim() === next.region_id.trim()
+      && account.instance_id.trim() === next.instance_id.trim()
+  })
+}
+
 function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { initial: Config; initialTab?: string; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
   const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'extensions' | 'ddns' | 'logs' | 'about'>((initialTab as 'general' | undefined) || 'general')
   const [config, setConfig] = useState<Config>(() => structuredClone(initial))
@@ -670,6 +683,42 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
 
   const ddnsEnabled = enabledExtensions.includes('ddns')
 
+  const [isoCheck, setIsoCheck] = useState<IsolationCheck>()
+  const checkSeqRef = useRef(0)
+
+  const runIsolationCheck = useCallback(async (accounts: Account[]) => {
+    const seq = ++checkSeqRef.current
+    if (!accounts.some((a) => a.instance_id?.trim())) {
+      setIsoCheck(undefined)
+      return
+    }
+    setIsoCheck({ accounts, state: 'checking' })
+    try {
+      await api('/api/v1/config/check-isolation', {
+        method: 'POST',
+        body: JSON.stringify({ accounts }),
+      })
+      if (checkSeqRef.current === seq) setIsoCheck(undefined)
+    } catch (error) {
+      if (checkSeqRef.current !== seq) return
+      setIsoCheck({ accounts, state: 'error', message: error instanceof Error ? error.message : '' })
+    }
+  }, [])
+
+  const selectThresholdAction = (value: string) => {
+    setConfig({ ...config, threshold_action: value as Config['threshold_action'] })
+    if (value === 'isolate_network') {
+      void runIsolationCheck(config.accounts)
+    } else {
+      checkSeqRef.current++
+      setIsoCheck(undefined)
+    }
+  }
+
+  const currentIsolationCheck = isoCheck && sameIsolationAccounts(isoCheck.accounts, config.accounts) ? isoCheck : undefined
+  const cannotEnableIsolation = config.threshold_action === 'isolate_network' && initial.threshold_action !== 'isolate_network'
+    && Boolean(currentIsolationCheck)
+
   const save = async () => {
     setBusy(true)
     try {
@@ -683,7 +732,15 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
         notify('配置已安全保存', 'success')
       }
       onSaved(config)
-    } catch (error) { notify(error instanceof Error ? error.message : '保存失败', 'error') }
+    } catch (error) {
+      if (error instanceof APIError && (error.code === 'isolation_permission_denied' || error.code === 'isolation_check_failed')) {
+        checkSeqRef.current++
+        setIsoCheck({ accounts: config.accounts, state: 'error', message: error.message })
+        setTab('general')
+      } else {
+        notify(error instanceof Error ? error.message : '保存失败', 'error')
+      }
+    }
     finally { setBusy(false) }
   }
   const tabs: Array<readonly [typeof tab, ReactElement, string]> = [
@@ -704,7 +761,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
         <header><div><p className="eyebrow">SYSTEM PREFERENCES</p><h2>控制台设置</h2></div><IconButton label="关闭" onClick={onClose}><X /></IconButton></header>
         <nav className="settings-tabs">{tabs.map(([value, icon, label]) => <button key={value} className={tab === value ? 'active' : ''} onClick={() => setTab(value)}>{icon}{label}</button>)}</nav>
         <div className="settings-content">
-          {tab === 'general' && <GeneralSettings config={config} onChange={setConfig} />}
+          {tab === 'general' && <GeneralSettings config={config} onChange={setConfig} isolationError={currentIsolationCheck?.state === 'error' ? currentIsolationCheck.message : undefined} onThresholdAction={selectThresholdAction} onIsolationCheck={() => void runIsolationCheck(config.accounts)} />}
           {tab === 'accounts' && <AccountSettings config={config} onChange={setConfig} />}
           {tab === 'notify' && <NotificationSettings config={config} onChange={setConfig} notify={notify} />}
           {tab === 'keys' && <APIKeySettings notify={notify} />}
@@ -724,53 +781,21 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
           {tab === 'logs' && <LogSettings notify={notify} />}
           {tab === 'about' && <AboutSettings notify={notify} />}
         </div>
-        {(tab === 'general' || tab === 'accounts' || tab === 'notify' || tab === 'backup') && <footer className="settings-footer"><button className="button button--primary" onClick={() => void save()} disabled={busy}>{busy ? <LoaderCircle className="spin" /> : <Save />}保存更改</button></footer>}
+        {(tab === 'general' || tab === 'accounts' || tab === 'notify' || tab === 'backup') && <footer className="settings-footer"><button className="button button--primary" onClick={() => void save()} disabled={busy || cannotEnableIsolation}>{busy ? <LoaderCircle className="spin" /> : <Save />}保存更改</button></footer>}
       </section>
     </div>
   )
 }
 
-function GeneralSettings({ config, onChange }: { config: Config; onChange: (config: Config) => void }) {
+function GeneralSettings({ config, onChange, isolationError, onThresholdAction, onIsolationCheck }: {
+  config: Config; onChange: (config: Config) => void; isolationError?: string
+  onThresholdAction: (value: string) => void; onIsolationCheck: () => void
+}) {
   const presetIntervals = refreshIntervals.map((option) => option.value)
   const intervalValue = presetIntervals.includes(String(config.api_interval)) ? String(config.api_interval) : 'custom'
   const updateInterval = (value: string) => {
     onChange({ ...config, api_interval: value === 'custom' ? minCustomAPIInterval : Number(value) })
   }
-  const [isoCheck, setIsoCheck] = useState<{ state: 'idle' | 'checking' | 'partial' | 'error'; message?: string }>({ state: 'idle' })
-  const checkSeqRef = useRef(0)
-
-  const runIsolationCheck = useCallback(async (accounts: Account[]) => {
-    const seq = ++checkSeqRef.current
-    const hasInstance = accounts.some((a) => Boolean(a.instance_id?.trim()))
-    if (!hasInstance) {
-      setIsoCheck({ state: 'idle', message: '配置实例后可预检' })
-      return
-    }
-    setIsoCheck({ state: 'checking', message: '正在预检阿里云权限…' })
-    try {
-      const res = await api<{ checked: number }>('/api/v1/config/check-isolation', {
-        method: 'POST',
-        body: JSON.stringify({ accounts }),
-      })
-      if (checkSeqRef.current !== seq) return
-      setIsoCheck({ state: 'partial', message: `部分预检通过（${res.checked} 台实例）` })
-    } catch (error) {
-      if (checkSeqRef.current !== seq) return
-      setIsoCheck({ state: 'error', message: error instanceof Error ? error.message : '权限预检失败' })
-    }
-  }, [])
-
-  const selectThresholdAction = (value: string) => {
-    const nextAction = value as Config['threshold_action']
-    onChange({ ...config, threshold_action: nextAction })
-    if (nextAction === 'isolate_network') {
-      void runIsolationCheck(config.accounts)
-    } else {
-      checkSeqRef.current++
-      setIsoCheck({ state: 'idle' })
-    }
-  }
-
   return <div className="settings-section"><SectionTitle icon={<Gauge />} title="监控策略" subtitle="AUTOMATION POLICY" />
     <div className="form-grid settings-form">
       <Field label="告警阈值"><input type="number" min={1} max={100} value={config.traffic_threshold} onChange={(event) => onChange({ ...config, traffic_threshold: Number(event.target.value) })} /><span className="suffix">%</span></Field>
@@ -779,23 +804,24 @@ function GeneralSettings({ config, onChange }: { config: Config; onChange: (conf
       <Field label="系统时区"><input value={config.timezone} onChange={(event) => onChange({ ...config, timezone: event.target.value })} /></Field>
       <div className="field field--wide">
         <label>阈值动作</label>
-        <Segmented value={config.threshold_action} options={[['stop_and_notify', '停机并通知'], ['isolate_network', '仅断网并通知'], ['notify_only', '仅通知']]} onChange={selectThresholdAction} />
+        <Segmented value={config.threshold_action} options={[['stop_and_notify', '停机并通知'], ['isolate_network', '仅断网并通知'], ['notify_only', '仅通知']]} onChange={onThresholdAction} />
         {config.threshold_action === 'isolate_network' && (
           <div className="isolation-panel">
             <div className="isolation-warning">
               <AlertTriangle size={17} aria-hidden="true" />
-              <div><strong>仅验证读取权限</strong><span>创建和写入隔离组、切换及恢复安全组的权限在执行时校验。</span></div>
+              <span>账户Token需要创建安全组、写入规则和切换安全组的权限</span>
             </div>
-            <div className={`isolation-check ${isoCheck.state === 'error' ? 'isolation-check--err' : ''}`}>
-              <span role="status">
-                {isoCheck.state === 'checking' && <LoaderCircle className="spin" size={14} />}
-                {isoCheck.state === 'error' && <AlertTriangle size={14} aria-hidden="true" />}
-                {isoCheck.state === 'error' ? `预检失败，无法启用。 ${isoCheck.message}` : isoCheck.message || '启用时进行部分预检'}
-              </span>
-              <button type="button" className="button button--secondary button--small" disabled={isoCheck.state === 'checking'} onClick={() => void runIsolationCheck(config.accounts)}>
-                重新预检
-              </button>
-            </div>
+            {isolationError !== undefined && <div className="isolation-check-error">
+              <AlertTriangle size={16} aria-hidden="true" />
+              <div>
+                <div role="alert"><strong>断网所需权限校验失败</strong><span>请检查实例的 AccessKey 和 RAM 权限后重试。</span></div>
+                {isolationError && <details>
+                  <summary>错误详情</summary>
+                  <div>{isolationError}</div>
+                </details>}
+              </div>
+              <button type="button" className="button button--secondary button--small" onClick={onIsolationCheck}>重试</button>
+            </div>}
             <details className="isolation-policy-details">
               <summary>所需阿里云 RAM 权限</summary>
               <pre>{JSON.stringify({
@@ -803,6 +829,7 @@ function GeneralSettings({ config, onChange }: { config: Config; onChange: (conf
                 Statement: [{
                   Effect: 'Allow',
                   Action: [
+                    'ecs:DescribeInstances',
                     'ecs:DescribeSecurityGroups',
                     'ecs:CreateSecurityGroup',
                     'ecs:AuthorizeSecurityGroup',
