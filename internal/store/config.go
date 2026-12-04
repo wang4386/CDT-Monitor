@@ -429,6 +429,14 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 					}
 				}
 			}
+			// A different AK, region or instance under the same row id is a
+			// different machine: saved terminal credentials and host trust
+			// must not carry over to it (Plan 05 §11-4).
+			if strings.TrimSpace(row.key) != strings.TrimSpace(account.AccessKeyID) || row.region != account.RegionID || row.instance != account.InstanceID {
+				if err = purgeTerminalDataTx(ctx, tx, id); err != nil {
+					return err
+				}
+			}
 			kept[id] = true
 		} else {
 			ipUpdatedAt := int64(0)
@@ -448,12 +456,21 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 		}
 	}
 	if len(accounts) == 0 {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM terminal_profiles`); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM terminal_host_trust`); err != nil {
+			return err
+		}
 		_, err = tx.ExecContext(ctx, `UPDATE accounts SET deleted_at=unixepoch() WHERE deleted_at=0`)
 		return err
 	}
 	for id := range byID {
 		if !kept[id] {
 			if _, err = tx.ExecContext(ctx, `UPDATE accounts SET deleted_at=unixepoch() WHERE id=?`, id); err != nil {
+				return err
+			}
+			if err = purgeTerminalDataTx(ctx, tx, id); err != nil {
 				return err
 			}
 		}
