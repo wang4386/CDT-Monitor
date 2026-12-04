@@ -1,0 +1,341 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { KeyRound, LoaderCircle, Pencil, Plug, ShieldAlert, SquareTerminal, X } from 'lucide-react'
+import { Terminal } from '@xterm/xterm'
+import { FitAddon } from '@xterm/addon-fit'
+import '@xterm/xterm/css/xterm.css'
+import { APIError } from './api'
+import { Field, Segmented } from './controls'
+import { getTerminalWindowToken, terminalApi, TerminalVerifyForm } from './TerminalShared'
+import type { AccountSummary } from './types'
+import './extensions.css'
+
+type Notify = (message: string, tone?: 'success' | 'error' | 'info') => void
+
+type ProfileResponse = {
+  account_id: number
+  default_host: string
+  has_profile: boolean
+  fingerprint?: string
+  profile?: {
+    account_id: number
+    host: string
+    port: number
+    username: string
+    auth_type: string
+    secret_configured: boolean
+  }
+}
+
+type ConnectResponse = {
+  status: string
+  ticket?: string
+  confirm_token?: string
+  fingerprint?: string
+  key_type?: string
+  host?: string
+  port?: number
+}
+
+type Phase = 'loading' | 'verify' | 'summary' | 'form' | 'confirm' | 'terminal'
+
+export default function TerminalModal({ account, onClose, notify }: {
+  account: AccountSummary
+  onClose: () => void
+  notify: Notify
+}) {
+  const [phase, setPhase] = useState<Phase>(() => (getTerminalWindowToken() ? 'loading' : 'verify'))
+  const [profileInfo, setProfileInfo] = useState<ProfileResponse | null>(null)
+  const [host, setHost] = useState('')
+  const [port, setPort] = useState('22')
+  const [username, setUsername] = useState('root')
+  const [authType, setAuthType] = useState<'password' | 'key'>('password')
+  const [password, setPassword] = useState('')
+  const [privateKey, setPrivateKey] = useState('')
+  const [passphrase, setPassphrase] = useState('')
+  const [saveProfile, setSaveProfile] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [pending, setPending] = useState<ConnectResponse | null>(null)
+  const [ticket, setTicket] = useState('')
+  const [termNotice, setTermNotice] = useState('')
+
+  const loadProfile = useCallback(async () => {
+    try {
+      const res = await terminalApi<ProfileResponse>(`/api/v1/extensions/terminal/profiles/${account.id}`)
+      setProfileInfo(res)
+      if (res.has_profile && res.profile) {
+        setHost(res.profile.host)
+        setPort(String(res.profile.port))
+        setUsername(res.profile.username)
+        setAuthType(res.profile.auth_type === 'key' ? 'key' : 'password')
+        setPhase('summary')
+      } else {
+        setHost(res.default_host || '')
+        setPhase('form')
+      }
+    } catch (err) {
+      if (err instanceof APIError && err.code === 'terminal_verify_required') {
+        setPhase('verify')
+        return
+      }
+      setError(err instanceof Error ? err.message : '加载连接配置失败')
+      setPhase('form')
+    }
+  }, [account.id])
+
+  useEffect(() => {
+    if (phase === 'loading') void loadProfile()
+  }, [phase, loadProfile])
+
+  const openTerminal = (nextTicket: string) => {
+    setTicket(nextTicket)
+    setTermNotice('')
+    setPhase('terminal')
+  }
+
+  const connect = async (direct: boolean) => {
+    setBusy(true)
+    setError('')
+    try {
+      const body: Record<string, unknown> = { account_id: account.id }
+      if (!direct) {
+        body.host = host.trim()
+        body.port = Number(port) || 22
+        body.username = username.trim()
+        body.auth_type = authType
+        body.save_profile = saveProfile
+        if (authType === 'password') body.password = password
+        else { body.private_key = privateKey; body.passphrase = passphrase }
+      }
+      const res = await terminalApi<ConnectResponse>('/api/v1/extensions/terminal/connect', { method: 'POST', body: JSON.stringify(body) })
+      // The credentials now live only in the server-side intent; wipe
+      // the form fields so they do not linger in component state.
+      setPassword('')
+      setPrivateKey('')
+      setPassphrase('')
+      if (res.status === 'ready' && res.ticket) {
+        openTerminal(res.ticket)
+      } else if (res.status === 'confirm_required') {
+        setPending(res)
+        setPhase('confirm')
+      } else {
+        setError('服务器返回了未知状态')
+      }
+    } catch (err) {
+      if (err instanceof APIError && err.code === 'terminal_verify_required') { setPhase('verify'); return }
+      setError(err instanceof Error ? err.message : '连接失败')
+    } finally { setBusy(false) }
+  }
+
+  const confirmFingerprint = async () => {
+    if (!pending?.confirm_token) return
+    setBusy(true)
+    setError('')
+    try {
+      const res = await terminalApi<ConnectResponse>('/api/v1/extensions/terminal/connect/confirm', { method: 'POST', body: JSON.stringify({ confirm_token: pending.confirm_token }) })
+      if (res.status === 'ready' && res.ticket) openTerminal(res.ticket)
+      else setError('服务器返回了未知状态')
+    } catch (err) {
+      if (err instanceof APIError && err.code === 'terminal_verify_required') { setPhase('verify'); return }
+      setError(err instanceof Error ? err.message : '确认失败')
+      setPhase('form')
+    } finally { setBusy(false) }
+  }
+
+  const onKeyFile = (file: File | undefined) => {
+    if (!file) return
+    if (file.size > 64 * 1024) { notify('私钥文件过大', 'error'); return }
+    void file.text().then(setPrivateKey).catch(() => notify('读取私钥文件失败', 'error'))
+  }
+
+  const profile = profileInfo?.profile
+
+  return (
+    <div className="modal-layer" role="dialog" aria-modal="true" aria-label="在线终端">
+      <div className="modal-scrim" onClick={onClose} />
+      <section className={`glass-card terminal-modal ${phase === 'terminal' ? 'terminal-modal--live' : ''}`}>
+        <header>
+          <div>
+            <p className="eyebrow">SSH TERMINAL</p>
+            <h2>{account.remark || account.account}</h2>
+          </div>
+          <button type="button" className="icon-button" aria-label="关闭" onClick={onClose}><X /></button>
+        </header>
+
+        {phase === 'verify' && <TerminalVerifyForm notify={notify} onVerified={() => setPhase('loading')} />}
+
+        {phase === 'loading' && <div className="subtle-empty"><LoaderCircle className="spin" />读取连接配置</div>}
+
+        {phase === 'summary' && profile && (
+          <div className="terminal-summary">
+            <p className="muted">已保存这台实例的连接配置，可以直接连接。</p>
+            <dl className="terminal-summary__grid">
+              <div><dt>主机</dt><dd>{profile.host}:{profile.port}</dd></div>
+              <div><dt>用户名</dt><dd>{profile.username}</dd></div>
+              <div><dt>认证方式</dt><dd>{profile.auth_type === 'key' ? '密钥' : '密码'}{profile.secret_configured ? '（已保存）' : ''}</dd></div>
+              {profileInfo?.fingerprint && <div><dt>主机指纹</dt><dd className="terminal-mono">{profileInfo.fingerprint}</dd></div>}
+            </dl>
+            {error && <p className="form-error">{error}</p>}
+            <div className="terminal-actions">
+              <button type="button" className="button button--secondary" onClick={() => setPhase('form')}><Pencil />编辑连接</button>
+              <button type="button" className="button button--primary" disabled={busy} onClick={() => void connect(true)}>
+                {busy ? <LoaderCircle className="spin" /> : <Plug />}直接连接
+              </button>
+            </div>
+          </div>
+        )}
+
+        {phase === 'form' && (
+          <div className="terminal-form">
+            <div className="terminal-form__grid">
+              <Field label="主机">
+                <input value={host} onChange={(event) => setHost(event.target.value)} placeholder="实例公网 IP" autoComplete="off" />
+              </Field>
+              <Field label="端口">
+                <input value={port} onChange={(event) => setPort(event.target.value.replace(/[^0-9]/g, ''))} inputMode="numeric" autoComplete="off" />
+              </Field>
+            </div>
+            <div className="terminal-form__grid terminal-form__grid--auth">
+              <Field label="用户名">
+                <input value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="off" />
+              </Field>
+              <Field label="认证方式">
+                <Segmented value={authType} options={[['password', '密码'], ['key', '密钥']]} onChange={(value) => setAuthType(value as 'password' | 'key')} />
+              </Field>
+            </div>
+            {authType === 'password' ? (
+              <Field label="密码">
+                <input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="off" placeholder={profile?.secret_configured ? '留空沿用已保存密码（目标未变时）' : 'SSH 登录密码'} />
+              </Field>
+            ) : (
+              <>
+                <Field label="私钥">
+                  <textarea value={privateKey} onChange={(event) => setPrivateKey(event.target.value)} rows={4} className="terminal-mono" placeholder={profile?.secret_configured ? '留空沿用已保存私钥（目标未变时）' : '粘贴私钥内容，或选择私钥文件'} />
+                </Field>
+                <div className="terminal-form__row">
+                  <label className="button button--secondary terminal-file-button">
+                    <KeyRound />选择私钥文件
+                    <input type="file" hidden onChange={(event) => { onKeyFile(event.target.files?.[0]); event.target.value = '' }} />
+                  </label>
+                  <div className="terminal-form__passphrase">
+                    <Field label="私钥口令（可选）">
+                      <input type="password" value={passphrase} onChange={(event) => setPassphrase(event.target.value)} autoComplete="off" />
+                    </Field>
+                  </div>
+                </div>
+              </>
+            )}
+            <label className="checkbox-row">
+              <input type="checkbox" checked={saveProfile} onChange={(event) => setSaveProfile(event.target.checked)} />
+              <span>连接成功后保存此配置（凭据加密存储，导出备份不包含解密密钥）</span>
+            </label>
+            {error && <p className="form-error">{error}</p>}
+            <div className="terminal-actions">
+              {profileInfo?.has_profile && <button type="button" className="button button--secondary" onClick={() => setPhase('summary')}>返回</button>}
+              <button type="button" className="button button--primary" disabled={busy} onClick={() => void connect(false)}>
+                {busy ? <LoaderCircle className="spin" /> : <SquareTerminal />}连接
+              </button>
+            </div>
+          </div>
+        )}
+
+        {phase === 'confirm' && pending && (
+          <div className="terminal-confirm">
+            <p className="terminal-confirm__warn"><ShieldAlert />首次连接这台主机，请核对主机指纹后再继续。指纹应与服务器上执行 <code>ssh-keygen -lf /etc/ssh/{pending.key_type === 'ssh-rsa' ? 'ssh_host_rsa_key.pub' : pending.key_type?.startsWith('ecdsa') ? 'ssh_host_ecdsa_key.pub' : 'ssh_host_ed25519_key.pub'}</code> 的结果一致。</p>
+            <dl className="terminal-summary__grid">
+              <div><dt>主机</dt><dd>{pending.host}:{pending.port}</dd></div>
+              <div><dt>密钥类型</dt><dd>{pending.key_type}</dd></div>
+            </dl>
+            <p className="terminal-fingerprint terminal-mono">{pending.fingerprint}</p>
+            {error && <p className="form-error">{error}</p>}
+            <div className="terminal-actions">
+              <button type="button" className="button button--secondary" onClick={() => setPhase('form')}>取消</button>
+              <button type="button" className="button button--primary" disabled={busy} onClick={() => void confirmFingerprint()}>
+                {busy ? <LoaderCircle className="spin" /> : <ShieldAlert />}信任此指纹并连接
+              </button>
+            </div>
+          </div>
+        )}
+
+        {phase === 'terminal' && (
+          <div className="terminal-live">
+            <TerminalView ticket={ticket} notify={notify} onClosed={(message) => setTermNotice(message)} />
+            {termNotice && <div className="terminal-live__notice">{termNotice}<button type="button" className="button button--secondary" onClick={onClose}>关闭</button></div>}
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}
+
+function TerminalView({ ticket, notify, onClosed }: { ticket: string; notify: Notify; onClosed: (message: string) => void }) {
+  const hostRef = useRef<HTMLDivElement>(null)
+  const closedRef = useRef(false)
+  // Callbacks arrive as fresh closures on every parent render (the
+  // dashboard refreshes every 30s); routing them through refs keeps the
+  // connection effect keyed to the ticket alone, so a routine re-render
+  // can never tear down a healthy session.
+  const notifyRef = useRef(notify)
+  notifyRef.current = notify
+  const onClosedRef = useRef(onClosed)
+  onClosedRef.current = onClosed
+
+  useEffect(() => {
+    const host = hostRef.current
+    if (!host || !ticket) return
+    closedRef.current = false
+    const term = new Terminal({
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace',
+      fontSize: 13,
+      cursorBlink: true,
+      theme: { background: '#0d1117', foreground: '#e6edf3', cursor: '#e6edf3' },
+    })
+    const fit = new FitAddon()
+    term.loadAddon(fit)
+    term.open(host)
+    fit.fit()
+
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const ws = new WebSocket(`${proto}//${location.host}/api/v1/extensions/terminal/connect/ws?ticket=${encodeURIComponent(ticket)}&cols=${term.cols}&rows=${term.rows}`)
+    ws.binaryType = 'arraybuffer'
+
+    const fail = (message: string) => {
+      if (closedRef.current) return
+      closedRef.current = true
+      notifyRef.current(message, 'error')
+      onClosedRef.current(message)
+    }
+    ws.onmessage = (event) => {
+      if (typeof event.data === 'string') {
+        try {
+          const status = JSON.parse(event.data) as { type?: string; message?: string }
+          if (status.type === 'connected') term.focus()
+          else if (status.type === 'error') fail(status.message || '连接失败')
+        } catch { /* ignore malformed status frames */ }
+        return
+      }
+      if (event.data instanceof ArrayBuffer) term.write(new Uint8Array(event.data))
+    }
+    ws.onclose = () => { if (!closedRef.current) { closedRef.current = true; onClosedRef.current('连接已断开') } }
+    ws.onerror = () => fail('连接出现异常')
+
+    const dataSub = term.onData((data) => {
+      if (ws.readyState === WebSocket.OPEN) ws.send(new TextEncoder().encode(data))
+    })
+    const resizeSub = term.onResize(({ cols, rows }) => {
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols, rows }))
+    })
+    const observer = new ResizeObserver(() => fit.fit())
+    observer.observe(host)
+
+    return () => {
+      observer.disconnect()
+      dataSub.dispose()
+      resizeSub.dispose()
+      ws.close()
+      term.dispose()
+    }
+  }, [ticket])
+
+  return <div className="terminal-screen" ref={hostRef} />
+}

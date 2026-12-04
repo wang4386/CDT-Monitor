@@ -423,3 +423,176 @@
     padding: 5px 12px;
   }
 }
+
+/* --- Online terminal (Plan 05) --- */
+.terminal-modal {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100dvh - 40px);
+  overflow-y: auto;
+  padding: 24px;
+}
+.terminal-modal--live {
+  width: min(980px, calc(100vw - 32px));
+}
+.terminal-modal > header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+.terminal-modal h2 { margin: 4px 0 0; font-size: 19px; }
+
+.terminal-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.terminal-verify__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 16px;
+  flex-wrap: wrap;
+}
+.terminal-verify .field { margin-top: 14px; }
+
+.terminal-summary__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px 18px;
+  margin: 14px 0;
+}
+.terminal-summary__grid dt {
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--muted);
+  text-transform: uppercase;
+  margin-bottom: 4px;
+}
+.terminal-summary__grid dd { margin: 0; font-size: 14px; }
+
+.terminal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 18px;
+  flex-wrap: wrap;
+}
+
+.terminal-form__grid {
+  display: grid;
+  grid-template-columns: 1fr 110px;
+  gap: 14px;
+}
+.terminal-form__grid--auth {
+  grid-template-columns: 1fr 190px;
+  margin-top: 14px;
+}
+.terminal-form > .field { margin-top: 14px; }
+.terminal-form textarea {
+  width: 100%;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(233, 236, 239, .72);
+  padding: 10px 12px;
+  resize: vertical;
+}
+.terminal-form__row {
+  display: flex;
+  gap: 14px;
+  align-items: flex-end;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+.terminal-form__passphrase { flex: 1; min-width: 200px; }
+.terminal-file-button { cursor: pointer; }
+
+.checkbox-row {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  margin-top: 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+  cursor: pointer;
+}
+.checkbox-row input { margin-top: 3px; }
+
+.form-error {
+  margin: 12px 0 0;
+  color: var(--danger, #dc2626);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.terminal-confirm__warn {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  line-height: 1.6;
+  font-size: 13.5px;
+}
+.terminal-confirm__warn svg { flex: none; margin-top: 2px; }
+.terminal-confirm__warn code { font-size: 12px; }
+.terminal-fingerprint {
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  padding: 12px 14px;
+  font-size: 14px;
+  text-align: center;
+  background: rgba(233, 236, 239, .5);
+}
+
+.terminal-live { position: relative; }
+.terminal-screen {
+  height: min(62dvh, 560px);
+  border-radius: 12px;
+  overflow: hidden;
+  background: #0d1117;
+  padding: 8px 4px 8px 10px;
+}
+.terminal-screen .xterm { height: 100%; }
+/* The app theme's dark text color otherwise wins over xterm's default
+   foreground inheritance in the DOM renderer. */
+.terminal-screen .xterm,
+.terminal-screen .xterm-rows { color: #e6edf3; }
+.terminal-live__notice {
+  position: absolute;
+  inset: auto 12px 12px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(13, 17, 23, .92);
+  color: #e6edf3;
+  font-size: 13px;
+}
+
+.terminal-profile-list { display: grid; gap: 10px; }
+.terminal-profile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  flex-wrap: wrap;
+}
+.terminal-profile-row__main { display: grid; gap: 3px; min-width: 0; }
+.terminal-profile-row__main span { color: var(--muted); font-size: 12.5px; }
+.terminal-profile-row__fp { word-break: break-all; }
+.terminal-profile-row__actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+@media (max-width: 640px) {
+  .terminal-modal { padding: 18px; width: calc(100vw - 20px); }
+  .terminal-modal--live { height: calc(100dvh - 20px); max-height: none; }
+  .terminal-screen { height: calc(100dvh - 170px); }
+  .terminal-form__grid { grid-template-columns: 1fr 92px; }
+  .terminal-form__grid--auth { grid-template-columns: 1fr 168px; }
+}

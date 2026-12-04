@@ -5,7 +5,7 @@ import {
 	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, Blocks, CalendarClock, Check, ChevronDown, ChevronRight, CircleDollarSign,
 	  Clock3, Cloud, Copy, Database, ExternalLink, Eye, EyeOff, FileClock, FileText, Fingerprint, Gauge,
 	  Globe2, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin, Waypoints,
-  Mail, Menu, Play, Plus, Power, RefreshCw, Save, Search, Server, Settings, ShieldCheck,
+  Mail, Menu, Play, Plus, Power, RefreshCw, Save, Search, Server, Settings, ShieldCheck, SquareTerminal,
   Trash2, UserCog, Webhook, X, Zap,
 } from 'lucide-react'
 import { APIError, api, fetchLatestReleaseFromGitHub, waitForJob } from './api'
@@ -13,6 +13,7 @@ import TimePicker from './TimePicker'
 import { ThemeMenu } from './Appearance'
 import { BackupSettings } from './BackupSettings'
 import { ExtensionsSettings, type ExtensionStatus } from './ExtensionsSettings'
+import { TerminalSettings } from './TerminalSettings'
 import { decodeCreationOptions, decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
 import { ElegantSelect, Field, Segmented, SelectField, ToggleRow, type SelectOption } from './controls'
 import {
@@ -26,6 +27,7 @@ type PasskeyCeremony = { session_id: string; public_key: { publicKey: Record<str
 
 const HistoryChart = lazy(() => import('./HistoryChart'))
 const DDNSExtension = lazy(() => import('./DDNSExtension'))
+const TerminalModal = lazy(() => import('./TerminalModal'))
 
 const regions: SelectOption[] = [
   ['cn-hongkong', '中国香港'], ['cn-hangzhou', '华东 1（杭州）'], ['cn-shanghai', '华东 2（上海）'],
@@ -300,11 +302,14 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
 }) {
   const [configuringAccount, setConfiguringAccount] = useState<Account | null>(null)
   const [ddnsMembership, setDDNSMembership] = useState<Record<string, { record_id: number; name: string; color: string }>>({})
+  const [terminalEnabled, setTerminalEnabled] = useState(false)
+  const [terminalAccount, setTerminalAccount] = useState<AccountSummary | null>(null)
   useEffect(() => {
     let cancelled = false
     api<{ extensions: ExtensionStatus[] }>('/api/v1/extensions')
       .then(async (res) => {
         if (cancelled || !Array.isArray(res?.extensions)) return
+        setTerminalEnabled(res.extensions.some((ext) => ext.id === 'terminal' && ext.enabled))
         if (!res.extensions.some((ext) => ext.id === 'ddns' && ext.enabled)) return
         const m = await api<{ membership: Record<string, { record_id: number; name: string; color: string }> }>('/api/v1/extensions/ddns/membership')
         if (!cancelled && m?.membership && typeof m.membership === 'object') setDDNSMembership(m.membership)
@@ -436,7 +441,7 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
         <button className="empty-state" onClick={() => onSettings()}><Cloud /><h3>添加第一个云端实例</h3><p>进入设置完成 AccessKey 与实例信息配置</p><span>打开设置<ChevronRight size={16} /></span></button>
       ) : (
         <section className="account-grid">
-			          {status.accounts.map((account) => <AccountCard key={account.id} account={account} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} />)}
+			          {status.accounts.map((account) => <AccountCard key={account.id} account={account} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} terminalEntry={terminalEnabled} onTerminal={() => setTerminalAccount(account)} />)}
         </section>
       )}
       {configuringAccount && (
@@ -454,11 +459,16 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
         />
       )}
 			      {ipSelection && <PublicIPModal account={ipSelection.account} anchor={ipSelection.anchor} instanceID={config.accounts.find((item) => item.id === ipSelection.account.id)?.instance_id || ''} onClose={() => setIPSelection(null)} />}
+      {terminalAccount && (
+        <Suspense fallback={null}>
+          <TerminalModal account={terminalAccount} onClose={() => setTerminalAccount(null)} notify={notify} />
+        </Suspense>
+      )}
     </main>
   )
 }
 
-function AccountCard({ account, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS }: { account: AccountSummary; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void }) {
+function AccountCard({ account, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS, terminalEntry, onTerminal }: { account: AccountSummary; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void; terminalEntry?: boolean; onTerminal?: () => void }) {
   const statusTone = statusClass(account.instance_status)
   const currency = account.currency === 'USD' ? '$' : '¥'
   const hasBilling = account.monthly_cost !== undefined || account.balance !== undefined
@@ -480,6 +490,7 @@ function AccountCard({ account, sharedTraffic = false, busy, keepAlive, billingE
         <span className={account.stale ? 'stale' : ''}><Clock3 size={14} />{account.last_updated ? formatTime(account.last_updated) : '等待首次同步'}</span>
         <div className="control-group">
           <IconButton label="实例设置" onClick={onConfigure}><Settings /></IconButton>
+          {terminalEntry && <IconButton label="在线终端" onClick={() => onTerminal?.()}><SquareTerminal /></IconButton>}
           <IconButton label="刷新实例" disabled={!!busy} onClick={() => onAction('refresh')}>{busy === 'refresh' ? <LoaderCircle className="spin" /> : <RefreshCw />}</IconButton>
           {account.instance_status === 'Stopped' && <IconButton label="开机" disabled={!!busy} tone="positive" onClick={() => onAction('start')}>{busy === 'start' ? <LoaderCircle className="spin" /> : <Play />}</IconButton>}
           {account.instance_status === 'Running' && <IconButton label={effectiveKeepAlive ? '保活启用，不能关机' : '关机'} disabled={!!busy || effectiveKeepAlive} tone="danger" onClick={() => onAction('stop')}>{busy === 'stop' ? <LoaderCircle className="spin" /> : <Power />}</IconButton>}
@@ -671,7 +682,7 @@ function InstanceSettingsModal({
 }
 
 function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { initial: Config; initialTab?: string; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
-  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'extensions' | 'ddns' | 'logs' | 'about'>((initialTab as 'general' | undefined) || 'general')
+  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'extensions' | 'ddns' | 'terminal' | 'logs' | 'about'>((initialTab as 'general' | undefined) || 'general')
   const [config, setConfig] = useState<Config>(() => structuredClone(initial))
   const [busy, setBusy] = useState(false)
   const [enabledExtensions, setEnabledExtensions] = useState<string[]>([])
@@ -679,7 +690,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
   const syncEnabledExtensions = useCallback((list: ExtensionStatus[]) => {
     const active = list.filter((ext) => ext.enabled).map((ext) => ext.id)
     setEnabledExtensions(active)
-    setTab((current) => (current === 'ddns' && !active.includes('ddns') ? 'extensions' : current))
+    setTab((current) => ((current === 'ddns' && !active.includes('ddns')) || (current === 'terminal' && !active.includes('terminal')) ? 'extensions' : current))
   }, [])
 
   useEffect(() => {
@@ -693,6 +704,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
   }, [syncEnabledExtensions])
 
   const ddnsEnabled = enabledExtensions.includes('ddns')
+  const terminalEnabled = enabledExtensions.includes('terminal')
 
   const save = async () => {
     setBusy(true)
@@ -718,6 +730,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
     ['backup', <Archive />, '备份'],
     ['extensions', <Blocks />, '扩展'],
     ...(ddnsEnabled ? [['ddns', <Waypoints />, 'DDNS'] as const] : []),
+    ...(terminalEnabled ? [['terminal', <SquareTerminal />, '终端'] as const] : []),
     ['logs', <FileClock />, '日志'],
     ['about', <Info />, '关于'],
   ]
@@ -737,7 +750,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
             <ExtensionsSettings
               notify={notify}
               onStatusChange={syncEnabledExtensions}
-              onOpenExtension={(id) => { if (id === 'ddns') setTab('ddns') }}
+              onOpenExtension={(id) => { if (id === 'ddns') setTab('ddns'); if (id === 'terminal') setTab('terminal') }}
             />
           )}
           {tab === 'ddns' && ddnsEnabled && (
@@ -745,6 +758,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
               <DDNSExtension accounts={initial.accounts} notify={notify} />
             </Suspense>
           )}
+          {tab === 'terminal' && terminalEnabled && <TerminalSettings notify={notify} />}
           {tab === 'logs' && <LogSettings notify={notify} />}
           {tab === 'about' && <AboutSettings notify={notify} />}
         </div>
