@@ -24,7 +24,7 @@ CDT Monitor 是一个用于阿里云 CDT 流量监控、ECS 实例自动化控�
 - 原 PHP SQLite 数据库可原地升级；启动前请先备份 `data/data.sqlite`。
 - 日报推送，精准掌握每台实例流量消耗情况
 - 数据备份与恢复：本地导出/导入、口令加密备份，以及 WebDAV / S3 云端备份。
-- 可选扩展机制（默认关闭）：内置 DDNS 扩展支持 Cloudflare、DNSPod、阿里云 DNS、华为云 DNS 四家服务商，支持优先级故障切换、流量差值均衡与额度耗尽接力，并与定时开关机编排联动。
+- 可选扩展机制（默认关闭）：内置 DDNS 扩展支持 Cloudflare、DNSPod、阿里云 DNS、华为云 DNS 四家服务商，支持优先级故障切换、流量差值均衡与额度耗尽接力，并与定时开关机编排联动；内置在线终端扩展提供浏览器内的 SSH 终端（仅管理员会话，需二次验证）。
 ## 截图
 | ![https://assets.qninq.cn/qning/Mj50xXuE.webp](https://assets.qninq.cn/qning/Mj50xXuE.webp) | ![https://assets.qninq.cn/qning/049BVuDm.webp](https://assets.qninq.cn/qning/049BVuDm.webp) | ![https://assets.qninq.cn/qning/vPQwvG0F.webp](https://assets.qninq.cn/qning/vPQwvG0F.webp) |
 |---|---|---|
@@ -158,6 +158,15 @@ Windows：
 - 账号页维护 DNS 服务商账号（Cloudflare、DNSPod、阿里云 DNS、华为云 DNS），凭据加密保存，并可一键校验连通性与可见域名；未绑定账号的记录可使用全局 Cloudflare 密钥。
 - 编排页把一条 DNS 记录绑定到一组候选实例：实例运行且 IP 可用时自动把解析切到当前生效成员，成员异常时自动切换。切换策略可选优先级故障切换、流量差值均衡（默认差值 10 GB）或额度耗尽接力（默认 95%）；成员临近定时停机时会自动提前切走。
 - 已绑定的实例会在控制台卡片 IP 旁出现带分组色点的 DDNS 标记，点击可直达 DDNS 设置。
+
+## 可选扩展：在线终端
+
+同样在「设置 → 扩展」中按需启用，默认关闭。启用后，实例卡片右下角会出现终端按钮，在浏览器中直接打开该实例的 SSH 终端：
+
+- 仅管理员浏览器会话可用（API Key 无法访问），每次打开终端需先通过管理员密码或 Passkey 二次验证，验证窗口 15 分钟。
+- 支持密码与密钥登录；连接配置可按需保存，凭据使用独立的 `data/terminal.key` 加密存储，该密钥不进入备份包，备份恢复到新机器后需重新录入凭据。
+- 首次连接需核对并确认主机指纹（TOFU），指纹变化会被硬拦截；连接目标仅限实例记录的公网 IP 或其他公网地址。
+- 全局同时仅保留一个终端会话；空闲 15 分钟或连接满 2 小时自动断开。会话仅记录审计元数据（时间、实例、来源 IP、时长），不记录命令与输出。
 
 ## API Key 与小组件 API
 
