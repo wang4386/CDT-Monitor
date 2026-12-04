@@ -241,7 +241,10 @@ export default function TerminalModal({ account, onClose, notify }: {
 
         {phase === 'confirm' && pending && (
           <div className="terminal-confirm">
-            <p className="terminal-confirm__warn"><ShieldAlert />首次连接这台主机，请核对主机指纹后再继续。指纹应与服务器上执行 <code>ssh-keygen -lf /etc/ssh/{pending.key_type === 'ssh-rsa' ? 'ssh_host_rsa_key.pub' : pending.key_type?.startsWith('ecdsa') ? 'ssh_host_ecdsa_key.pub' : 'ssh_host_ed25519_key.pub'}</code> 的结果一致。</p>
+            <p className="terminal-confirm__warn">
+              <ShieldAlert aria-hidden="true" />
+              <span>首次连接这台主机，请核对主机指纹后再继续。指纹应与服务器上执行 <code>ssh-keygen -lf /etc/ssh/{pending.key_type === 'ssh-rsa' ? 'ssh_host_rsa_key.pub' : pending.key_type?.startsWith('ecdsa') ? 'ssh_host_ecdsa_key.pub' : 'ssh_host_ed25519_key.pub'}</code> 的结果一致。</span>
+            </p>
             <dl className="terminal-summary__grid">
               <div><dt>主机</dt><dd>{pending.host}:{pending.port}</dd></div>
               <div><dt>密钥类型</dt><dd>{pending.key_type}</dd></div>

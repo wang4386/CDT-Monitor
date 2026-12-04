@@ -441,7 +441,14 @@
   gap: 16px;
   margin-bottom: 14px;
 }
-.terminal-modal h2 { margin: 4px 0 0; font-size: 19px; }
+.terminal-modal h2 { margin: 4px 0 0; font-size: 19px; overflow-wrap: anywhere; }
+.terminal-modal .field > label { margin-bottom: 5px; }
+.terminal-modal .input-shell { min-height: 42px; padding-inline: 12px; }
+.terminal-modal .input-shell input { height: 42px; }
+.terminal-modal .input-shell:has(> .segmented) { display: contents; }
+.terminal-modal .segmented { min-height: 42px; }
+.terminal-modal .segmented button { white-space: nowrap; }
+.terminal-modal .form-error { overflow-wrap: anywhere; }
 
 .terminal-mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -471,7 +478,7 @@
   text-transform: uppercase;
   margin-bottom: 4px;
 }
-.terminal-summary__grid dd { margin: 0; font-size: 14px; }
+.terminal-modal .terminal-summary__grid dd { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
 
 .terminal-actions {
   display: flex;
@@ -481,32 +488,26 @@
   flex-wrap: wrap;
 }
 
-.terminal-form__grid {
+.terminal-modal .terminal-form {
   display: grid;
-  grid-template-columns: 1fr 110px;
-  gap: 14px;
+  gap: 10px;
 }
-.terminal-form__grid--auth {
-  grid-template-columns: 1fr 190px;
-  margin-top: 14px;
+.terminal-modal .terminal-form__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) min(28%, 110px);
+  gap: 10px;
 }
-.terminal-form > .field { margin-top: 14px; }
-.terminal-form textarea {
-  width: 100%;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: rgba(233, 236, 239, .72);
-  padding: 10px 12px;
-  resize: vertical;
+.terminal-modal .terminal-form__grid--auth {
+  grid-template-columns: minmax(0, 1fr) min(44%, 190px);
 }
-.terminal-form__row {
+.terminal-modal .terminal-form > :is(.checkbox-row, .form-error, .terminal-actions) { margin-top: 0; }
+.terminal-modal .terminal-form__row {
   display: flex;
-  gap: 14px;
+  gap: 10px;
   align-items: flex-end;
-  margin-top: 12px;
   flex-wrap: wrap;
 }
-.terminal-form__passphrase { flex: 1; min-width: 200px; }
+.terminal-modal .terminal-form__passphrase { flex: 1 1 150px; min-width: 0; }
 .terminal-file-button { cursor: pointer; }
 
 .checkbox-row {
@@ -528,15 +529,16 @@
   line-height: 1.5;
 }
 
-.terminal-confirm__warn {
-  display: flex;
+.terminal-modal .terminal-confirm__warn {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   gap: 9px;
   align-items: flex-start;
   line-height: 1.6;
   font-size: 13.5px;
 }
-.terminal-confirm__warn svg { flex: none; margin-top: 2px; }
-.terminal-confirm__warn code { font-size: 12px; }
+.terminal-modal .terminal-confirm__warn svg { width: 18px; height: 18px; margin-top: 2px; }
+.terminal-modal .terminal-confirm__warn code { font-size: 12px; overflow-wrap: anywhere; }
 .terminal-fingerprint {
   border: 1px dashed var(--line);
   border-radius: 12px;
@@ -593,6 +595,4 @@
   .terminal-modal { padding: 18px; width: calc(100vw - 20px); }
   .terminal-modal--live { height: calc(100dvh - 20px); max-height: none; }
   .terminal-screen { height: calc(100dvh - 170px); }
-  .terminal-form__grid { grid-template-columns: 1fr 92px; }
-  .terminal-form__grid--auth { grid-template-columns: 1fr 168px; }
 }
