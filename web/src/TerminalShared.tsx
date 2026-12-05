@@ -80,7 +80,6 @@ export function TerminalVerifyForm({ onVerified, notify }: { onVerified: () => v
 
   return (
     <div className="terminal-verify">
-      <p className="muted">在线终端可以直接操作实例，打开前需要再次验证管理员身份。验证后 15 分钟内打开其他实例的终端无需重复验证。</p>
       <div className="field">
         <label htmlFor="terminal-verify-password">管理员密码</label>
         <div className="input-shell">

@@ -153,7 +153,7 @@ export default function TerminalModal({ account, onClose, notify }: {
   return (
     <div className="modal-layer" role="dialog" aria-modal="true" aria-label="在线终端">
       <div className="modal-scrim" onClick={onClose} />
-      <section className={`glass-card terminal-modal ${phase === 'terminal' ? 'terminal-modal--live' : ''}`}>
+      <section className={`glass-card webhook-template-modal terminal-modal ${phase === 'terminal' ? 'terminal-modal--live' : ''}`}>
         <header>
           <div>
             <p className="eyebrow">SSH TERMINAL</p>
@@ -162,21 +162,23 @@ export default function TerminalModal({ account, onClose, notify }: {
           <button type="button" className="icon-button" aria-label="关闭" onClick={onClose}><X /></button>
         </header>
 
-        {phase === 'verify' && <TerminalVerifyForm notify={notify} onVerified={() => setPhase('loading')} />}
+        {phase === 'verify' && <>
+          <p className="muted">再次验证管理员身份后，15 分钟内连接其他实例无需重复验证。</p>
+          <TerminalVerifyForm notify={notify} onVerified={() => setPhase('loading')} />
+        </>}
 
         {phase === 'loading' && <div className="subtle-empty"><LoaderCircle className="spin" />读取连接配置</div>}
 
         {phase === 'summary' && profile && (
           <div className="terminal-summary">
-            <p className="muted">已保存这台实例的连接配置，可以直接连接。</p>
             <dl className="terminal-summary__grid">
               <div><dt>主机</dt><dd>{profile.host}:{profile.port}</dd></div>
               <div><dt>用户名</dt><dd>{profile.username}</dd></div>
               <div><dt>认证方式</dt><dd>{profile.auth_type === 'key' ? '密钥' : '密码'}{profile.secret_configured ? '（已保存）' : ''}</dd></div>
-              {profileInfo?.fingerprint && <div><dt>主机指纹</dt><dd className="terminal-mono">{profileInfo.fingerprint}</dd></div>}
+              {profileInfo?.fingerprint && <div className="terminal-summary__fingerprint"><dt>主机指纹</dt><dd className="terminal-mono terminal-fingerprint">{profileInfo.fingerprint}</dd></div>}
             </dl>
             {error && <p className="form-error">{error}</p>}
-            <div className="terminal-actions">
+            <div className="settings-footer terminal-actions">
               <button type="button" className="button button--secondary" onClick={() => setPhase('form')}><Pencil />编辑连接</button>
               <button type="button" className="button button--primary" disabled={busy} onClick={() => void connect(true)}>
                 {busy ? <LoaderCircle className="spin" /> : <Plug />}直接连接
@@ -227,10 +229,10 @@ export default function TerminalModal({ account, onClose, notify }: {
             )}
             <label className="checkbox-row">
               <input type="checkbox" checked={saveProfile} onChange={(event) => setSaveProfile(event.target.checked)} />
-              <span>连接成功后保存此配置（凭据加密存储，导出备份不包含解密密钥）</span>
+              <span>连接成功后保存配置（凭据加密，导出备份不含解密密钥）</span>
             </label>
             {error && <p className="form-error">{error}</p>}
-            <div className="terminal-actions">
+            <div className="settings-footer terminal-actions">
               {profileInfo?.has_profile && <button type="button" className="button button--secondary" onClick={() => setPhase('summary')}>返回</button>}
               <button type="button" className="button button--primary" disabled={busy} onClick={() => void connect(false)}>
                 {busy ? <LoaderCircle className="spin" /> : <SquareTerminal />}连接
@@ -251,7 +253,7 @@ export default function TerminalModal({ account, onClose, notify }: {
             </dl>
             <p className="terminal-fingerprint terminal-mono">{pending.fingerprint}</p>
             {error && <p className="form-error">{error}</p>}
-            <div className="terminal-actions">
+            <div className="settings-footer terminal-actions">
               <button type="button" className="button button--secondary" onClick={() => setPhase('form')}>取消</button>
               <button type="button" className="button button--primary" disabled={busy} onClick={() => void confirmFingerprint()}>
                 {busy ? <LoaderCircle className="spin" /> : <ShieldAlert />}信任此指纹并连接
@@ -263,7 +265,7 @@ export default function TerminalModal({ account, onClose, notify }: {
         {phase === 'terminal' && (
           <div className="terminal-live">
             <TerminalView ticket={ticket} notify={notify} onClosed={(message) => setTermNotice(message)} />
-            {termNotice && <div className="terminal-live__notice">{termNotice}<button type="button" className="button button--secondary" onClick={onClose}>关闭</button></div>}
+            {termNotice && <div className="settings-footer terminal-actions terminal-live__notice"><span>{termNotice}</span><button type="button" className="button button--secondary" onClick={onClose}>关闭</button></div>}
           </div>
         )}
       </section>
@@ -287,16 +289,23 @@ function TerminalView({ ticket, notify, onClosed }: { ticket: string; notify: No
     const host = hostRef.current
     if (!host || !ticket) return
     closedRef.current = false
+    const narrowScreen = window.matchMedia('(max-width: 640px)')
     const term = new Terminal({
-      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace',
-      fontSize: 13,
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+      fontSize: narrowScreen.matches ? 13 : 14,
+      lineHeight: 1.3,
+      letterSpacing: 0,
       cursorBlink: true,
+      cursorStyle: 'block',
       theme: { background: '#0d1117', foreground: '#e6edf3', cursor: '#e6edf3' },
     })
     const fit = new FitAddon()
     term.loadAddon(fit)
     term.open(host)
     fit.fit()
+    const focusTerminal = () => term.focus()
+    focusTerminal()
+    host.addEventListener('pointerdown', focusTerminal)
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
     const ws = new WebSocket(`${proto}//${location.host}/api/v1/extensions/terminal/connect/ws?ticket=${encodeURIComponent(ticket)}&cols=${term.cols}&rows=${term.rows}`)
@@ -328,11 +337,18 @@ function TerminalView({ ticket, notify, onClosed }: { ticket: string; notify: No
     const resizeSub = term.onResize(({ cols, rows }) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols, rows }))
     })
-    const observer = new ResizeObserver(() => fit.fit())
+    const refit = () => {
+      term.options.fontSize = narrowScreen.matches ? 13 : 14
+      fit.fit()
+    }
+    const observer = new ResizeObserver(refit)
     observer.observe(host)
+    window.addEventListener('resize', refit)
 
     return () => {
       observer.disconnect()
+      window.removeEventListener('resize', refit)
+      host.removeEventListener('pointerdown', focusTerminal)
       dataSub.dispose()
       resizeSub.dispose()
       ws.close()
