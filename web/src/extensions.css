@@ -435,7 +435,28 @@
   max-height: calc(100dvh - 40px);
   overscroll-behavior: contain;
 }
-.terminal-screen .xterm-viewport { overscroll-behavior: contain; }
+/* Specificity must beat xterm.css's '.xterm .xterm-viewport' (0,2,0): the
+   lazy chunk stylesheet loads after this one, so ties go to xterm.css. */
+.terminal-modal .terminal-screen .xterm-viewport {
+  overscroll-behavior: contain;
+  /* xterm.css forces a pure-black, always-on scrollbar gutter; the themed
+     scrollbar styling lives in the CSP-blocked sheet. Blend the viewport
+     into the Termius background, show the gutter only on real overflow,
+     and style the native scrollbar slim. */
+  background-color: #0b1020;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(230, 236, 245, 0.22) transparent;
+}
+.terminal-modal .terminal-screen .xterm-viewport::-webkit-scrollbar { width: 10px; height: 10px; }
+.terminal-modal .terminal-screen .xterm-viewport::-webkit-scrollbar-thumb {
+  background-color: rgba(230, 236, 245, 0.22);
+  border-radius: 5px;
+  border: 2px solid #0b1020;
+}
+.terminal-modal .terminal-screen .xterm-viewport::-webkit-scrollbar-track { background: transparent; }
+.terminal-modal .terminal-screen .xterm-viewport::-webkit-scrollbar-corner { background: transparent; }
 /* Selection rectangles get their geometry inline but their fill and the
    container's positioning come from styles that do not take effect in this
    build — pin both here, or the highlight renders at the wrong place. */
