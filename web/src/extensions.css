@@ -436,6 +436,24 @@
   overscroll-behavior: contain;
 }
 .terminal-screen .xterm-viewport { overscroll-behavior: contain; }
+/* Selection rectangles get their geometry inline but their fill and the
+   container's positioning come from styles that do not take effect in this
+   build — pin both here, or the highlight renders at the wrong place. */
+.terminal-screen .xterm { position: relative; }
+.terminal-screen .xterm-selection {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 5;
+  overflow: hidden;
+  pointer-events: none;
+}
+.terminal-screen .xterm-selection div {
+  position: absolute;
+  background-color: rgba(91, 140, 255, 0.36);
+}
 .terminal-modal.terminal-modal--live {
   display: flex;
   flex-direction: column;
