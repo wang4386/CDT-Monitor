@@ -57,6 +57,7 @@ export default function TerminalModal({ account, onClose, notify }: {
   const [error, setError] = useState('')
   const [pending, setPending] = useState<ConnectResponse | null>(null)
   const [ticket, setTicket] = useState('')
+  const [sessionTarget, setSessionTarget] = useState('')
   const [termNotice, setTermNotice] = useState('')
 
   const loadProfile = useCallback(async () => {
@@ -113,6 +114,11 @@ export default function TerminalModal({ account, onClose, notify }: {
       setPassword('')
       setPrivateKey('')
       setPassphrase('')
+      const targetHost = res.host ?? ((!direct && host.trim()) || profile?.host || profileInfo?.default_host || '')
+      const targetPort = res.port ?? (direct ? (profile?.port || 22) : (Number(port) || 22))
+      const targetUser = (!direct && username.trim()) || profile?.username || 'root'
+      const displayHost = targetHost.includes(':') && !targetHost.startsWith('[') ? `[${targetHost}]` : targetHost
+      setSessionTarget(`${targetUser}@${displayHost}:${targetPort}`)
       if (res.status === 'ready' && res.ticket) {
         openTerminal(res.ticket)
       } else if (res.status === 'confirm_required') {
@@ -264,7 +270,7 @@ export default function TerminalModal({ account, onClose, notify }: {
 
         {phase === 'terminal' && (
           <div className="terminal-live">
-            <TerminalView ticket={ticket} notify={notify} onClosed={(message) => setTermNotice(message)} />
+            <TerminalView ticket={ticket} target={sessionTarget} notify={notify} onClosed={(message) => setTermNotice(message)} />
             {termNotice && <div className="settings-footer terminal-actions terminal-live__notice"><span>{termNotice}</span><button type="button" className="button button--secondary" onClick={onClose}>关闭</button></div>}
           </div>
         )}
@@ -273,9 +279,10 @@ export default function TerminalModal({ account, onClose, notify }: {
   )
 }
 
-function TerminalView({ ticket, notify, onClosed }: { ticket: string; notify: Notify; onClosed: (message: string) => void }) {
+function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; target: string; notify: Notify; onClosed: (message: string) => void }) {
   const hostRef = useRef<HTMLDivElement>(null)
   const closedRef = useRef(false)
+  const [status, setStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting')
   // Callbacks arrive as fresh closures on every parent render (the
   // dashboard refreshes every 30s); routing them through refs keeps the
   // connection effect keyed to the ticket alone, so a routine re-render
@@ -289,72 +296,129 @@ function TerminalView({ ticket, notify, onClosed }: { ticket: string; notify: No
     const host = hostRef.current
     if (!host || !ticket) return
     closedRef.current = false
-    const narrowScreen = window.matchMedia('(max-width: 640px)')
-    const term = new Terminal({
-      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-      fontSize: narrowScreen.matches ? 13 : 14,
-      lineHeight: 1.3,
-      letterSpacing: 0,
-      cursorBlink: true,
-      cursorStyle: 'block',
-      theme: { background: '#0d1117', foreground: '#e6edf3', cursor: '#e6edf3' },
-    })
-    const fit = new FitAddon()
-    term.loadAddon(fit)
-    term.open(host)
-    fit.fit()
-    const focusTerminal = () => term.focus()
-    focusTerminal()
-    host.addEventListener('pointerdown', focusTerminal)
-
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const ws = new WebSocket(`${proto}//${location.host}/api/v1/extensions/terminal/connect/ws?ticket=${encodeURIComponent(ticket)}&cols=${term.cols}&rows=${term.rows}`)
-    ws.binaryType = 'arraybuffer'
-
-    const fail = (message: string) => {
-      if (closedRef.current) return
-      closedRef.current = true
-      notifyRef.current(message, 'error')
-      onClosedRef.current(message)
-    }
-    ws.onmessage = (event) => {
-      if (typeof event.data === 'string') {
-        try {
-          const status = JSON.parse(event.data) as { type?: string; message?: string }
-          if (status.type === 'connected') term.focus()
-          else if (status.type === 'error') fail(status.message || '连接失败')
-        } catch { /* ignore malformed status frames */ }
-        return
-      }
-      if (event.data instanceof ArrayBuffer) term.write(new Uint8Array(event.data))
-    }
-    ws.onclose = () => { if (!closedRef.current) { closedRef.current = true; onClosedRef.current('连接已断开') } }
-    ws.onerror = () => fail('连接出现异常')
-
-    const dataSub = term.onData((data) => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(new TextEncoder().encode(data))
-    })
-    const resizeSub = term.onResize(({ cols, rows }) => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols, rows }))
-    })
-    const refit = () => {
-      term.options.fontSize = narrowScreen.matches ? 13 : 14
+    const startTerminal = () => {
+      const narrowScreen = window.matchMedia('(max-width: 640px)')
+      const term = new Terminal({
+        fontFamily: '"Maple Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+        fontSize: narrowScreen.matches ? 13 : 14,
+        lineHeight: 1.3,
+        letterSpacing: 0,
+        cursorBlink: true,
+        cursorStyle: 'block',
+        theme: {
+          background: '#0b1020',
+          foreground: '#e6ecf5',
+          cursor: '#8dbdff',
+          cursorAccent: '#0b1020',
+          selectionBackground: 'rgba(91,140,255,0.36)',
+          selectionForeground: '#ffffff',
+          black: '#1a1f2e',
+          red: '#ff6b6d',
+          green: '#5dd39e',
+          yellow: '#ffd166',
+          blue: '#5b8cff',
+          magenta: '#c084fc',
+          cyan: '#5eead4',
+          white: '#c9d1d9',
+          brightBlack: '#3d4452',
+          brightRed: '#ff8183',
+          brightGreen: '#75daad',
+          brightYellow: '#ffd87d',
+          brightBlue: '#7da6ff',
+          brightMagenta: '#d4b0ff',
+          brightCyan: '#80f0d6',
+          brightWhite: '#f6f8fa',
+        },
+      })
+      const fit = new FitAddon()
+      term.loadAddon(fit)
+      term.open(host)
       fit.fit()
-    }
-    const observer = new ResizeObserver(refit)
-    observer.observe(host)
-    window.addEventListener('resize', refit)
+      const focusTerminal = () => term.focus()
+      focusTerminal()
+      host.addEventListener('pointerdown', focusTerminal)
 
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+      const ws = new WebSocket(`${proto}//${location.host}/api/v1/extensions/terminal/connect/ws?ticket=${encodeURIComponent(ticket)}&cols=${term.cols}&rows=${term.rows}`)
+      ws.binaryType = 'arraybuffer'
+
+      const fail = (message: string) => {
+        if (closedRef.current) return
+        closedRef.current = true
+        setStatus('disconnected')
+        notifyRef.current(message, 'error')
+        onClosedRef.current(message)
+      }
+      ws.onopen = () => { if (!closedRef.current) setStatus('connected') }
+      ws.onmessage = (event) => {
+        if (typeof event.data === 'string') {
+          try {
+            const status = JSON.parse(event.data) as { type?: string; message?: string }
+            if (status.type === 'connected') term.focus()
+            else if (status.type === 'error') fail(status.message || '连接失败')
+          } catch { /* ignore malformed status frames */ }
+          return
+        }
+        if (event.data instanceof ArrayBuffer) term.write(new Uint8Array(event.data))
+      }
+      ws.onclose = () => {
+        if (closedRef.current) return
+        closedRef.current = true
+        setStatus('disconnected')
+        onClosedRef.current('连接已断开')
+      }
+      ws.onerror = () => fail('连接出现异常')
+
+      const dataSub = term.onData((data) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(new TextEncoder().encode(data))
+      })
+      const resizeSub = term.onResize(({ cols, rows }) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols, rows }))
+      })
+      const refit = () => {
+        term.options.fontSize = narrowScreen.matches ? 13 : 14
+        fit.fit()
+      }
+      const observer = new ResizeObserver(refit)
+      observer.observe(host)
+      window.addEventListener('resize', refit)
+
+      return () => {
+        observer.disconnect()
+        window.removeEventListener('resize', refit)
+        host.removeEventListener('pointerdown', focusTerminal)
+        dataSub.dispose()
+        resizeSub.dispose()
+        ws.close()
+        term.dispose()
+      }
+    }
+
+    // Let xterm measure with Maple Mono, but don't let a stalled font delay the socket indefinitely.
+    let cancelled = false
+    let dispose: (() => void) | undefined
+    let fontTimeout: number | undefined
+    const deadline = new Promise<void>((resolve) => { fontTimeout = window.setTimeout(resolve, 800) })
+    const fontReady = document.fonts?.load('13px "Maple Mono"').catch(() => deadline) ?? deadline
+    void Promise.race([fontReady, deadline]).then(() => {
+      window.clearTimeout(fontTimeout)
+      if (!cancelled) dispose = startTerminal()
+    })
     return () => {
-      observer.disconnect()
-      window.removeEventListener('resize', refit)
-      host.removeEventListener('pointerdown', focusTerminal)
-      dataSub.dispose()
-      resizeSub.dispose()
-      ws.close()
-      term.dispose()
+      cancelled = true
+      window.clearTimeout(fontTimeout)
+      dispose?.()
     }
   }, [ticket])
 
-  return <div className="terminal-screen" ref={hostRef} />
+  return (
+    <>
+      <div className="terminal-session" data-status={status}>
+        <span className="terminal-session__dot" aria-hidden="true" />
+        <span className="terminal-session__target" title={target}>{target}</span>
+        <span className="terminal-session__status" role="status">{status === 'connected' ? '已连接' : status === 'disconnected' ? '已断开' : '连接中'}</span>
+      </div>
+      <div className="terminal-screen" ref={hostRef} />
+    </>
+  )
 }
