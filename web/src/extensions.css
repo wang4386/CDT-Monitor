@@ -433,7 +433,9 @@
 
 .terminal-modal.webhook-template-modal {
   max-height: calc(100dvh - 40px);
+  overscroll-behavior: contain;
 }
+.terminal-screen .xterm-viewport { overscroll-behavior: contain; }
 .terminal-modal.terminal-modal--live {
   display: flex;
   flex-direction: column;
@@ -590,6 +592,21 @@
   text-overflow: ellipsis;
 }
 .terminal-session__status { flex: none; }
+.terminal-session__copy {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #93a4bd;
+  font-size: 12px;
+  padding: 3px 6px;
+  cursor: pointer;
+}
+.terminal-session__copy:active { background: rgba(141, 189, 255, 0.16); }
 
 .terminal-screen {
   flex: 1;

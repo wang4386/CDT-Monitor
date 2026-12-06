@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { KeyRound, LoaderCircle, Pencil, Plug, ShieldAlert, SquareTerminal, X } from 'lucide-react'
+import { Check, Copy, KeyRound, LoaderCircle, Pencil, Plug, ShieldAlert, SquareTerminal, X } from 'lucide-react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
@@ -87,6 +87,14 @@ export default function TerminalModal({ account, onClose, notify }: {
   useEffect(() => {
     if (phase === 'loading') void loadProfile()
   }, [phase, loadProfile])
+
+  // Lock page scroll while the modal is open so touch gestures inside the
+  // terminal never drag the dashboard behind it (same pattern as TimePicker).
+  useEffect(() => {
+    const previous = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => { document.body.style.overflow = previous }
+  }, [])
 
   const openTerminal = (nextTicket: string) => {
     setTicket(nextTicket)
@@ -291,6 +299,44 @@ function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; ta
   notifyRef.current = notify
   const onClosedRef = useRef(onClosed)
   onClosedRef.current = onClosed
+  const termRef = useRef<Terminal | null>(null)
+  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle')
+  const copyTimer = useRef<number | undefined>(undefined)
+
+  // Copy the current selection, or the visible screen when nothing is
+  // selected — touch devices have no usable native selection flow here.
+  const copyTerminalText = async () => {
+    const term = termRef.current
+    if (!term) return
+    let text = term.getSelection()
+    if (!text) {
+      const buffer = term.buffer.active
+      const lines: string[] = []
+      for (let i = 0; i < term.rows; i++) {
+        lines.push(buffer.getLine(buffer.viewportY + i)?.translateToString(true) ?? '')
+      }
+      while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+      text = lines.join('\n')
+    }
+    let ok = false
+    try {
+      await navigator.clipboard.writeText(text)
+      ok = true
+    } catch {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      try { ok = document.execCommand('copy') } catch { ok = false }
+      ta.remove()
+    }
+    setCopyState(ok ? 'ok' : 'fail')
+    window.clearTimeout(copyTimer.current)
+    copyTimer.current = window.setTimeout(() => setCopyState('idle'), 1500)
+    term.focus()
+  }
 
   useEffect(() => {
     const host = hostRef.current
@@ -394,6 +440,7 @@ function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; ta
       observer.observe(host)
       window.addEventListener('resize', refit)
 
+      termRef.current = term
       return () => {
         observer.disconnect()
         window.removeEventListener('resize', refit)
@@ -402,6 +449,7 @@ function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; ta
         resizeSub.dispose()
         ws.close()
         term.dispose()
+        if (termRef.current === term) termRef.current = null
       }
     }
 
@@ -428,6 +476,9 @@ function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; ta
         <span className="terminal-session__dot" aria-hidden="true" />
         <span className="terminal-session__target" title={target}>{target}</span>
         <span className="terminal-session__status" role="status">{status === 'connected' ? '已连接' : status === 'disconnected' ? '已断开' : '连接中'}</span>
+        <button type="button" className="terminal-session__copy" onClick={() => void copyTerminalText()} aria-label="复制终端内容">
+          {copyState === 'ok' ? (<><Check size={13} aria-hidden="true" /> 已复制</>) : copyState === 'fail' ? '复制失败' : (<Copy size={13} aria-hidden="true" />)}
+        </button>
       </div>
       <div className="terminal-screen" ref={hostRef} />
     </>
