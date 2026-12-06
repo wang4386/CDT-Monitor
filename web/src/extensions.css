@@ -435,7 +435,18 @@
   max-height: calc(100dvh - 40px);
 }
 .terminal-modal.terminal-modal--live {
+  display: flex;
+  flex-direction: column;
   width: min(980px, 100%);
+  height: min(880px, calc(100dvh - 32px));
+  max-height: none;
+}
+.terminal-modal--live > header { flex: none; }
+.terminal-live {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
 }
 .terminal-modal > header > div { min-width: 0; }
 .terminal-modal h2 { overflow-wrap: anywhere; }
@@ -581,13 +592,22 @@
 .terminal-session__status { flex: none; }
 
 .terminal-screen {
-  height: min(62dvh, 560px);
+  flex: 1;
+  min-height: 0;
+  /* FitAddon reads the host's computed height and width as usable cell space. */
+  box-sizing: content-box;
   border-radius: 0 0 12px 12px;
   overflow: hidden;
   background: #0b1020;
   padding: 8px 4px 8px 10px;
+  font-size: 13px;
 }
 .terminal-screen .xterm { height: 100%; }
+.terminal-screen .xterm,
+.terminal-screen .xterm-rows,
+.terminal-screen .xterm-rows span {
+  font-family: 'Maple Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
 /* The app theme's dark text color otherwise wins over xterm's default
    foreground inheritance in the DOM renderer. */
 .terminal-screen .xterm,
@@ -1120,6 +1140,7 @@
 .terminal-screen .xterm-invisible { visibility: hidden; }
 
 .terminal-modal .terminal-live__notice {
+  flex: none;
   align-items: center;
   font-size: 13px;
 }
@@ -1142,10 +1163,8 @@
 .terminal-profile-row__actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
 @media (max-width: 640px) {
-  .terminal-modal.webhook-template-modal { max-height: calc(100dvh - 24px); }
-  .terminal-modal.terminal-modal--live { height: calc(100dvh - 24px); display: flex; flex-direction: column; }
-  .terminal-modal .terminal-live { flex: 1; display: flex; flex-direction: column; min-height: 0; }
-  .terminal-modal .terminal-screen { flex: 1; min-height: 0; }
+  .terminal-modal.webhook-template-modal:not(.terminal-modal--live) { max-height: calc(100dvh - 24px); }
+  .terminal-screen { font-size: 12.5px; }
   .terminal-modal .terminal-form > .terminal-actions { margin-top: 8px; }
   .terminal-modal .terminal-verify__actions { margin: 18px -20px -20px; padding: 14px 18px; }
 }

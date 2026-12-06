@@ -300,7 +300,7 @@ function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; ta
       const narrowScreen = window.matchMedia('(max-width: 640px)')
       const term = new Terminal({
         fontFamily: '"Maple Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-        fontSize: narrowScreen.matches ? 13 : 14,
+        fontSize: narrowScreen.matches ? 12.5 : 13,
         lineHeight: 1.3,
         letterSpacing: 0,
         cursorBlink: true,
@@ -330,6 +330,11 @@ function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; ta
           brightWhite: '#f6f8fa',
         },
       })
+      const fontFamily = term.options.fontFamily
+      // If the startup deadline won, measure the fallback until Maple Mono loads.
+      // Changing the option back then invalidates xterm's cached cell metrics.
+      const waitingForFont = document.fonts && !document.fonts.check('13px "Maple Mono"')
+      if (waitingForFont) term.options.fontFamily = 'monospace'
       const fit = new FitAddon()
       term.loadAddon(fit)
       term.open(host)
@@ -376,9 +381,15 @@ function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; ta
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols, rows }))
       })
       const refit = () => {
-        term.options.fontSize = narrowScreen.matches ? 13 : 14
+        term.options.fontSize = narrowScreen.matches ? 12.5 : 13
         fit.fit()
       }
+      void document.fonts?.ready.then(() => {
+        if (cancelled) return
+        if (waitingForFont) term.options.fontFamily = fontFamily
+        refit()
+        term.refresh(0, term.rows - 1)
+      })
       const observer = new ResizeObserver(refit)
       observer.observe(host)
       window.addEventListener('resize', refit)
