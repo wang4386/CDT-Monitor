@@ -687,6 +687,9 @@ func (e *TerminalExtension) serveTerminal(ws *websocket.Conn, intent connectInte
 	// A successfully established session renews the re-auth window
 	// (Plan 06 sliding renewal, still under the absolute cap).
 	e.slideWindow(binding)
+	// Best-effort OS probe for the card icon (Plan 07 stage B); runs on
+	// its own goroutine and exec channel, never blocks the shell.
+	go e.probeOSRelease(sess)
 
 	_ = wsFrameCodec.Send(ws, wsFrame{data: []byte(terminalStatusJSON("connected", ""))})
 

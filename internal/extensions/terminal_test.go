@@ -29,7 +29,13 @@ type testSSHServer struct {
 	fingerprint string
 	authCalls   atomic.Int32
 	shells      atomic.Int32
+	execs       atomic.Int32
+	// osRelease is served to exec requests for /etc/os-release (Plan 07
+	// probe); tests may replace it before connecting.
+	osRelease string
 }
+
+const testOSReleaseAlpine = "NAME=\"Alpine Linux\"\nID=alpine\nVERSION_ID=3.21.0\nPRETTY_NAME=\"Alpine Linux v3.21\"\n"
 
 func startTestSSHServer(t *testing.T) *testSSHServer {
 	t.Helper()
@@ -41,7 +47,7 @@ func startTestSSHServer(t *testing.T) *testSSHServer {
 	if err != nil {
 		t.Fatalf("signer: %v", err)
 	}
-	srv := &testSSHServer{fingerprint: ssh.FingerprintSHA256(signer.PublicKey())}
+	srv := &testSSHServer{fingerprint: ssh.FingerprintSHA256(signer.PublicKey()), osRelease: testOSReleaseAlpine}
 	config := &ssh.ServerConfig{
 		PasswordCallback: func(c ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
 			srv.authCalls.Add(1)
@@ -84,6 +90,19 @@ func startTestSSHServer(t *testing.T) *testSSHServer {
 							switch req.Type {
 							case "pty-req":
 								req.Reply(true, nil)
+							case "exec":
+								var payload struct{ Command string }
+								if err := ssh.Unmarshal(req.Payload, &payload); err != nil || !strings.Contains(payload.Command, "os-release") {
+									req.Reply(false, nil)
+									continue
+								}
+								req.Reply(true, nil)
+								srv.execs.Add(1)
+								go func() {
+									_, _ = channel.Write([]byte(srv.osRelease))
+									_, _ = channel.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+									_ = channel.Close()
+								}()
 							case "shell":
 								req.Reply(true, nil)
 								srv.shells.Add(1)
@@ -639,4 +658,74 @@ func TestTerminalVerifyLimiterSemantics(t *testing.T) {
 	if !h.ext.VerifyBlocked(req) {
 		t.Fatalf("not blocked after 5 failures")
 	}
+}
+
+func TestParseOSReleaseID(t *testing.T) {
+	cases := map[string]string{
+		"ID=alpine\n":                            "alpine",
+		"NAME=\"Debian GNU/Linux\"\nID=debian\n": "debian",
+		"ID=\"ubuntu\"\nID_LIKE=debian\n":        "ubuntu",
+		"ID_LIKE=\"rhel fedora\"\n":              "rhel",
+		"ID=Debian\n":                            "debian",
+		"PRETTY_NAME=\"Something\"\n":            "",
+		"ID=not a valid id!\n":                   "",
+		"":                                       "",
+		"ID=\nID_LIKE=\n":                        "",
+		"garbage line without equals\nID=arch\n": "arch",
+		"ID=opensuse-tumbleweed\nID_LIKE=\"opensuse\"\n": "opensuse-tumbleweed",
+	}
+	for input, want := range cases {
+		if got := parseOSReleaseID(input); got != want {
+			t.Errorf("parseOSReleaseID(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestTerminalProbeRecordsOS(t *testing.T) {
+	sshSrv := startTestSSHServer(t)
+	h := newTerminalHarness(t, sshSrv)
+	h.verify(t)
+
+	code, resp := h.post(t, "/api/v1/extensions/terminal/connect", h.connectBody())
+	if code != http.StatusOK || resp["status"] != "confirm_required" {
+		t.Fatalf("connect = %d %v", code, resp)
+	}
+	confirmToken, _ := resp["confirm_token"].(string)
+	code, resp = h.post(t, "/api/v1/extensions/terminal/connect/confirm", map[string]any{"confirm_token": confirmToken})
+	if code != http.StatusOK || resp["status"] != "ready" {
+		t.Fatalf("confirm = %d %v", code, resp)
+	}
+	ticket, _ := resp["ticket"].(string)
+	wsURL := "ws" + strings.TrimPrefix(h.server.URL, "http") + "/api/v1/extensions/terminal/connect/ws?ticket=" + ticket + "&cols=80&rows=24"
+	wsCfg, err := websocket.NewConfig(wsURL, h.server.URL+"/")
+	if err != nil {
+		t.Fatalf("ws config: %v", err)
+	}
+	wsCfg.Header.Set("User-Agent", "Go-http-client/1.1")
+	ws, err := websocket.DialConfig(wsCfg)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer ws.Close()
+
+	// The probe runs after the session is established; poll the store
+	// until the detected OS lands (or fail after the deadline).
+	ctx := context.Background()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		accounts, err := h.store.ListAccounts(ctx)
+		if err == nil && len(accounts) == 1 && accounts[0].OSDetected == "alpine" {
+			if sshSrv.execs.Load() < 1 {
+				t.Fatal("os_detected written without an exec probe")
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	accounts, _ := h.store.ListAccounts(ctx)
+	var got string
+	if len(accounts) == 1 {
+		got = accounts[0].OSDetected
+	}
+	t.Fatalf("os_detected = %q, want alpine (execs=%d)", got, sshSrv.execs.Load())
 }
