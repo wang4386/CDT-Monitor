@@ -581,3 +581,62 @@ func TestTerminalWindowSlideAndCap(t *testing.T) {
 		t.Fatalf("window leaked to another session")
 	}
 }
+
+// Amended Plan 06 (2026-12-08): the window is keyed by the login session
+// alone — a changed egress IP or user agent (mobile/proxied networks)
+// must not invalidate it, while a different session still must not see
+// it.
+func TestTerminalWindowSurvivesIPChange(t *testing.T) {
+	sshSrv := startTestSSHServer(t)
+	h := newTerminalHarness(t, sshSrv)
+	mkReq := func(session, ip, ua string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/extensions/terminal/window", nil)
+		req = req.WithContext(WithSessionToken(req.Context(), session))
+		req.Header.Set("X-Forwarded-For", ip)
+		req.Header.Set("User-Agent", ua)
+		return req
+	}
+	h.ext.OpenWindow(mkReq("sess-a", "203.0.113.1", "agent-1"))
+	if !h.ext.validWindow(mkReq("sess-a", "198.51.100.9", "agent-2")) {
+		t.Fatalf("window must survive egress IP / UA change within one session")
+	}
+	if h.ext.validWindow(mkReq("sess-b", "203.0.113.1", "agent-1")) {
+		t.Fatalf("window leaked to another session")
+	}
+}
+
+// The strict verify limiter counts failures only: ceremony begins have
+// their own budget, a success clears the counter, and five failures —
+// not five attempts — trigger the block (2026-12-08 lockout report).
+func TestTerminalVerifyLimiterSemantics(t *testing.T) {
+	sshSrv := startTestSSHServer(t)
+	h := newTerminalHarness(t, sshSrv)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/extensions/terminal/verify", nil)
+	req.Header.Set("X-Forwarded-For", "203.0.113.77")
+
+	for i := 0; i < 30; i++ {
+		if !h.ext.AllowCeremonyBegin(req) {
+			t.Fatalf("begin %d unexpectedly blocked", i+1)
+		}
+	}
+	if h.ext.VerifyBlocked(req) {
+		t.Fatalf("ceremony begins must not consume the strict verify budget")
+	}
+	for i := 0; i < 4; i++ {
+		h.ext.RecordVerifyFailure(req)
+	}
+	if h.ext.VerifyBlocked(req) {
+		t.Fatalf("blocked after only 4 failures")
+	}
+	h.ext.ClearVerifyFailures(req)
+	for i := 0; i < 4; i++ {
+		h.ext.RecordVerifyFailure(req)
+	}
+	if h.ext.VerifyBlocked(req) {
+		t.Fatalf("success did not clear the failure counter")
+	}
+	h.ext.RecordVerifyFailure(req)
+	if !h.ext.VerifyBlocked(req) {
+		t.Fatalf("not blocked after 5 failures")
+	}
+}

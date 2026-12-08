@@ -71,11 +71,16 @@ type terminalWindow struct {
 	expires time.Time
 }
 
-// windowKey identifies a re-auth window by its binding (Plan 06): the admin
-// session, client IP and user agent. The window is pure server-side state —
-// the browser holds no token, so a page reload keeps the window.
+// windowKey identifies a re-auth window by the admin login session alone
+// (Plan 06, amended 2026-12-08). The window is pure server-side state —
+// the browser holds no token, so a page reload keeps the window. Client
+// IP and user agent are deliberately NOT part of the key: the login
+// session itself is not IP-bound, and a legitimate admin on a mobile or
+// proxied network routinely changes egress IP between requests, which
+// made an IP-bound window read as "not verified" in Settings right after
+// a successful verification in the terminal modal.
 func windowKey(b requestBinding) string {
-	return b.sessionHash + "|" + b.clientIP + "|" + b.userAgent
+	return b.sessionHash
 }
 
 // connectIntent is everything needed to dial, held server-side only. The
@@ -267,15 +272,52 @@ func (e *TerminalExtension) allowRate(key string, max int, window time.Duration)
 	return true
 }
 
-// AllowVerifyAttempt applies the terminal verify rate limit. The password
-// handler uses it directly; httpapi's terminal passkey ceremony calls it
-// too, so both re-auth paths share one limit (Plan 05 §11-3).
-func (e *TerminalExtension) AllowVerifyAttempt(r *http.Request) bool {
-	return e.allowRate("terminal-verify:"+terminalClientIP(r), 5, 15*time.Minute)
+const (
+	terminalVerifyMaxFailures = 5
+	terminalVerifyPeriod      = 15 * time.Minute
+	terminalBeginMaxAttempts  = 30
+)
+
+// VerifyBlocked reports whether the strict verify limiter currently
+// blocks this client. Only FAILED verifications count against it (see
+// RecordVerifyFailure): a passkey ceremony the user starts and then
+// cancels at the OS prompt never reaches a complete call, and a
+// successful verification clears the counter — so a legitimate admin
+// cannot lock themselves out by cancelling prompts (2026-12-08 report:
+// repeated cancels followed by re-login hit "验证尝试过多" even for the
+// correct password, because every begin used to consume the shared
+// budget). VerifyBlocked itself never consumes budget.
+func (e *TerminalExtension) VerifyBlocked(r *http.Request) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	w, ok := e.attempts["terminal-verify:"+terminalClientIP(r)]
+	return ok && time.Since(w.start) < terminalVerifyPeriod && w.count >= terminalVerifyMaxFailures
+}
+
+// RecordVerifyFailure counts one failed password or passkey-complete
+// verification against the strict limiter.
+func (e *TerminalExtension) RecordVerifyFailure(r *http.Request) {
+	e.allowRate("terminal-verify:"+terminalClientIP(r), terminalVerifyMaxFailures, terminalVerifyPeriod)
+}
+
+// ClearVerifyFailures resets the strict limiter for this client after a
+// successful verification.
+func (e *TerminalExtension) ClearVerifyFailures(r *http.Request) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.attempts, "terminal-verify:"+terminalClientIP(r))
+}
+
+// AllowCeremonyBegin rate-limits passkey ceremony starts on their own,
+// generous budget: a begin only mints a challenge, proves nothing, and
+// is also fired automatically when the verify form appears (Plan 06 D),
+// so it must not share the strict verification budget.
+func (e *TerminalExtension) AllowCeremonyBegin(r *http.Request) bool {
+	return e.allowRate("terminal-verify-begin:"+terminalClientIP(r), terminalBeginMaxAttempts, terminalVerifyPeriod)
 }
 
 // OpenWindow records a successful re-authentication for the caller's
-// binding (session + IP + user agent) and returns the window expiry. The
+// login session and returns the window expiry. The
 // window is server-side state only (Plan 06): nothing is handed to the
 // browser, so reloads and new tabs keep it. Re-verifying inside a live
 // window keeps the original creation time, so the absolute cap
@@ -398,7 +440,7 @@ func (e *TerminalExtension) verifyPassword(w http.ResponseWriter, r *http.Reques
 	if err := decodeTerminalJSON(w, r, &req); err != nil {
 		return
 	}
-	if !e.AllowVerifyAttempt(r) {
+	if e.VerifyBlocked(r) {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "验证尝试过多，请稍后再试")
 		return
 	}
@@ -408,9 +450,11 @@ func (e *TerminalExtension) verifyPassword(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if !valid {
+		e.RecordVerifyFailure(r)
 		writeError(w, http.StatusUnauthorized, "verify_failed", "管理员密码不正确")
 		return
 	}
+	e.ClearVerifyFailures(r)
 	expires := e.OpenWindow(r)
 	_ = e.store.AddLog(r.Context(), "audit", "管理员通过密码完成终端二次验证 [IP: "+terminalClientIP(r)+"]")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "expires_at": expires.Unix()})

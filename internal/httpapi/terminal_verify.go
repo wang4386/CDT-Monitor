@@ -24,7 +24,7 @@ func (s *Server) beginTerminalPasskey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "extension_disabled", "在线终端扩展尚未启用")
 		return
 	}
-	if s.terminal == nil || !s.terminal.AllowVerifyAttempt(r) {
+	if s.terminal == nil || !s.terminal.AllowCeremonyBegin(r) {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "验证尝试过多，请稍后再试")
 		return
 	}
@@ -61,7 +61,7 @@ func (s *Server) completeTerminalPasskey(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "extension_disabled", "在线终端扩展尚未启用")
 		return
 	}
-	if s.terminal == nil || !s.terminal.AllowVerifyAttempt(r) {
+	if s.terminal == nil || s.terminal.VerifyBlocked(r) {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "验证尝试过多，请稍后再试")
 		return
 	}
@@ -76,6 +76,7 @@ func (s *Server) completeTerminalPasskey(w http.ResponseWriter, r *http.Request)
 	}
 	parsed, err := protocol.ParseCredentialRequestResponse(r)
 	if err != nil {
+		s.terminal.RecordVerifyFailure(r)
 		writeError(w, http.StatusUnauthorized, "passkey_invalid", "Passkey 响应无效")
 		return
 	}
@@ -87,6 +88,7 @@ func (s *Server) completeTerminalPasskey(w http.ResponseWriter, r *http.Request)
 	user := &adminWebAuthnUser{credentials: credentials}
 	credential, err := s.webAuthn(r).ValidateLogin(user, ceremony.session, parsed)
 	if err != nil {
+		s.terminal.RecordVerifyFailure(r)
 		writeError(w, http.StatusUnauthorized, "passkey_invalid", "Passkey 验证失败")
 		return
 	}
@@ -98,6 +100,7 @@ func (s *Server) completeTerminalPasskey(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "verify_failed", "终端扩展未初始化")
 		return
 	}
+	s.terminal.ClearVerifyFailures(r)
 	expires := s.terminal.OpenWindow(r)
 	_ = s.store.AddLog(r.Context(), "audit", "管理员通过 Passkey 完成终端二次验证 [IP: "+clientIP(r)+"]")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "expires_at": expires.Unix()})
