@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { LoaderCircle, ShieldOff, SquareTerminal, Trash2 } from 'lucide-react'
 import { APIError } from './api'
-import { getTerminalWindowToken, terminalApi, TerminalVerifyForm } from './TerminalShared'
+import { fetchTerminalWindowVerified, terminalApi, TerminalVerifyForm } from './TerminalShared'
 import './extensions.css'
 
 type Notify = (message: string, tone?: 'success' | 'error' | 'info') => void
@@ -21,7 +21,7 @@ type SavedProfile = {
 }
 
 export function TerminalSettings({ notify }: { notify: Notify }) {
-  const [verified, setVerified] = useState(() => Boolean(getTerminalWindowToken()))
+  const [verified, setVerified] = useState(false)
   const [profiles, setProfiles] = useState<SavedProfile[]>([])
   const [loading, setLoading] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null)
@@ -39,6 +39,18 @@ export function TerminalSettings({ notify }: { notify: Notify }) {
       notify(error instanceof Error ? error.message : '加载已保存连接失败', 'error')
     } finally { setLoading(false) }
   }, [notify])
+
+  // The window lives on the server (Plan 06): check it on mount so this
+  // tab opens verified after a reload whenever a window is open.
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      if (await fetchTerminalWindowVerified()) {
+        if (!cancelled) setVerified(true)
+      }
+    })()
+    return () => { cancelled = true }
+  }, [])
 
   useEffect(() => { if (verified) void load() }, [verified, load])
 

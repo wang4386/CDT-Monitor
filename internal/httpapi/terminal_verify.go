@@ -11,8 +11,9 @@ import (
 
 // Terminal re-authentication via Passkey (Plan 05 §11-3). The ceremony is
 // deliberately separate from the backup one: its challenge kind is
-// "terminal-verify" and it mints a terminal window token, never a backup
-// token, so the two privileges cannot substitute for each other.
+// "terminal-verify" and it opens a server-side terminal window (Plan 06),
+// never a backup token, so the two privileges cannot substitute for each
+// other.
 
 func (s *Server) terminalEnabled(r *http.Request) bool {
 	return s.extensions != nil && s.extensions.IsEnabled(r.Context(), "terminal")
@@ -97,11 +98,7 @@ func (s *Server) completeTerminalPasskey(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "verify_failed", "终端扩展未初始化")
 		return
 	}
-	token, err := s.terminal.IssueWindowToken(r)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "verify_failed", "无法生成验证令牌")
-		return
-	}
+	expires := s.terminal.OpenWindow(r)
 	_ = s.store.AddLog(r.Context(), "audit", "管理员通过 Passkey 完成终端二次验证 [IP: "+clientIP(r)+"]")
-	writeJSON(w, http.StatusOK, map[string]any{"window_token": token, "expires_in_seconds": 900})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "expires_at": expires.Unix()})
 }

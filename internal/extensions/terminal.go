@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/wang4386/CDT-Monitor/internal/domain"
-	"github.com/wang4386/CDT-Monitor/internal/security"
 	"github.com/wang4386/CDT-Monitor/internal/store"
 )
 
@@ -29,10 +28,16 @@ import (
 const terminalExtensionID = "terminal"
 
 const (
-	terminalWindowTTL   = 15 * time.Minute
-	terminalTicketTTL   = 60 * time.Second
-	terminalConfirmTTL  = 60 * time.Second
-	terminalDialTimeout = 10 * time.Second
+	// terminalWindowTTL is the sliding re-auth window (Plan 06): every
+	// successful verification and every established terminal session pushes
+	// the expiry this far out, but a window can never outlive
+	// terminalWindowMaxAge from its creation — and it is bound to one login
+	// session, so it dies with that session at the latest (24h).
+	terminalWindowTTL    = 4 * time.Hour
+	terminalWindowMaxAge = 24 * time.Hour
+	terminalTicketTTL    = 60 * time.Second
+	terminalConfirmTTL   = 60 * time.Second
+	terminalDialTimeout  = 10 * time.Second
 )
 
 // SessionGuard authenticates a request as an admin browser session (never
@@ -62,10 +67,15 @@ func sessionHashOf(token string) string {
 }
 
 type terminalWindow struct {
-	sessionHash string
-	clientIP    string
-	userAgent   string
-	expires     time.Time
+	created time.Time
+	expires time.Time
+}
+
+// windowKey identifies a re-auth window by its binding (Plan 06): the admin
+// session, client IP and user agent. The window is pure server-side state —
+// the browser holds no token, so a page reload keeps the window.
+func windowKey(b requestBinding) string {
+	return b.sessionHash + "|" + b.clientIP + "|" + b.userAgent
 }
 
 // connectIntent is everything needed to dial, held server-side only. The
@@ -193,6 +203,7 @@ func (e *TerminalExtension) CloseAllSessions(reason string) {
 	e.mu.Lock()
 	e.pending = make(map[string]*pendingConfirm)
 	e.tickets = make(map[string]*connectTicket)
+	e.windows = make(map[string]terminalWindow)
 	e.mu.Unlock()
 }
 
@@ -229,6 +240,7 @@ func (e *TerminalExtension) RegisterRoutes(mux *http.ServeMux, require func(scop
 	}
 
 	mux.Handle("POST /api/v1/extensions/terminal/verify", guard(e.verifyPassword))
+	mux.Handle("GET /api/v1/extensions/terminal/window", guard(e.windowStatus))
 	mux.Handle("GET /api/v1/extensions/terminal/profiles", guard(e.listProfiles))
 	mux.Handle("GET /api/v1/extensions/terminal/profiles/{account_id}", guard(e.getProfile))
 	mux.Handle("DELETE /api/v1/extensions/terminal/profiles/{account_id}", guard(e.deleteProfile))
@@ -238,7 +250,7 @@ func (e *TerminalExtension) RegisterRoutes(mux *http.ServeMux, require func(scop
 	mux.Handle("GET /api/v1/extensions/terminal/connect/ws", guard(e.connectWS))
 }
 
-// --- window tokens ----------------------------------------------------------
+// --- re-auth windows --------------------------------------------------------
 
 func (e *TerminalExtension) allowRate(key string, max int, window time.Duration) bool {
 	e.mu.Lock()
@@ -262,44 +274,75 @@ func (e *TerminalExtension) AllowVerifyAttempt(r *http.Request) bool {
 	return e.allowRate("terminal-verify:"+terminalClientIP(r), 5, 15*time.Minute)
 }
 
-// IssueWindowToken mints a 15-minute re-auth window bound to the caller's
-// session, IP and user agent. Called by the password verify handler and by
-// httpapi's terminal passkey ceremony.
-func (e *TerminalExtension) IssueWindowToken(r *http.Request) (string, error) {
-	token, err := security.NewToken(32)
-	if err != nil {
-		return "", err
-	}
+// OpenWindow records a successful re-authentication for the caller's
+// binding (session + IP + user agent) and returns the window expiry. The
+// window is server-side state only (Plan 06): nothing is handed to the
+// browser, so reloads and new tabs keep it. Re-verifying inside a live
+// window keeps the original creation time, so the absolute cap
+// (terminalWindowMaxAge) still applies.
+func (e *TerminalExtension) OpenWindow(r *http.Request) time.Time {
+	key := windowKey(bindingOf(r))
+	now := time.Now()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.sweepLocked()
-	e.windows[token] = terminalWindow{
-		sessionHash: sessionHashOf(sessionTokenFrom(r.Context())),
-		clientIP:    terminalClientIP(r),
-		userAgent:   r.UserAgent(),
-		expires:     time.Now().Add(terminalWindowTTL),
+	w, ok := e.windows[key]
+	if !ok {
+		w = terminalWindow{created: now}
 	}
-	return token, nil
+	w.expires = now.Add(terminalWindowTTL)
+	if cap := w.created.Add(terminalWindowMaxAge); w.expires.After(cap) {
+		w.expires = cap
+	}
+	e.windows[key] = w
+	return w.expires
+}
+
+// slideWindow renews a live window after a terminal session has been
+// established, under the same absolute cap as OpenWindow.
+func (e *TerminalExtension) slideWindow(b requestBinding) {
+	key := windowKey(b)
+	now := time.Now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	w, ok := e.windows[key]
+	if !ok || now.After(w.expires) {
+		return
+	}
+	w.expires = now.Add(terminalWindowTTL)
+	if cap := w.created.Add(terminalWindowMaxAge); w.expires.After(cap) {
+		w.expires = cap
+	}
+	e.windows[key] = w
 }
 
 func (e *TerminalExtension) validWindow(r *http.Request) bool {
-	token := strings.TrimSpace(r.Header.Get("X-CDT-Terminal-Token"))
-	if token == "" {
-		return false
-	}
+	key := windowKey(bindingOf(r))
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	w, ok := e.windows[token]
+	w, ok := e.windows[key]
 	if !ok {
 		return false
 	}
 	if time.Now().After(w.expires) {
-		delete(e.windows, token)
+		delete(e.windows, key)
 		return false
 	}
-	return w.sessionHash == sessionHashOf(sessionTokenFrom(r.Context())) &&
-		w.clientIP == terminalClientIP(r) &&
-		w.userAgent == r.UserAgent()
+	return true
+}
+
+// windowStatus reports the caller's window so the UI can skip the verify
+// form after a reload (Plan 06). It never opens or extends a window.
+func (e *TerminalExtension) windowStatus(w http.ResponseWriter, r *http.Request) {
+	key := windowKey(bindingOf(r))
+	e.mu.Lock()
+	win, ok := e.windows[key]
+	e.mu.Unlock()
+	if !ok || time.Now().After(win.expires) {
+		writeJSON(w, http.StatusOK, map[string]any{"verified": false})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"verified": true, "expires_at": win.expires.Unix()})
 }
 
 func (e *TerminalExtension) requireWindow(w http.ResponseWriter, r *http.Request) bool {
@@ -368,13 +411,9 @@ func (e *TerminalExtension) verifyPassword(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusUnauthorized, "verify_failed", "管理员密码不正确")
 		return
 	}
-	token, err := e.IssueWindowToken(r)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "verify_failed", "无法生成验证令牌")
-		return
-	}
+	expires := e.OpenWindow(r)
 	_ = e.store.AddLog(r.Context(), "audit", "管理员通过密码完成终端二次验证 [IP: "+terminalClientIP(r)+"]")
-	writeJSON(w, http.StatusOK, map[string]any{"window_token": token, "expires_in_seconds": int(terminalWindowTTL.Seconds())})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "expires_at": expires.Unix()})
 }
 
 // --- profiles ---------------------------------------------------------------

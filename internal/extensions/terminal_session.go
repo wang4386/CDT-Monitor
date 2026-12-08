@@ -514,7 +514,7 @@ func (e *TerminalExtension) connectWS(w http.ResponseWriter, r *http.Request) {
 				_ = wsFrameCodec.Send(ws, wsFrame{data: []byte(terminalStatusJSON("error", "连接票据与当前会话不一致，请重新连接"))})
 				return
 			}
-			e.serveTerminal(ws, ticket.intent, cols, rows, sessionToken, clientIP)
+			e.serveTerminal(ws, ticket.intent, ticket.binding, cols, rows, sessionToken, clientIP)
 		},
 	}
 	server.ServeHTTP(w, r)
@@ -522,7 +522,7 @@ func (e *TerminalExtension) connectWS(w http.ResponseWriter, r *http.Request) {
 
 const terminalSetupTimeout = 45 * time.Second
 
-func (e *TerminalExtension) serveTerminal(ws *websocket.Conn, intent connectIntent, cols, rows int, sessionToken, clientIP string) {
+func (e *TerminalExtension) serveTerminal(ws *websocket.Conn, intent connectIntent, binding requestBinding, cols, rows int, sessionToken, clientIP string) {
 	ws.MaxPayloadBytes = terminalMaxFrameSize
 	ctx := context.Background()
 
@@ -684,6 +684,9 @@ func (e *TerminalExtension) serveTerminal(ws *websocket.Conn, intent connectInte
 
 	e.sessions.establish(sess)
 	defer sess.close("closed")
+	// A successfully established session renews the re-auth window
+	// (Plan 06 sliding renewal, still under the absolute cap).
+	e.slideWindow(binding)
 
 	_ = wsFrameCodec.Send(ws, wsFrame{data: []byte(terminalStatusJSON("connected", ""))})
 

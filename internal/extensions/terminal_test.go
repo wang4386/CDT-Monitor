@@ -176,7 +176,7 @@ func newTerminalHarness(t *testing.T, sshSrv *testSSHServer) *terminalHarness {
 	return &terminalHarness{store: st, ext: ext, server: server, accountID: saved.Accounts[0].ID, sshPort: port}
 }
 
-func (h *terminalHarness) post(t *testing.T, path string, body any, windowToken string) (int, map[string]any) {
+func (h *terminalHarness) post(t *testing.T, path string, body any) (int, map[string]any) {
 	t.Helper()
 	raw, _ := json.Marshal(body)
 	req, err := http.NewRequest(http.MethodPost, h.server.URL+path, bytes.NewReader(raw))
@@ -184,9 +184,6 @@ func (h *terminalHarness) post(t *testing.T, path string, body any, windowToken 
 		t.Fatalf("new request: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if windowToken != "" {
-		req.Header.Set("X-CDT-Terminal-Token", windowToken)
-	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("post %s: %v", path, err)
@@ -198,17 +195,15 @@ func (h *terminalHarness) post(t *testing.T, path string, body any, windowToken 
 	return resp.StatusCode, out
 }
 
-func (h *terminalHarness) verify(t *testing.T) string {
+func (h *terminalHarness) verify(t *testing.T) {
 	t.Helper()
-	code, resp := h.post(t, "/api/v1/extensions/terminal/verify", map[string]any{"password": "Admin-Pw-123!"}, "")
+	code, resp := h.post(t, "/api/v1/extensions/terminal/verify", map[string]any{"password": "Admin-Pw-123!"})
 	if code != http.StatusOK {
 		t.Fatalf("verify status = %d, resp = %v", code, resp)
 	}
-	token, _ := resp["window_token"].(string)
-	if token == "" {
-		t.Fatalf("verify returned no window token: %v", resp)
+	if resp["ok"] != true {
+		t.Fatalf("verify did not open a window: %v", resp)
 	}
-	return token
 }
 
 func (h *terminalHarness) connectBody() map[string]any {
@@ -224,10 +219,10 @@ func (h *terminalHarness) connectBody() map[string]any {
 func TestTerminalFullFlow(t *testing.T) {
 	sshSrv := startTestSSHServer(t)
 	h := newTerminalHarness(t, sshSrv)
-	window := h.verify(t)
+	h.verify(t)
 
 	// First connect: no trust yet -> fingerprint confirmation required.
-	code, resp := h.post(t, "/api/v1/extensions/terminal/connect", h.connectBody(), window)
+	code, resp := h.post(t, "/api/v1/extensions/terminal/connect", h.connectBody())
 	if code != http.StatusOK || resp["status"] != "confirm_required" {
 		t.Fatalf("connect = %d %v", code, resp)
 	}
@@ -239,7 +234,7 @@ func TestTerminalFullFlow(t *testing.T) {
 	}
 	confirmToken, _ := resp["confirm_token"].(string)
 
-	code, resp = h.post(t, "/api/v1/extensions/terminal/connect/confirm", map[string]any{"confirm_token": confirmToken}, window)
+	code, resp = h.post(t, "/api/v1/extensions/terminal/connect/confirm", map[string]any{"confirm_token": confirmToken})
 	if code != http.StatusOK || resp["status"] != "ready" {
 		t.Fatalf("confirm = %d %v", code, resp)
 	}
@@ -323,7 +318,7 @@ func TestTerminalFullFlow(t *testing.T) {
 	// needed because the target matches the saved profile.
 	body := h.connectBody()
 	delete(body, "password")
-	code, resp = h.post(t, "/api/v1/extensions/terminal/connect", body, window)
+	code, resp = h.post(t, "/api/v1/extensions/terminal/connect", body)
 	if code != http.StatusOK || resp["status"] != "ready" {
 		t.Fatalf("second connect = %d %v", code, resp)
 	}
@@ -332,7 +327,7 @@ func TestTerminalFullFlow(t *testing.T) {
 func TestTerminalConnectRequiresWindow(t *testing.T) {
 	sshSrv := startTestSSHServer(t)
 	h := newTerminalHarness(t, sshSrv)
-	code, resp := h.post(t, "/api/v1/extensions/terminal/connect", h.connectBody(), "")
+	code, resp := h.post(t, "/api/v1/extensions/terminal/connect", h.connectBody())
 	if code != http.StatusUnauthorized {
 		t.Fatalf("connect without window = %d %v, want 401", code, resp)
 	}
@@ -341,10 +336,10 @@ func TestTerminalConnectRequiresWindow(t *testing.T) {
 func TestTerminalTargetGuard(t *testing.T) {
 	sshSrv := startTestSSHServer(t)
 	h := newTerminalHarness(t, sshSrv)
-	window := h.verify(t)
+	h.verify(t)
 	body := h.connectBody()
 	body["host"] = "10.1.2.3" // private, not the recorded instance IP
-	code, resp := h.post(t, "/api/v1/extensions/terminal/connect", body, window)
+	code, resp := h.post(t, "/api/v1/extensions/terminal/connect", body)
 	if code != http.StatusBadRequest {
 		t.Fatalf("private target = %d %v, want 400", code, resp)
 	}
@@ -360,11 +355,11 @@ func TestTerminalStoredSecretNotReusedForOtherTarget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("save profile: %v", err)
 	}
-	window := h.verify(t)
+	h.verify(t)
 	body := h.connectBody()
 	body["host"] = "203.0.113.7" // public TEST-NET address, differs from profile
 	delete(body, "password")
-	code, resp := h.post(t, "/api/v1/extensions/terminal/connect", body, window)
+	code, resp := h.post(t, "/api/v1/extensions/terminal/connect", body)
 	if code != http.StatusBadRequest {
 		t.Fatalf("foreign target without credentials = %d %v, want 400", code, resp)
 	}
@@ -392,8 +387,8 @@ func TestTerminalHostKeyMismatchBlocksAuth(t *testing.T) {
 	if err != nil || !wrote {
 		t.Fatalf("seed trust: wrote=%v err=%v", wrote, err)
 	}
-	window := h.verify(t)
-	code, resp := h.post(t, "/api/v1/extensions/terminal/connect", h.connectBody(), window)
+	h.verify(t)
+	code, resp := h.post(t, "/api/v1/extensions/terminal/connect", h.connectBody())
 	if code != http.StatusOK || resp["status"] != "ready" {
 		t.Fatalf("connect with (wrong) trust = %d %v", code, resp)
 	}
@@ -443,8 +438,8 @@ func TestTerminalTicketBoundToSession(t *testing.T) {
 	if err != nil || !wrote {
 		t.Fatalf("seed trust: wrote=%v err=%v", wrote, err)
 	}
-	window := h.verify(t)
-	code, resp := h.post(t, "/api/v1/extensions/terminal/connect", h.connectBody(), window)
+	h.verify(t)
+	code, resp := h.post(t, "/api/v1/extensions/terminal/connect", h.connectBody())
 	if code != http.StatusOK || resp["status"] != "ready" {
 		t.Fatalf("connect = %d %v", code, resp)
 	}
@@ -485,12 +480,11 @@ func TestTerminalTrustOnlyListedForReset(t *testing.T) {
 		"SHA256:abc", "a2V5"); err != nil {
 		t.Fatalf("seed trust: %v", err)
 	}
-	window := h.verify(t)
+	h.verify(t)
 	req, err := http.NewRequest(http.MethodGet, h.server.URL+"/api/v1/extensions/terminal/profiles", nil)
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
-	req.Header.Set("X-CDT-Terminal-Token", window)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("list profiles: %v", err)
@@ -510,5 +504,80 @@ func TestTerminalTrustOnlyListedForReset(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("trust-only endpoint missing from profiles list: %v", out.Profiles)
+	}
+}
+
+// Plan 06: the re-auth window is server-side state keyed by the caller's
+// binding — no token is issued, and a fresh request with the same session
+// (a page reload) sees the window through the status endpoint.
+func TestTerminalWindowStatusEndpoint(t *testing.T) {
+	sshSrv := startTestSSHServer(t)
+	h := newTerminalHarness(t, sshSrv)
+	getStatus := func() map[string]any {
+		t.Helper()
+		resp, err := http.DefaultClient.Get(h.server.URL + "/api/v1/extensions/terminal/window")
+		if err != nil {
+			t.Fatalf("window status: %v", err)
+		}
+		defer resp.Body.Close()
+		out := map[string]any{}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode window status: %v", err)
+		}
+		return out
+	}
+	if got := getStatus(); got["verified"] != false {
+		t.Fatalf("before verify: verified = %v, want false", got["verified"])
+	}
+	h.verify(t)
+	got := getStatus()
+	if got["verified"] != true {
+		t.Fatalf("after verify: verified = %v, want true", got["verified"])
+	}
+	exp, ok := got["expires_at"].(float64)
+	if !ok || time.Until(time.Unix(int64(exp), 0)) < 3*time.Hour {
+		t.Fatalf("expires_at = %v, want roughly 4h out", got["expires_at"])
+	}
+}
+
+// Plan 06: sliding renewal must never push a window past its absolute cap
+// (created + terminalWindowMaxAge), and a window never leaks across
+// sessions.
+func TestTerminalWindowSlideAndCap(t *testing.T) {
+	sshSrv := startTestSSHServer(t)
+	h := newTerminalHarness(t, sshSrv)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/extensions/terminal/window", nil)
+	req = req.WithContext(WithSessionToken(req.Context(), "slide-session"))
+	req.Header.Set("User-Agent", "slide-agent")
+	key := windowKey(bindingOf(req))
+
+	expires := h.ext.OpenWindow(req)
+	if until := time.Until(expires); until < 3*time.Hour+59*time.Minute || until > 4*time.Hour+time.Minute {
+		t.Fatalf("fresh window expires in %v, want ~4h", until)
+	}
+
+	h.ext.mu.Lock()
+	w := h.ext.windows[key]
+	w.created = time.Now().Add(-23 * time.Hour)
+	w.expires = time.Now().Add(time.Minute)
+	h.ext.windows[key] = w
+	h.ext.mu.Unlock()
+
+	h.ext.slideWindow(bindingOf(req))
+	h.ext.mu.Lock()
+	w = h.ext.windows[key]
+	h.ext.mu.Unlock()
+	if want := w.created.Add(terminalWindowMaxAge); !w.expires.Equal(want) {
+		t.Fatalf("slide exceeded cap: expires = %v, want %v", w.expires, want)
+	}
+	if !h.ext.validWindow(req) {
+		t.Fatalf("window should be valid after slide")
+	}
+
+	other := httptest.NewRequest(http.MethodGet, "/api/v1/extensions/terminal/window", nil)
+	other = other.WithContext(WithSessionToken(other.Context(), "other-session"))
+	other.Header.Set("User-Agent", "slide-agent")
+	if h.ext.validWindow(other) {
+		t.Fatalf("window leaked to another session")
 	}
 }

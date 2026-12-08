@@ -5,7 +5,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { APIError } from './api'
 import { Field, Segmented } from './controls'
-import { getTerminalWindowToken, terminalApi, TerminalVerifyForm } from './TerminalShared'
+import { fetchTerminalWindowVerified, terminalApi, TerminalVerifyForm } from './TerminalShared'
 import type { AccountSummary } from './types'
 import './extensions.css'
 
@@ -43,7 +43,7 @@ export default function TerminalModal({ account, onClose, notify }: {
   onClose: () => void
   notify: Notify
 }) {
-  const [phase, setPhase] = useState<Phase>(() => (getTerminalWindowToken() ? 'loading' : 'verify'))
+  const [phase, setPhase] = useState<Phase>('loading')
   const [profileInfo, setProfileInfo] = useState<ProfileResponse | null>(null)
   const [host, setHost] = useState('')
   const [port, setPort] = useState('22')
@@ -84,8 +84,18 @@ export default function TerminalModal({ account, onClose, notify }: {
     }
   }, [account.id])
 
+  // The re-auth window lives on the server (Plan 06): ask for it first so
+  // a reload lands directly on the connect flow when a window is open.
   useEffect(() => {
-    if (phase === 'loading') void loadProfile()
+    if (phase !== 'loading') return
+    let cancelled = false
+    void (async () => {
+      const verified = await fetchTerminalWindowVerified()
+      if (cancelled) return
+      if (!verified) { setPhase('verify'); return }
+      void loadProfile()
+    })()
+    return () => { cancelled = true }
   }, [phase, loadProfile])
 
   // Lock page scroll while the modal is open so touch gestures inside the
@@ -177,7 +187,7 @@ export default function TerminalModal({ account, onClose, notify }: {
         </header>
 
         {phase === 'verify' && <>
-          <p className="muted">再次验证管理员身份后，15 分钟内连接其他实例无需重复验证。</p>
+          <p className="muted">再次验证管理员身份后，4 小时内连接其他实例无需重复验证，使用中自动续期。</p>
           <TerminalVerifyForm notify={notify} onVerified={() => setPhase('loading')} />
         </>}
 
