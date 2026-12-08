@@ -228,6 +228,8 @@ func (s *Store) Migrate(ctx context.Context) error {
 		{"deleted_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"public_ip", "TEXT NOT NULL DEFAULT ''"},
 		{"public_ipv6", "TEXT NOT NULL DEFAULT ''"},
+		{"os_name", "TEXT NOT NULL DEFAULT ''"},
+		{"os_detected", "TEXT NOT NULL DEFAULT ''"},
 		{"ip_updated_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"ipv6_verified", "INTEGER NOT NULL DEFAULT 0"},
 		{"keep_alive", "INTEGER"},
