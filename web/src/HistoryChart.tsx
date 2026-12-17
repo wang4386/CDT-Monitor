@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import {
   Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts'
+import { usePrefersReducedMotion } from './motion/usePrefersReducedMotion'
 
 type ChartPoint = { at: number; traffic: number }
 type DisplayPoint = { at: number; traffic: number | null }
@@ -49,6 +50,7 @@ function dayLabel(timestamp: number) {
 
 export default function HistoryChart({ data, range }: { data: ChartPoint[]; range: 'hourly' | 'daily' }) {
   const [chartWidth, setChartWidth] = useState(900)
+  const reducedMotion = usePrefersReducedMotion()
   const timeline = useMemo(() => buildTimeline(data, range), [data, range])
   const sampleCount = timeline.filter((point) => point.traffic !== null).length
   const isCompact = chartWidth < 520
@@ -75,7 +77,7 @@ export default function HistoryChart({ data, range }: { data: ChartPoint[]; rang
   return (
     <ResponsiveContainer width="100%" height="100%" debounce={80} onResize={(width) => setChartWidth(width)}>
       {range === 'hourly' ? (
-        <LineChart data={timeline} margin={margin}>
+        <LineChart key={range} data={timeline} margin={margin}>
           <CartesianGrid stroke="var(--chart-grid)" vertical={false} />
           <XAxis
             dataKey="at"
@@ -96,7 +98,8 @@ export default function HistoryChart({ data, range }: { data: ChartPoint[]; rang
             type="monotone"
             dataKey="traffic"
             connectNulls={false}
-            isAnimationActive={false}
+            isAnimationActive={!reducedMotion}
+            animationDuration={420}
             stroke="var(--chart-line)"
             strokeWidth={2.25}
             dot={sampleCount <= 4 ? { r: 3, fill: 'var(--chart-line)', stroke: 'var(--modal)', strokeWidth: 2 } : false}
@@ -104,7 +107,7 @@ export default function HistoryChart({ data, range }: { data: ChartPoint[]; rang
           />
         </LineChart>
       ) : (
-        <BarChart data={timeline} margin={margin}>
+        <BarChart key={range} data={timeline} margin={margin}>
           <CartesianGrid stroke="var(--chart-grid)" vertical={false} />
           <XAxis
             dataKey="at"
@@ -121,7 +124,7 @@ export default function HistoryChart({ data, range }: { data: ChartPoint[]; rang
           />
           <YAxis width={isCompact ? 40 : 48} tickFormatter={(value: number) => Number(value.toFixed(3)).toString()} {...axis} />
           <Tooltip {...tooltip} />
-          <Bar dataKey="traffic" fill="var(--chart-line)" barSize={isCompact ? 12 : 20} maxBarSize={isCompact ? 16 : 26} isAnimationActive={false} radius={[4, 4, 0, 0]} />
+          <Bar dataKey="traffic" fill="var(--chart-line)" barSize={isCompact ? 12 : 20} maxBarSize={isCompact ? 16 : 26} isAnimationActive={!reducedMotion} animationDuration={420} radius={[4, 4, 0, 0]} />
         </BarChart>
       )}
     </ResponsiveContainer>

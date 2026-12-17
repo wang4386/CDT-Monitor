@@ -1,5 +1,6 @@
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import { usePrefersReducedMotion } from './motion/usePrefersReducedMotion'
 
 export type ThemeMode = 'light' | 'dark' | 'system'
 type Theme = 'light' | 'dark'
@@ -30,9 +31,28 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const [preferences, setPreferences] = useState(() => window.CDTTheme.read())
   const [systemDark, setSystemDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches)
   const [persistenceAvailable, setPersistenceAvailable] = useState(true)
+  const reducedMotion = usePrefersReducedMotion()
+  const previousThemeRef = useRef<Theme | null>(null)
   const theme = window.CDTTheme.resolve(preferences, new Date(), systemDark)
 
-  useLayoutEffect(() => { window.CDTTheme.apply(theme) }, [theme])
+  useLayoutEffect(() => {
+    const previousTheme = previousThemeRef.current
+    previousThemeRef.current = theme
+    const applyTheme = () => window.CDTTheme.apply(theme)
+    if (previousTheme === null || previousTheme === theme || reducedMotion) {
+      applyTheme()
+      return
+    }
+    const viewTransitionDocument = document as Document & {
+      startViewTransition?: (update: () => void) => { finished: Promise<void> }
+    }
+    if (typeof viewTransitionDocument.startViewTransition !== 'function') {
+      applyTheme()
+      return
+    }
+    const transition = viewTransitionDocument.startViewTransition(applyTheme)
+    void transition.finished.catch(() => {})
+  }, [theme, reducedMotion])
 
   const updatePreferences = useCallback((patch: Partial<Preferences>) => {
     const next = window.CDTTheme.normalize({ ...preferences, ...patch })

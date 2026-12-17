@@ -17,13 +17,16 @@ import { TerminalSettings } from './TerminalSettings'
 import { decodeCreationOptions, decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
 import { ElegantSelect, Field, Segmented, SelectField, ToggleRow, type SelectOption } from './controls'
 import { OSIconGlyph, resolveOSIcon } from './osIcons'
+import { AnimatedNumber } from './motion/AnimatedNumber'
+import { Presence } from './motion/Presence'
+import { useSpotlight } from './motion/useSpotlight'
 import {
   APIKeyRecord, Account, AccountSummary, Config, History, Job, LogEntry, PasskeyRecord,
   StatusResponse, SystemInfo, defaultConfig, emptyAccount,
 } from './types'
 
 type Phase = 'loading' | 'setup' | 'login' | 'dashboard' | 'fatal'
-type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string }
+type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string; leaving?: boolean }
 type PasskeyCeremony = { session_id: string; public_key: { publicKey: Record<string, unknown> } }
 
 const HistoryChart = lazy(() => import('./HistoryChart'))
@@ -58,7 +61,10 @@ export default function App() {
   const notify = useCallback((message: string, tone: Toast['tone'] = 'info') => {
     const id = Date.now() + Math.random()
     setToasts((current) => [...current, { id, message, tone }])
-    window.setTimeout(() => setToasts((current) => current.filter((item) => item.id !== id)), 4000)
+    window.setTimeout(() => setToasts((current) => current.map((item) => item.id === id ? { ...item, leaving: true } : item)), 4000)
+  }, [])
+  const dismissToast = useCallback((id: number) => {
+    setToasts((current) => current.filter((item) => item.id !== id))
   }, [])
 
   const loadDashboard = useCallback(async () => {
@@ -124,7 +130,8 @@ export default function App() {
         notify={notify}
         onLogout={() => setPhase('login')}
       />
-      {settingsOpen && config && (
+      <Presence show={settingsOpen && Boolean(config)}>
+        {config && settingsOpen && (
         <SettingsPanel
           initial={config}
           initialTab={settingsTab}
@@ -132,10 +139,15 @@ export default function App() {
           onSaved={(next) => { setConfig(next); setSettingsOpen(false); void refreshStatus(true) }}
           notify={notify}
         />
-      )}
-      {adminOpen && <AdminSettingsPanel onClose={() => setAdminOpen(false)} notify={notify} />}
-      {historyAccount && <HistoryModal account={historyAccount} onClose={() => setHistoryAccount(null)} />}
-      <ToastStack items={toasts} />
+        )}
+      </Presence>
+      <Presence show={adminOpen}>
+        {adminOpen && <AdminSettingsPanel onClose={() => setAdminOpen(false)} notify={notify} />}
+      </Presence>
+      <Presence show={Boolean(historyAccount)}>
+        {historyAccount && <HistoryModal account={historyAccount} onClose={() => setHistoryAccount(null)} />}
+      </Presence>
+      <ToastStack items={toasts} onDismiss={dismissToast} />
     </>
   )
 }
@@ -322,6 +334,7 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
   const [busy, setBusy] = useState<Record<number, string>>({})
   const [mobileMenu, setMobileMenu] = useState(false)
   const [refreshingAll, setRefreshingAll] = useState(false)
+  const metricSpotlight = useSpotlight<HTMLElement>()
   const running = status.accounts.filter((account) => account.instance_status === 'Running').length
   const warning = status.accounts.filter((account) => account.over_threshold).length
   const used = typeof status.total_flow_used === 'number' && Number.isFinite(status.total_flow_used)
@@ -419,7 +432,7 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
       <header className="topbar">
         <div className="brand-lockup"><BrandMark /><div><b>CDT MONITOR</b><span>CONTROL PLANE</span></div></div>
         <div id="dashboard-actions" className={`topbar-actions ${mobileMenu ? 'open' : ''}`} aria-busy={refreshingAll}>
-          <div className={`heartbeat ${heartbeatAge > 180 ? 'heartbeat--warn' : ''}`}><i />{heartbeatAge > 180 ? '监控任务延迟' : '自动化运行中'}</div>
+          <div className={`heartbeat ${heartbeatAge > 180 ? 'heartbeat--warn' : ''}`}><i /><span className="shiny">{heartbeatAge > 180 ? '监控任务延迟' : '自动化运行中'}</span></div>
           <IconButton label={refreshingAll ? '正在强制刷新全部实例' : '强制刷新全部实例'} disabled={refreshingAll} onClick={() => void refreshAll()}>{refreshingAll ? <LoaderCircle className="spin" size={18} /> : <RefreshCw size={18} />}</IconButton>
           <ThemeMenu />
           <IconButton label="设置" onClick={openSettings}><Settings size={18} /></IconButton>
@@ -430,11 +443,11 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
       </header>
 
       <section className="overview-head"><div><p className="eyebrow">LIVE INFRASTRUCTURE</p><h1>资源控制台</h1><p className="muted">{new Date().toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' })}</p></div><div className="overview-time"><Clock3 size={17} /><span>上次任务</span><b>{status.system_last_run ? formatTime(status.system_last_run) : '尚未运行'}</b></div></section>
-      <section className="metric-strip">
-        <Metric icon={<Server />} label="实例总数" value={`${status.accounts.length}`} suffix="台" tone="blue" />
-        <Metric icon={<Activity />} label="运行中" value={`${running}`} suffix="台" tone="green" />
-        <Metric icon={<Gauge />} label="累计流量" value={used.toFixed(1)} suffix="GB" tone="cyan" />
-        <Metric icon={<AlertTriangle />} label="阈值告警" value={`${warning}`} suffix="项" tone="amber" />
+      <section className="metric-strip" ref={metricSpotlight.ref} onPointerMove={metricSpotlight.onPointerMove} onPointerLeave={metricSpotlight.onPointerLeave}>
+        <Metric icon={<Server />} label="实例总数" value={status.accounts.length} suffix="台" tone="blue" />
+        <Metric icon={<Activity />} label="运行中" value={running} suffix="台" tone="green" />
+        <Metric icon={<Gauge />} label="累计流量" value={used} decimals={1} suffix="GB" tone="cyan" />
+        <Metric icon={<AlertTriangle />} label="阈值告警" value={warning} suffix="项" tone="amber" />
       </section>
 
       <div className="section-heading"><div><p className="eyebrow">MANAGED INSTANCES</p><h2>实例与流量</h2></div><span>{status.accounts.length} 个配置</span></div>
@@ -442,10 +455,11 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
         <button className="empty-state" onClick={() => onSettings()}><Cloud /><h3>添加第一个云端实例</h3><p>进入设置完成 AccessKey 与实例信息配置</p><span>打开设置<ChevronRight size={16} /></span></button>
       ) : (
         <section className="account-grid">
-			          {status.accounts.map((account) => <AccountCard key={account.id} account={account} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} terminalEntry={terminalEnabled} onTerminal={() => setTerminalAccount(account)} />)}
+				          {status.accounts.map((account, index) => <AccountCard key={account.id} account={account} index={index} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} terminalEntry={terminalEnabled} onTerminal={() => setTerminalAccount(account)} />)}
         </section>
       )}
-      {configuringAccount && (
+      <Presence show={Boolean(configuringAccount)}>
+        {configuringAccount && (
         <InstanceSettingsModal
           account={configuringAccount}
 	          timezone={config.timezone}
@@ -458,36 +472,49 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
           }}
           notify={notify}
         />
-      )}
-			      {ipSelection && <PublicIPModal account={ipSelection.account} anchor={ipSelection.anchor} instanceID={config.accounts.find((item) => item.id === ipSelection.account.id)?.instance_id || ''} onClose={() => setIPSelection(null)} />}
-      {terminalAccount && (
+        )}
+      </Presence>
+      <Presence show={Boolean(ipSelection)}>
+        {ipSelection && <PublicIPModal account={ipSelection.account} anchor={ipSelection.anchor} instanceID={config.accounts.find((item) => item.id === ipSelection.account.id)?.instance_id || ''} onClose={() => setIPSelection(null)} />}
+      </Presence>
+      <Presence show={Boolean(terminalAccount)}>
+        {terminalAccount && (
         <Suspense fallback={null}>
           <TerminalModal account={terminalAccount} onClose={() => setTerminalAccount(null)} notify={notify} />
         </Suspense>
-      )}
+        )}
+      </Presence>
     </main>
   )
 }
 
-function AccountCard({ account, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS, terminalEntry, onTerminal }: { account: AccountSummary; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void; terminalEntry?: boolean; onTerminal?: () => void }) {
+function AccountCard({ account, index, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS, terminalEntry, onTerminal }: { account: AccountSummary; index: number; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void; terminalEntry?: boolean; onTerminal?: () => void }) {
   const statusTone = statusClass(account.instance_status)
   const osIcon = resolveOSIcon(account.os_detected, account.os_name)
   const currency = account.currency === 'USD' ? '$' : '¥'
   const hasBilling = account.monthly_cost !== undefined || account.balance !== undefined
   const effectiveKeepAlive = account.keep_alive != null ? account.keep_alive : keepAlive
+  const spotlight = useSpotlight<HTMLElement>()
+  const cardStyle = { '--i': index } as CSSProperties
+  const progress = Number.isFinite(account.percentage) ? Math.max(0, Math.min(100, account.percentage)) / 100 : 0
+  const progressStyle = {
+    '--p': progress,
+    '--clip-remainder': `${100 - progress * 100}%`,
+    clipPath: `inset(0 ${100 - progress * 100}% 0 0 round 99px)`,
+  } as CSSProperties
   return (
-    <article className={`glass-card account-card ${account.over_threshold ? 'account-card--alert' : ''}`}>
+    <article ref={spotlight.ref} onPointerMove={spotlight.onPointerMove} onPointerLeave={spotlight.onPointerLeave} style={cardStyle} className={`glass-card account-card ${account.over_threshold ? 'account-card--alert' : ''}`}>
 	      <header className="account-card__header">
         {osIcon ? <div className="status-icon" style={{ color: osIcon.color, background: osIcon.tint }} title={account.os_detected || account.os_name}><OSIconGlyph def={osIcon} /></div> : <div className={`status-icon ${statusTone}`}><Server size={20} /></div>}
 	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><i style={{ background: ddnsEntry.color || '#64748b' }} /><Waypoints size={13} />DDNS</button>}</div></div>
         <div className="account-card__side">
           <div className={`status-pill ${statusTone}`}><i />{statusLabel(account.instance_status)}</div>
-          {billingEnabled && <div className="account-billing" aria-label="账单与余额"><div><span>本月费用</span><b>{account.monthly_cost === undefined ? '待同步' : `${currency}${account.monthly_cost.toFixed(2)}`}</b></div><div><span>账户余额</span><b>{account.balance === undefined ? '待同步' : `${currency}${account.balance.toFixed(2)}`}</b></div><small className={account.billing_error ? 'billing-error' : ''}>{account.billing_error || (hasBilling ? '已同步' : '待同步')}</small></div>}
+          {billingEnabled && <div className="account-billing" aria-label="账单与余额"><div><span>本月费用</span><b><AnimatedNumber value={account.monthly_cost} decimals={2} prefix={currency} placeholder="待同步" /></b></div><div><span>账户余额</span><b><AnimatedNumber value={account.balance} decimals={2} prefix={currency} placeholder="待同步" /></b></div><small className={account.billing_error ? 'billing-error' : ''}>{account.billing_error || (hasBilling ? '已同步' : busy === 'refresh' ? <span className="shiny">同步中</span> : '待同步')}</small></div>}
         </div>
       </header>
-      <div className="traffic-value"><div><span>{sharedTraffic ? '本月 CDT 流量 · 账号共享' : '本月 CDT 流量'}</span><strong>{account.flow_used.toFixed(2)}</strong><small> / {account.flow_total.toFixed(0)} GB</small></div><button className="mini-icon" onClick={onHistory} aria-label="查看历史流量"><HistoryIcon size={17} /></button></div>
-      <div className="progress-track"><i style={{ width: `${Math.min(100, account.percentage)}%` }} className={account.over_threshold ? 'danger' : account.percentage >= account.threshold * .8 ? 'warning' : ''} /></div>
-      <div className="progress-meta"><span>{account.percentage.toFixed(2)}% 已使用</span><span>阈值 {account.threshold}%</span></div>
+      <div className="traffic-value"><div><span>{sharedTraffic ? '本月 CDT 流量 · 账号共享' : '本月 CDT 流量'}</span><strong><AnimatedNumber value={account.flow_used} decimals={2} /></strong><small> / {account.flow_total.toFixed(0)} GB</small></div><button className="mini-icon" onClick={onHistory} aria-label="查看历史流量"><HistoryIcon size={17} /></button></div>
+      <div className="progress-track"><i style={progressStyle} className={account.over_threshold ? 'danger' : account.percentage >= account.threshold * .8 ? 'warning' : ''} /></div>
+      <div className="progress-meta"><span><AnimatedNumber value={account.percentage} decimals={2} suffix="%"/> 已使用</span><span>阈值 {account.threshold}%</span></div>
       <footer className="account-card__footer">
         <span className={account.stale ? 'stale' : ''}><Clock3 size={14} />{account.last_updated ? formatTime(account.last_updated) : '等待首次同步'}</span>
         <div className="control-group">
@@ -742,7 +769,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
       <section className="settings-panel">
         <header><div><p className="eyebrow">SYSTEM PREFERENCES</p><h2>控制台设置</h2></div><IconButton label="关闭" onClick={onClose}><X /></IconButton></header>
         <nav className="settings-tabs">{tabs.map(([value, icon, label]) => <button key={value} className={tab === value ? 'active' : ''} onClick={() => setTab(value)}>{icon}{label}</button>)}</nav>
-        <div className="settings-content">
+        <div className="settings-content" key={tab} data-motion-tab>
           {tab === 'general' && <GeneralSettings config={config} onChange={setConfig} />}
           {tab === 'accounts' && <AccountSettings config={config} onChange={setConfig} />}
           {tab === 'notify' && <NotificationSettings config={config} onChange={setConfig} notify={notify} />}
@@ -1027,7 +1054,9 @@ function NotificationSettings({ config, onChange, notify }: { config: Config; on
       <button className="button button--secondary" disabled={testing} onClick={() => void test()}>{testing ? <LoaderCircle className="spin" /> : <Bell />}发送测试</button>
       <button className="button button--secondary" disabled={testingDaily} onClick={() => void testDailyReport()}>{testingDaily ? <LoaderCircle className="spin" /> : <FileText />}发送日报测试</button>
     </div>
-    {modal && <WebhookTemplateModal name={modal.name} provider={modal.provider} form={form} onChange={setForm} onClose={() => setModal(null)} onApply={applyTemplate} />}
+    <Presence show={Boolean(modal)}>
+      {modal && <WebhookTemplateModal name={modal.name} provider={modal.provider} form={form} onChange={setForm} onClose={() => setModal(null)} onApply={applyTemplate} />}
+    </Presence>
   </div>
 }
 
@@ -1094,7 +1123,7 @@ function LogSettings({ notify }: { notify: (message: string, tone?: Toast['tone'
   }, [notify, tab])
   useEffect(() => { void load() }, [load])
   const clear = async () => { try { await api(`/api/v1/logs?tab=${tab}`, { method: 'DELETE', body: '{}' }); setLogs([]); await load(); notify('日志已清空', 'success') } catch (cause) { notify(cause instanceof Error ? cause.message : '日志清理失败', 'error') } }
-  return <div className="settings-section"><div className="section-title-row"><SectionTitle icon={<FileClock />} title="运行日志" subtitle="EVENT STREAM" /><div className="log-actions"><Segmented value={tab} options={[['action', '动作'], ['heartbeat', '心跳']]} onChange={(value) => setTab(value as typeof tab)} /><IconButton label="清空" tone="danger" onClick={() => void clear()}><Trash2 /></IconButton></div></div><div className="log-list">{logs.length === 0 && <div className="subtle-empty"><FileClock />暂无日志</div>}{logs.map((log) => <div className="log-row" key={log.id}><i className={`log-dot log-dot--${log.type}`} /><div><p>{log.message}</p><span>{formatDate(log.created_at)} · {log.type.toUpperCase()}</span></div></div>)}</div></div>
+  return <div className="settings-section"><div className="section-title-row"><SectionTitle icon={<FileClock />} title="运行日志" subtitle="EVENT STREAM" /><div className="log-actions"><Segmented value={tab} options={[['action', '动作'], ['heartbeat', '心跳']]} onChange={(value) => setTab(value as typeof tab)} /><IconButton label="清空" tone="danger" onClick={() => void clear()}><Trash2 /></IconButton></div></div><div className="log-list">{logs.length === 0 && <div className="subtle-empty"><FileClock />暂无日志</div>}{logs.map((log, index) => <div className={`log-row ${index < 12 ? 'log-row--stagger' : ''}`} key={log.id} style={{ '--i': Math.min(index, 11) } as CSSProperties}><i className={`log-dot log-dot--${log.type}`} /><div><p>{log.message}</p><span>{formatDate(log.created_at)} · {log.type.toUpperCase()}</span></div></div>)}</div></div>
 }
 
 function AdminSettingsPanel({ onClose, notify }: { onClose: () => void; notify: (message: string, tone?: Toast['tone']) => void }) {
@@ -1202,13 +1231,13 @@ function HistoryModal({ account, onClose }: { account: AccountSummary; onClose: 
 
 function BrandMark() { return <span className="brand-mark"><Cloud size={21} /></span> }
 function StepDots({ current }: { current: number }) { return <div className="step-dots">{[0, 1, 2].map((step) => <i className={step <= current ? 'active' : ''} key={step} />)}</div> }
-function Metric({ icon, label, value, suffix, tone = 'neutral' }: { icon: React.ReactNode; label: string; value: string; suffix: string; tone?: string }) { return <article className={`metric metric--${tone}`}><span className="metric-icon">{icon}</span><div><label>{label}</label><strong>{value}<small>{suffix}</small></strong></div></article> }
+function Metric({ icon, label, value, decimals = 0, suffix, tone = 'neutral' }: { icon: React.ReactNode; label: string; value: number; decimals?: number; suffix: string; tone?: string }) { return <article className={`metric metric--${tone}`}><span className="metric-icon">{icon}</span><div><label>{label}</label><strong><AnimatedNumber value={value} decimals={decimals} /><small>{suffix}</small></strong></div></article> }
 function SectionTitle({ icon, title, subtitle }: { icon: React.ReactNode; title: string; subtitle: string }) { return <div className="section-title"><span>{icon}</span><div><p>{subtitle}</p><h3>{title}</h3></div></div> }
 
 
 function PasswordField({ label, value, visible, onVisible, onChange, autoComplete }: { label: string; value: string; visible: boolean; onVisible: () => void; onChange: (value: string) => void; autoComplete: string }) { return <Field label={label}><LockKeyhole size={17} /><input type={visible ? 'text' : 'password'} value={value} onChange={(event) => onChange(event.target.value)} autoComplete={autoComplete} /><button type="button" className="input-action" onClick={onVisible} aria-label={visible ? '隐藏密码' : '显示密码'}>{visible ? <EyeOff /> : <Eye />}</button></Field> }
 function IconButton({ label, title, children, onClick, disabled, tone = 'default', className = '', ariaExpanded, ariaControls }: { label: string; title?: string; children: React.ReactNode; onClick: () => void; disabled?: boolean; tone?: string; className?: string; ariaExpanded?: boolean; ariaControls?: string }) { return <button className={`icon-button icon-button--${tone} ${className}`} aria-label={label} aria-expanded={ariaExpanded} aria-controls={ariaControls} title={title || label} onClick={onClick} disabled={disabled}>{children}</button> }
-function ToastStack({ items }: { items: Toast[] }) { return <div className="toast-stack" aria-live="polite">{items.map((toast) => <div className={`toast toast--${toast.tone}`} key={toast.id}>{toast.tone === 'success' ? <Check /> : toast.tone === 'error' ? <AlertTriangle /> : <Activity />}{toast.message}</div>)}</div> }
+function ToastStack({ items, onDismiss }: { items: Toast[]; onDismiss: (id: number) => void }) { return <div className="toast-stack" aria-live="polite">{items.map((toast) => <Presence key={toast.id} show={!toast.leaving} duration={180} onExited={() => onDismiss(toast.id)}><div className={`toast toast--${toast.tone}`} key={toast.id}>{toast.tone === 'success' ? <Check /> : toast.tone === 'error' ? <AlertTriangle /> : <Activity />}{toast.message}</div></Presence>)}</div> }
 
 function statusClass(status: string) { if (status === 'Running') return 'positive'; if (status === 'Stopped') return 'negative'; if (status === 'Starting' || status === 'Stopping' || status === 'Pending') return 'warning'; return 'neutral' }
 function statusLabel(status: string) { return ({ Running: '运行中', Stopped: '已停止', Starting: '启动中', Stopping: '停止中', Pending: '等待中', Unknown: '未知' } as Record<string, string>)[status] || status }

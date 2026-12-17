@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Check, Copy, KeyRound, LoaderCircle, Pencil, Plug, ShieldAlert, SquareTerminal, X } from 'lucide-react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -7,6 +7,7 @@ import { APIError } from './api'
 import { Field, Segmented } from './controls'
 import { fetchTerminalWindowVerified, terminalApi, TerminalVerifyForm } from './TerminalShared'
 import type { AccountSummary } from './types'
+import { usePresenceLeaving } from './motion/Presence'
 import './extensions.css'
 
 type Notify = (message: string, tone?: 'success' | 'error' | 'info') => void
@@ -43,6 +44,9 @@ export default function TerminalModal({ account, onClose, notify }: {
   onClose: () => void
   notify: Notify
 }) {
+  const isLeaving = usePresenceLeaving()
+  const modalLeavingRef = useRef(isLeaving)
+  modalLeavingRef.current = isLeaving
   const [phase, setPhase] = useState<Phase>('loading')
   const [profileInfo, setProfileInfo] = useState<ProfileResponse | null>(null)
   const [host, setHost] = useState('')
@@ -87,7 +91,7 @@ export default function TerminalModal({ account, onClose, notify }: {
   // The re-auth window lives on the server (Plan 06): ask for it first so
   // a reload lands directly on the connect flow when a window is open.
   useEffect(() => {
-    if (phase !== 'loading') return
+    if (phase !== 'loading' || modalLeavingRef.current) return
     let cancelled = false
     void (async () => {
       const verified = await fetchTerminalWindowVerified()
@@ -298,6 +302,9 @@ export default function TerminalModal({ account, onClose, notify }: {
 }
 
 function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; target: string; notify: Notify; onClosed: (message: string) => void }) {
+  const isLeaving = usePresenceLeaving()
+  const leavingRef = useRef(isLeaving)
+  leavingRef.current = isLeaving
   const hostRef = useRef<HTMLDivElement>(null)
   const closedRef = useRef(false)
   const [status, setStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting')
@@ -312,6 +319,10 @@ function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; ta
   const termRef = useRef<Terminal | null>(null)
   const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle')
   const copyTimer = useRef<number | undefined>(undefined)
+
+  useLayoutEffect(() => {
+    if (isLeaving && termRef.current) termRef.current.options.disableStdin = true
+  }, [isLeaving])
 
   // Copy the current selection, or the visible screen when nothing is
   // selected — touch devices have no usable native selection flow here.
@@ -350,7 +361,7 @@ function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; ta
 
   useEffect(() => {
     const host = hostRef.current
-    if (!host || !ticket) return
+      if (!host || !ticket || leavingRef.current) return
     closedRef.current = false
     const startTerminal = () => {
       const narrowScreen = window.matchMedia('(max-width: 640px)')
@@ -431,17 +442,18 @@ function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; ta
       ws.onerror = () => fail('连接出现异常')
 
       const dataSub = term.onData((data) => {
-        if (ws.readyState === WebSocket.OPEN) ws.send(new TextEncoder().encode(data))
+        if (!leavingRef.current && ws.readyState === WebSocket.OPEN) ws.send(new TextEncoder().encode(data))
       })
       const resizeSub = term.onResize(({ cols, rows }) => {
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols, rows }))
+        if (!leavingRef.current && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols, rows }))
       })
       const refit = () => {
+        if (leavingRef.current || closedRef.current) return
         term.options.fontSize = narrowScreen.matches ? 12.5 : 13
         fit.fit()
       }
       void document.fonts?.ready.then(() => {
-        if (cancelled) return
+        if (cancelled || leavingRef.current) return
         if (waitingForFont) term.options.fontFamily = fontFamily
         refit()
         term.refresh(0, term.rows - 1)
@@ -471,7 +483,7 @@ function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; ta
     const fontReady = document.fonts?.load('13px "Maple Mono"').catch(() => deadline) ?? deadline
     void Promise.race([fontReady, deadline]).then(() => {
       window.clearTimeout(fontTimeout)
-      if (!cancelled) dispose = startTerminal()
+      if (!cancelled && !leavingRef.current) dispose = startTerminal()
     })
     return () => {
       cancelled = true

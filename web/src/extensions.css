@@ -1218,6 +1218,33 @@
 .terminal-profile-row__fp { word-break: break-all; }
 .terminal-profile-row__actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
+/* Keep the extension surfaces in step with the main console's interaction timing. */
+.ext-record,
+.ext-priority-item,
+.terminal-profile-row {
+  transition: background-color var(--duration-micro) ease, border-color var(--duration-micro) ease, box-shadow var(--duration-micro) ease, transform var(--duration-micro) var(--ease-out);
+}
+
+.ext-record:hover,
+.ext-priority-item:hover,
+.terminal-profile-row:hover {
+  border-color: var(--line-strong);
+  box-shadow: inset 0 0 0 1px var(--line-strong), 0 8px 18px -16px rgba(0,0,0,.28);
+}
+
+.ext-badge,
+.ext-subtabs button {
+  transition: color var(--duration-micro) ease, background-color var(--duration-micro) ease, box-shadow var(--duration-micro) ease;
+}
+
+.ext-record__actions button,
+.ext-priority-item__ops button,
+.terminal-profile-row__actions button,
+.ext-actions .button,
+.ext-config-card__btns .button {
+  transition: transform var(--duration-micro) var(--ease-out), color var(--duration-micro) ease, background-color var(--duration-micro) ease, box-shadow var(--duration-micro) ease;
+}
+
 @media (max-width: 640px) {
   .terminal-modal.webhook-template-modal:not(.terminal-modal--live) { max-height: calc(100dvh - 24px); }
   .terminal-screen { font-size: 12.5px; }

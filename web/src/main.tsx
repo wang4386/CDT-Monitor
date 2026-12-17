@@ -4,6 +4,7 @@ import App from './App'
 import ErrorBoundary from './ErrorBoundary'
 import { ThemeProvider } from './theme'
 import './styles.css'
+import './motion/motion.css'
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
