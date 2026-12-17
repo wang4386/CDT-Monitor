@@ -30,13 +30,13 @@
   background: var(--surface-raised);
   box-shadow: 0 4px 12px -8px rgba(0,0,0,.4), inset 0 0 0 1px var(--inner-line);
   opacity: 0;
-  transition: left var(--duration-base) var(--ease-emphasis), width var(--duration-base) var(--ease-emphasis), opacity var(--duration-fast) ease;
+  transition: left var(--duration-base) var(--ease-emphasis), width var(--duration-base) var(--ease-emphasis);
   pointer-events: none;
 }
 
 .segmented__thumb.is-ready { opacity: 1; }
 .segmented button { position: relative; z-index: 1; background: transparent; }
-.segmented button.active { background: transparent; box-shadow: none; }
+.segmented:has(.segmented__thumb.is-ready) button.active { background: transparent; box-shadow: none; }
 
 .metric-strip::before,
 .account-card::before {
@@ -82,10 +82,10 @@
   to { background-position: -140% 50%; }
 }
 
-.settings-content[data-motion-tab] { animation: tab-in 220ms var(--ease-out) both; }
+.settings-content[data-motion-tab] { animation: tab-in 180ms var(--ease-out) both; }
 
 @keyframes tab-in {
-  from { opacity: 0; transform: translateY(6px); }
+  from { opacity: .35; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
 }
 
@@ -168,4 +168,8 @@
     animation: none !important;
   }
   .segmented__thumb { transition-duration: .001ms !important; }
+}
+
+@media (max-width: 640px) {
+  .select-chevron, .time-picker__chevron { display: none; }
 }

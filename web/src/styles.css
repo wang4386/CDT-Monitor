@@ -155,11 +155,11 @@
 
 * { box-sizing: border-box; }
 html { min-width: 320px; min-height: 100%; background: var(--bg); scrollbar-gutter: stable; }
-body { margin: 0; min-width: 320px; min-height: 100vh; overflow-x: hidden; background: var(--bg); }
+body { margin: 0; min-width: 320px; min-height: 100vh; overflow-x: hidden; background-color: var(--bg); background-image: radial-gradient(ellipse at 50% 0, var(--auth-glow), transparent 62%), repeating-linear-gradient(0deg, var(--auth-grid) 0 1px, transparent 1px 32px), repeating-linear-gradient(90deg, var(--auth-grid) 0 1px, transparent 1px 32px); background-attachment: fixed; }
 ::selection { color: var(--selection-ink); background: var(--selection-bg); }
 button, input, select, textarea { font: inherit; }
 button { color: inherit; }
-button, [role="button"] { -webkit-tap-highlight-color: transparent; }
+* { -webkit-tap-highlight-color: transparent; }
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
 button:disabled { cursor: not-allowed; opacity: .45; }
 
@@ -290,7 +290,7 @@ h3 { letter-spacing: 0; }
 .toggle-row svg { width: 17px; height: 17px; }
 .toggle-row b { font-size: 13px; }
 .toggle-row input { position: absolute; opacity: 0; pointer-events: none; }
-.toggle { width: 45px; height: 27px; padding: 3px; border-radius: 99px; background: #bec3ca; box-shadow: inset 0 2px 4px rgba(0,0,0,.12); transition: background var(--duration-base) ease; }
+.toggle { flex: 0 0 auto; width: 45px; height: 27px; padding: 3px; border-radius: 99px; background: #bec3ca; box-shadow: inset 0 2px 4px rgba(0,0,0,.12); transition: background var(--duration-base) ease; }
 .toggle em { display: block; width: 21px; height: 21px; border-radius: 50%; background: var(--surface-raised); box-shadow: 0 2px 6px rgba(0,0,0,.2); transition: transform var(--duration-base) var(--ease-emphasis); }
 .toggle-row input:checked + .toggle { background: var(--ink); }
 .toggle-row input:checked + .toggle em { transform: translateX(18px); }
@@ -433,7 +433,9 @@ h3 { letter-spacing: 0; }
 .schedule-orchestrator__title p { margin: 3px 0 0; color: var(--muted); font-size: 10px; line-height: 1.4; }
 .schedule-enabled { position: relative; min-height: 34px; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 11px; font-weight: 750; cursor: pointer; }
 .schedule-enabled input { position: absolute; width: 1px; height: 1px; opacity: 0; }
-.schedule-enabled i { width: 38px; height: 23px; padding: 3px; border-radius: 99px; background: var(--toggle-track); transition: background var(--duration-fast) ease; }
+.schedule-enabled { flex: 0 0 auto; }
+.schedule-enabled > span { white-space: nowrap; }
+.schedule-enabled i { flex: 0 0 auto; width: 38px; height: 23px; padding: 3px; border-radius: 99px; background: var(--toggle-track); transition: background var(--duration-fast) ease; }
 .schedule-enabled em { display: block; width: 17px; height: 17px; border-radius: 50%; background: var(--toggle-thumb); box-shadow: 0 1px 4px rgba(0,0,0,.2); transition: transform var(--duration-base) var(--ease-out); }
 .schedule-enabled input:checked + i { background: var(--blue); }
 .schedule-enabled input:checked + i em { transform: translateX(15px); }
@@ -456,6 +458,8 @@ h3 { letter-spacing: 0; }
 .cron-select, .cron-schedule-fields, .cron-editor__row > .time-picker { min-width: 0; }
 .cron-editor__row > .cron-select { width: min(100%, 240px); justify-self: start; }
 .cron-select .select-trigger { min-height: 44px; border-radius: 12px; font-size: 12px; }
+.cron-editor__row .select-trigger__label { text-align: center; }
+.cron-editor__row .time-picker__trigger { justify-content: center; }
 .cron-schedule-fields { display: contents; }
 .cron-schedule-fields > .time-picker:only-child { grid-column: 2 / 4; }
 .cron-schedule-fields > .time-picker { width: min(100%, 300px); justify-self: start; }
@@ -567,6 +571,7 @@ h3 { letter-spacing: 0; }
 .instance-settings-modal > header { display: flex; align-items: center; justify-content: space-between; padding: 24px 28px 16px; gap: 16px; }
 .instance-settings-modal > header > div { min-width: 0; flex: 1; }
 .instance-settings-modal > header h2 { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.instance-settings-modal__body > .field, .instance-settings-modal__body > div > .field { margin-top: 6px; }
 .instance-settings-modal__body { padding: 4px 28px 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
 .instance-settings-modal > footer { display: flex; justify-content: flex-end; gap: 12px; padding: 16px 28px 24px; border-top: 1px solid var(--line); }
 .modal-layer--public-ip { display: block; padding: 0; }
