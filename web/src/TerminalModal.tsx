@@ -368,7 +368,7 @@ function TerminalView({ ticket, target, notify, onClosed }: { ticket: string; ta
       const term = new Terminal({
         fontFamily: '"Maple Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
         fontSize: narrowScreen.matches ? 12.5 : 13,
-        lineHeight: 1.3,
+        lineHeight: 1.15,
         letterSpacing: 0,
         cursorBlink: true,
         cursorStyle: 'block',

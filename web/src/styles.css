@@ -994,3 +994,6 @@ h3 { letter-spacing: 0; }
   .cron-param-grid .time-picker__trigger { padding: 0 10px; gap: 6px; }
   .cron-chip { font-size: 9px; letter-spacing: 0; padding: 0 6px; }
 }
+.cron-weekday-strip, .cron-monthday-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.cron-weekday-strip button, .cron-monthday-grid button { min-width: 0; padding: 0 2px; }
+.cron-day-panel { min-width: 0; overflow: hidden; }

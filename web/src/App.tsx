@@ -979,7 +979,7 @@ function CronScheduleEditor({ label, value, timezone, defaultCron, tone, onChang
     {mode === 'daily' && <div className="cron-param cron-param--time"><span><Clock3 size={16} aria-hidden="true" />执行时间</span><TimePicker label={`${label}时间`} value={time} onChange={updateTime} /></div>}
     {(mode === 'weekly' || mode === 'monthly') && <>
       <div className="cron-param-grid">
-        <button type="button" className={`cron-day-trigger${dayOpen ? ' is-open' : ''}`} aria-expanded={dayOpen} onClick={() => setDayOpen((open) => !open)}><CalendarDays size={16} aria-hidden="true" /><span>{mode === 'monthly' ? `每月 ${day} 日` : weekdayOptions.find((option) => option.value === weekday)?.label}</span><ChevronDown size={16} aria-hidden="true" /></button>
+        <button type="button" className={`cron-day-trigger${dayOpen ? ' is-open' : ''}`} aria-expanded={dayOpen} onClick={() => setDayOpen((open) => !open)}><CalendarDays size={16} aria-hidden="true" /><span>{mode === 'monthly' ? `每月${day}日` : weekdayOptions.find((option) => option.value === weekday)?.label}</span><ChevronDown size={16} aria-hidden="true" /></button>
         <TimePicker label={`${label}时间`} value={time} onChange={updateTime} />
       </div>
       {dayOpen && (mode === 'weekly'
