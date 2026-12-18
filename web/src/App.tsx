@@ -2,7 +2,7 @@ import { Children, cloneElement, isValidElement, lazy, Suspense, useCallback, us
 import type { CSSProperties, ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import {
-	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, Blocks, CalendarClock, Check, ChevronDown, ChevronRight, CircleDollarSign,
+	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, Blocks, CalendarClock, CalendarDays, Check, ChevronDown, ChevronRight, CircleDollarSign,
 	  Clock3, Cloud, Copy, Database, ExternalLink, Eye, EyeOff, FileClock, FileText, Fingerprint, Gauge,
 	  Globe2, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin, Waypoints,
   Mail, Menu, Play, Plus, Power, RefreshCw, Save, Search, Server, Settings, ShieldCheck, SquareTerminal,
@@ -888,18 +888,25 @@ function ScheduleOrchestrator({ enabled, mode, startTime, stopTime, startCron, s
   return <section className="schedule-orchestrator" aria-label="定时任务编排">
     <header className="schedule-orchestrator__head"><div className="schedule-orchestrator__title"><span><CalendarClock size={17} /></span><div><h3>定时任务编排</h3><p>{mode === 'simple' ? '按每日时间开机与关机' : '按 Cron 表达式执行开机与关机'}</p></div></div><label className="schedule-enabled"><span>启用</span><input type="checkbox" checked={enabled} onChange={(event) => onChange({ schedule_enabled: event.target.checked })} /><i><em /></i></label></header>
     <div className="schedule-orchestrator__mode" role="group" aria-label="定时任务模式" data-mode={mode}><span className="schedule-orchestrator__thumb" aria-hidden="true" /><button type="button" aria-pressed={mode === 'simple'} onClick={() => onChange({ schedule_mode: 'simple' })}>简单</button><button type="button" aria-pressed={mode === 'advanced'} onClick={() => onChange({ schedule_mode: 'advanced' })}>进阶</button></div>
-    {enabled && (mode === 'simple' ? <div className="schedule-time-grid"><TimePicker label="开机时间" value={startTime} onChange={(value) => onChange({ start_time: value })} /><TimePicker label="关机时间" value={stopTime} onChange={(value) => onChange({ stop_time: value })} /></div> : <div className="cron-schedules"><CronScheduleEditor label="定时开机" value={startCron} timezone={timezone} defaultCron="0 0 1 * *" onChange={(value) => onChange({ start_cron: value })} /><CronScheduleEditor label="定时关机" value={stopCron} timezone={timezone} defaultCron="0 0 15 * *" onChange={(value) => onChange({ stop_cron: value })} /></div>)}
+    {enabled && (mode === 'simple' ? <div className="schedule-time-grid"><TimePicker label="开机时间" value={startTime} onChange={(value) => onChange({ start_time: value })} /><TimePicker label="关机时间" value={stopTime} onChange={(value) => onChange({ stop_time: value })} /></div> : <div className="cron-schedules"><CronScheduleEditor tone="start" label="定时开机" value={startCron} timezone={timezone} defaultCron="0 0 1 * *" onChange={(value) => onChange({ start_cron: value })} /><CronScheduleEditor tone="stop" label="定时关机" value={stopCron} timezone={timezone} defaultCron="0 0 15 * *" onChange={(value) => onChange({ stop_cron: value })} /></div>)}
   </section>
 }
 
-function CronScheduleEditor({ label, value, timezone, defaultCron, onChange }: { label: string; value: string; timezone: string; defaultCron: string; onChange: (value: string) => void }) {
-  const selectId = useId()
-  const daySelectId = useId()
+function CronScheduleEditor({ label, value, timezone, defaultCron, tone, onChange }: { label: string; value: string; timezone: string; defaultCron: string; tone: 'start' | 'stop'; onChange: (value: string) => void }) {
+  const [dayOpen, setDayOpen] = useState(false)
   const [preview, setPreview] = useState<string[]>([])
+  const [previewOpen, setPreviewOpen] = useState(false)
   const [previewError, setPreviewError] = useState('')
   const [previewBusy, setPreviewBusy] = useState(false)
   const [mode, setMode] = useState<'off' | 'daily' | 'weekly' | 'monthly' | 'custom'>(() => cronMode(value))
-  useEffect(() => setMode(cronMode(value)), [value])
+  const dayPanelRef = useRef<HTMLDivElement>(null)
+  const previewSeqRef = useRef(0)
+  const previewAbortRef = useRef<AbortController | null>(null)
+  useEffect(() => { setMode(cronMode(value)); setDayOpen(false) }, [value])
+  // 内联展开后滚入视野，避免底部编辑器被吸底保存栏裁切
+  useEffect(() => {
+    if (dayOpen) dayPanelRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [dayOpen])
   const parts = (value || defaultCron).trim().split(/\s+/)
   const minute = /^\d+$/.test(parts[0] || '') ? Number(parts[0]) : 0
   const hour = /^\d+$/.test(parts[1] || '') ? Number(parts[1]) : 0
@@ -922,38 +929,102 @@ function CronScheduleEditor({ label, value, timezone, defaultCron, onChange }: {
     value,
     label: value === '0' ? '周日' : `周${['一', '二', '三', '四', '五', '六'][Number(value) - 1]}`,
   }))
-  const previewPlan = async () => {
+  const customFields = value.trim() ? value.trim().split(/\s+/) : []
+  const customValid = customFields.length === 5 && customFields.every((field) => /^[\d*][\d*/,-]*$/.test(field))
+  const fetchPreview = async (expression: string) => {
+    // 取消上一次请求并用序列号兜底，避免慢请求覆盖新结果
+    previewAbortRef.current?.abort()
+    const controller = new AbortController()
+    previewAbortRef.current = controller
+    const seq = ++previewSeqRef.current
+    setPreviewBusy(true)
+    try {
+      const result = await api<{ occurrences: string[] }>('/api/v1/schedules/preview', { method: 'POST', body: JSON.stringify({ expression, timezone, count: 3 }), signal: controller.signal })
+      if (seq !== previewSeqRef.current) return
+      setPreview(result.occurrences)
+      setPreviewError('')
+    } catch (error) {
+      if (seq !== previewSeqRef.current || (error instanceof Error && error.name === 'AbortError')) return
+      // 保留上次有效预览（降透明度展示），避免手写中途非法时面板跳动
+      setPreviewError(error instanceof Error ? error.message : '表达式无法预览')
+    } finally {
+      if (seq === previewSeqRef.current) setPreviewBusy(false)
+    }
+  }
+  const togglePreview = async () => {
+    if (previewOpen) { setPreviewOpen(false); return }
+    setPreviewOpen(true)
     if (!value.trim()) {
-      setPreview([])
       setPreviewError('先选择或输入一个表达式')
       return
     }
-    setPreviewBusy(true)
-    setPreviewError('')
-    try {
-      const result = await api<{ occurrences: string[] }>('/api/v1/schedules/preview', { method: 'POST', body: JSON.stringify({ expression: value, timezone, count: 5 }) })
-      setPreview(result.occurrences.map((item) => formatScheduleTime(item, timezone)))
-    } catch (error) {
-      setPreview([])
-      setPreviewError(error instanceof Error ? error.message : '表达式无法预览')
-    } finally {
-      setPreviewBusy(false)
-    }
+    await fetchPreview(value)
   }
+  // 预览展开时表达式变化（切周期/改时间/手写）实时刷新预期结果
+  useEffect(() => {
+    if (!previewOpen || !value.trim()) return
+    const timer = setTimeout(() => { void fetchPreview(value) }, 300)
+    return () => clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value, previewOpen])
   return <div className="cron-editor">
-    <div className="cron-editor__head"><div><label>{label}</label><span>五字段：分 时 日 月 周</span></div><button type="button" className="button button--secondary button--small cron-preview-button" disabled={previewBusy || !value} onClick={() => void previewPlan()}>{previewBusy ? <LoaderCircle className="spin" /> : <CalendarClock />}预览</button></div>
-    <div className="cron-editor__row">
-      <div className="cron-select"><ElegantSelect id={selectId} value={mode} options={[{ value: 'off', label: '不启用' }, { value: 'daily', label: '每天' }, { value: 'weekly', label: '每周' }, { value: 'monthly', label: '每月' }, { value: 'custom', label: '自定义' }]} onChange={(next) => updateMode(next as typeof mode)} searchable={false} searchPlaceholder="" /></div>
-      {mode === 'custom' ? <input className="cron-expression" aria-label={`${label}表达式`} value={value} placeholder="0 0 1 * *" onChange={(event) => onChange(event.target.value)} /> : mode !== 'off' ? <div className="cron-schedule-fields">
-        <TimePicker label={`${label}时间`} value={time} onChange={updateTime} />
-        {mode === 'monthly' && <div className="cron-select cron-select--day"><ElegantSelect id={daySelectId} value={day} options={Array.from({ length: 31 }, (_, index) => ({ value: String(index + 1), label: `${index + 1}日` }))} onChange={updateDay} searchable={false} searchPlaceholder="" /></div>}
-        {mode === 'weekly' && <div className="cron-select cron-select--day"><ElegantSelect id={daySelectId} value={weekday} options={weekdayOptions} onChange={updateWeekday} searchable={false} searchPlaceholder="" /></div>}
-      </div> : <span className="cron-disabled">未启用</span>}
+    <div className="cron-editor__head">
+      <i className={`cron-editor__dot cron-editor__dot--${tone}${mode === 'off' ? ' is-off' : ''}`} aria-hidden="true" />
+      <label>{label}</label>
+      {value && mode !== 'custom' && <code className="cron-chip">{value}</code>}
+      {mode === 'off' ? <span className="cron-off-label">未开启</span> : <button type="button" className={`button button--small cron-preview-button${previewOpen ? ' is-open' : ''}`} disabled={previewBusy || !value} aria-expanded={previewOpen} onClick={() => void togglePreview()}>{previewBusy ? <LoaderCircle className="spin" /> : <CalendarClock />}{previewOpen ? '收起' : '预览'}</button>}
     </div>
-    {value && <code className="cron-expression-preview">{value}</code>}
-    {previewError && <p className="cron-feedback cron-feedback--error"><AlertTriangle size={14} />{previewError}</p>}
-    {preview.length > 0 && <div className="cron-preview"><span>未来 5 次 · {timezone}</span>{preview.map((item) => <time key={item}>{item}</time>)}</div>}
+    <Segmented value={mode} options={[['off', '关闭'], ['daily', '每天'], ['weekly', '每周'], ['monthly', '每月'], ['custom', '自定']]} onChange={(next) => updateMode(next as typeof mode)} />
+    {mode === 'daily' && <div className="cron-param cron-param--time"><span><Clock3 size={16} aria-hidden="true" />执行时间</span><TimePicker label={`${label}时间`} value={time} onChange={updateTime} /></div>}
+    {(mode === 'weekly' || mode === 'monthly') && <>
+      <div className="cron-param-grid">
+        <button type="button" className={`cron-day-trigger${dayOpen ? ' is-open' : ''}`} aria-expanded={dayOpen} onClick={() => setDayOpen((open) => !open)}><CalendarDays size={16} aria-hidden="true" /><span>{mode === 'monthly' ? `每月 ${day} 日` : weekdayOptions.find((option) => option.value === weekday)?.label}</span><ChevronDown size={16} aria-hidden="true" /></button>
+        <TimePicker label={`${label}时间`} value={time} onChange={updateTime} />
+      </div>
+      {dayOpen && (mode === 'weekly'
+        ? <div className="cron-day-panel" ref={dayPanelRef}><span>选择每周执行日</span><div className="cron-weekday-strip">{weekdayOptions.map((option) => <button type="button" key={option.value} className={weekday === option.value ? 'active' : ''} aria-pressed={weekday === option.value} onClick={() => { updateWeekday(option.value); setDayOpen(false) }}>{option.label.replace('周', '')}</button>)}</div></div>
+        : <div className="cron-day-panel" ref={dayPanelRef}><span>选择每月执行日期</span><div className="cron-monthday-grid">{Array.from({ length: 31 }, (_, index) => String(index + 1)).map((value) => <button type="button" key={value} className={day === value ? 'active' : ''} aria-pressed={day === value} onClick={() => { updateDay(value); setDayOpen(false) }}>{value}</button>)}</div></div>)}
+    </>}
+    {mode === 'custom' && <div className="cron-custom">
+      <input className="cron-expression" aria-label={`${label}表达式`} value={value} placeholder="0 0 1 * *" onChange={(event) => onChange(event.target.value)} />
+      <div className="cron-custom__meta">
+        <span className="cron-field-chips">{['分', '时', '日', '月', '周'].map((field) => <i key={field}>{field}</i>)}</span>
+        <span className={customValid ? 'cron-valid' : 'cron-invalid'}>{customValid ? '5 字段有效' : '需 5 个字段'}</span>
+      </div>
+    </div>}
+    {previewOpen && <div className="cron-preview-panel">
+      {preview.length > 0 && <>
+        <div className="cron-preview-panel__head"><span>预计接下来 3 次执行</span><code>{value}</code></div>
+        <div className={`cron-preview-chips${previewError || previewBusy ? ' is-stale' : ''}`}>{preview.map((item, index) => <time key={item}>{formatOccurrence(item, timezone, mode, index)}</time>)}</div>
+      </>}
+      {previewError
+        ? <p className="cron-feedback cron-feedback--error"><AlertTriangle size={14} />{previewError}</p>
+        : preview.length === 0 && <p className="cron-feedback">正在计算…</p>}
+    </div>}
   </div>
+}
+
+function formatOccurrence(value: string, timezone: string, mode: string, index: number) {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', weekday: 'short' }).formatToParts(date)
+  const get = (type: string) => parts.find((part) => part.type === type)?.value || ''
+  const clock = `${get('hour')}:${get('minute')}`
+  const todayParts = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date())
+  const tget = (type: string) => Number(todayParts.find((part) => part.type === type)?.value || 0)
+  const diffDays = Math.round((Date.UTC(Number(get('year')), Number(get('month')) - 1, Number(get('day'))) - Date.UTC(tget('year'), tget('month') - 1, tget('day'))) / 86400000)
+  const weekdayLabel = { Mon: '周一', Tue: '周二', Wed: '周三', Thu: '周四', Fri: '周五', Sat: '周六', Sun: '周日' }[get('weekday')] || ''
+  if (mode === 'weekly') {
+    const prefix = diffDays < 7 ? '下' : diffDays < 14 ? '下下' : `${Math.round(diffDays / 7)}周后 `
+    return `${prefix}${weekdayLabel} ${clock}`
+  }
+  if (mode === 'monthly') {
+    const monthDiff = (Number(get('year')) - tget('year')) * 12 + Number(get('month')) - tget('month')
+    const prefix = monthDiff <= 0 ? '本月' : monthDiff === 1 ? '下月' : `${monthDiff}个月后 `
+    return `${prefix}${Number(get('day'))}日 ${clock}`
+  }
+  const prefix = diffDays <= 0 ? '今天' : diffDays === 1 ? '明天' : diffDays === 2 ? '后天' : diffDays <= 7 ? `${diffDays}天后` : `${Number(get('month'))}月${Number(get('day'))}日`
+  return `${prefix} ${clock}`
 }
 
 function cronMode(value: string): 'off' | 'daily' | 'weekly' | 'monthly' | 'custom' {
