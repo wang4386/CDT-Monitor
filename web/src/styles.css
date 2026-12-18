@@ -978,3 +978,19 @@ h3 { letter-spacing: 0; }
 [data-theme="dark"] .cron-param--time, [data-theme="dark"] .cron-day-trigger, [data-theme="dark"] .cron-param-grid .time-picker__trigger, [data-theme="dark"] .cron-custom .cron-expression, [data-theme="dark"] .cron-day-panel, [data-theme="dark"] .cron-preview-panel, [data-theme="dark"] .cron-editor__head .cron-preview-button { background: var(--surface-raised); box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }
 @media (max-width: 640px) { .cron-editor .segmented button { font-size: 12px; } }
 [data-theme="dark"] .cron-editor__head .cron-preview-button.is-open { background: var(--blue); color: #fff; box-shadow: none; }
+
+/* Narrow-container overflow guards + preview stale fade. */
+.cron-day-trigger { min-width: 0; }
+.cron-day-trigger > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cron-param-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.cron-param-grid .time-picker { min-width: 0; }
+.cron-param-grid .time-picker__trigger { min-width: 0; white-space: nowrap; }
+.cron-param-grid .time-picker__value { white-space: nowrap; }
+.cron-chip { flex: 0 1 auto; min-width: 0; }
+.cron-preview-chips { transition: opacity var(--duration-fast) ease; }
+@media (max-width: 640px) {
+  .cron-day-trigger { padding: 0 10px; gap: 6px; font-size: 12px; }
+  .cron-day-trigger > svg { width: 15px; height: 15px; }
+  .cron-param-grid .time-picker__trigger { padding: 0 10px; gap: 6px; }
+  .cron-chip { font-size: 9px; letter-spacing: 0; padding: 0 6px; }
+}

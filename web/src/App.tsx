@@ -894,7 +894,7 @@ function ScheduleOrchestrator({ enabled, mode, startTime, stopTime, startCron, s
 
 function CronScheduleEditor({ label, value, timezone, defaultCron, tone, onChange }: { label: string; value: string; timezone: string; defaultCron: string; tone: 'start' | 'stop'; onChange: (value: string) => void }) {
   const [dayOpen, setDayOpen] = useState(false)
-  const [preview, setPreview] = useState<string[]>([])
+  const [preview, setPreview] = useState<{ expression: string; mode: string; occurrences: string[] }>({ expression: '', mode: '', occurrences: [] })
   const [previewOpen, setPreviewOpen] = useState(false)
   const [previewError, setPreviewError] = useState('')
   const [previewBusy, setPreviewBusy] = useState(false)
@@ -941,7 +941,7 @@ function CronScheduleEditor({ label, value, timezone, defaultCron, tone, onChang
     try {
       const result = await api<{ occurrences: string[] }>('/api/v1/schedules/preview', { method: 'POST', body: JSON.stringify({ expression, timezone, count: 3 }), signal: controller.signal })
       if (seq !== previewSeqRef.current) return
-      setPreview(result.occurrences)
+      setPreview({ expression, mode: cronMode(expression), occurrences: result.occurrences })
       setPreviewError('')
     } catch (error) {
       if (seq !== previewSeqRef.current || (error instanceof Error && error.name === 'AbortError')) return
@@ -963,7 +963,8 @@ function CronScheduleEditor({ label, value, timezone, defaultCron, tone, onChang
   // 预览展开时表达式变化（切周期/改时间/手写）实时刷新预期结果
   useEffect(() => {
     if (!previewOpen || !value.trim()) return
-    const timer = setTimeout(() => { void fetchPreview(value) }, 300)
+    // 切周期/改时间立即刷新，只有手写表达式防抖，避免旧结果停留
+    const timer = setTimeout(() => { void fetchPreview(value) }, mode === 'custom' ? 300 : 0)
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value, previewOpen])
@@ -993,13 +994,13 @@ function CronScheduleEditor({ label, value, timezone, defaultCron, tone, onChang
       </div>
     </div>}
     {previewOpen && <div className="cron-preview-panel">
-      {preview.length > 0 && <>
-        <div className="cron-preview-panel__head"><span>预计接下来 3 次执行</span><code>{value}</code></div>
-        <div className={`cron-preview-chips${previewError || previewBusy ? ' is-stale' : ''}`}>{preview.map((item, index) => <time key={item}>{formatOccurrence(item, timezone, mode, index)}</time>)}</div>
+      {preview.occurrences.length > 0 && <>
+        <div className="cron-preview-panel__head"><span>预计接下来 3 次执行</span><code>{preview.expression}</code></div>
+        <div className={`cron-preview-chips${previewError || previewBusy || preview.expression !== value ? ' is-stale' : ''}`}>{preview.occurrences.map((item, index) => <time key={item}>{formatOccurrence(item, timezone, preview.mode, index)}</time>)}</div>
       </>}
       {previewError
         ? <p className="cron-feedback cron-feedback--error"><AlertTriangle size={14} />{previewError}</p>
-        : preview.length === 0 && <p className="cron-feedback">正在计算…</p>}
+        : preview.occurrences.length === 0 && <p className="cron-feedback">正在计算…</p>}
     </div>}
   </div>
 }
