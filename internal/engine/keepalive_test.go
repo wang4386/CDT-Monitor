@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wang4386/CDT-Monitor/internal/aliyun"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/notify"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/store"
 )
 
@@ -21,8 +21,8 @@ type keepAliveTestProvider struct {
 	actions []string
 }
 
-func (p *keepAliveTestProvider) GetInstanceDetails(context.Context, domain.Account, string) (aliyun.InstanceDetails, error) {
-	return aliyun.InstanceDetails{Status: domain.StatusStopped}, nil
+func (p *keepAliveTestProvider) GetInstanceDetails(context.Context, domain.Account, string) (domain.InstanceDetails, error) {
+	return domain.InstanceDetails{Status: domain.StatusStopped}, nil
 }
 
 func (p *keepAliveTestProvider) ControlInstance(_ context.Context, _ domain.Account, _, action, _ string) error {
@@ -81,10 +81,10 @@ func TestProcessAccountCronKeepAliveWindow(t *testing.T) {
 			if err != nil || len(accounts) != 1 {
 				t.Fatalf("accounts=%v err=%v", accounts, err)
 			}
-			provider := &keepAliveTestProvider{}
+			client := &keepAliveTestProvider{}
 			// A newly constructed engine must recover the window from its
 			// configuration, without any in-memory scheduled-action history.
-			eng := New(st, provider, notify.New(), slog.Default(), 1)
+			eng := New(st, provider.NewRegistry(client), notify.New(), slog.Default(), 1)
 			message, err := eng.processAccount(ctx, accounts[0].ID, true)
 			if err != nil {
 				t.Fatal(err)
@@ -93,11 +93,11 @@ func TestProcessAccountCronKeepAliveWindow(t *testing.T) {
 			if tt.wantStart {
 				wantActions = 1
 			}
-			if len(provider.actions) != wantActions || strings.Contains(message, "keepalive_start") != tt.wantStart {
-				t.Fatalf("actions=%v message=%q, wantStart=%t", provider.actions, message, tt.wantStart)
+			if len(client.actions) != wantActions || strings.Contains(message, "keepalive_start") != tt.wantStart {
+				t.Fatalf("actions=%v message=%q, wantStart=%t", client.actions, message, tt.wantStart)
 			}
-			if tt.wantStart && provider.actions[0] != "start" {
-				t.Fatalf("unexpected action: %v", provider.actions)
+			if tt.wantStart && client.actions[0] != "start" {
+				t.Fatalf("unexpected action: %v", client.actions)
 			}
 			account, err := st.GetAccount(ctx, accounts[0].ID)
 			if err != nil {
@@ -157,14 +157,14 @@ type keepAliveQueryTestProvider struct {
 	afterDetails func()
 }
 
-func (p *keepAliveQueryTestProvider) GetTraffic(ctx context.Context, account domain.Account, secret string) (float64, error) {
+func (p *keepAliveQueryTestProvider) GetUsage(ctx context.Context, account domain.Account, secret string, opts provider.UsageOptions) (domain.UsageReading, error) {
 	if p.afterTraffic != nil {
 		p.afterTraffic()
 	}
-	return p.billingTestProvider.GetTraffic(ctx, account, secret)
+	return p.billingTestProvider.GetUsage(ctx, account, secret, opts)
 }
 
-func (p *keepAliveQueryTestProvider) GetInstanceDetails(ctx context.Context, account domain.Account, secret string) (aliyun.InstanceDetails, error) {
+func (p *keepAliveQueryTestProvider) GetInstanceDetails(ctx context.Context, account domain.Account, secret string) (domain.InstanceDetails, error) {
 	if p.afterDetails != nil {
 		p.afterDetails()
 	}
@@ -199,20 +199,20 @@ func newKeepAliveBoundaryEngine(t *testing.T, mode string, clock *keepAliveTestC
 	if err != nil || len(accounts) != 1 {
 		t.Fatalf("accounts=%v err=%v", accounts, err)
 	}
-	provider := &keepAliveQueryTestProvider{}
-	eng := New(st, provider, notify.New(), slog.Default(), 1)
+	client := &keepAliveQueryTestProvider{}
+	eng := New(st, provider.NewRegistry(client), notify.New(), slog.Default(), 1)
 	eng.now = clock.Now
-	return eng, provider, accounts[0]
+	return eng, client, accounts[0]
 }
 
-func assertKeepAliveBoundaryResult(t *testing.T, eng *Engine, provider *keepAliveQueryTestProvider, accountID int64, entry time.Time, message string, wantStart bool) {
+func assertKeepAliveBoundaryResult(t *testing.T, eng *Engine, client *keepAliveQueryTestProvider, accountID int64, entry time.Time, message string, wantStart bool) {
 	t.Helper()
 	wantCount, wantStatus := 0, domain.StatusStopped
 	if wantStart {
 		wantCount, wantStatus = 1, domain.StatusStarting
 	}
-	if len(provider.actions) != wantCount || (wantStart && provider.actions[0] != "start") || strings.Contains(message, "keepalive_start") != wantStart {
-		t.Errorf("actions=%v message=%q, wantStart=%t", provider.actions, message, wantStart)
+	if len(client.actions) != wantCount || (wantStart && client.actions[0] != "start") || strings.Contains(message, "keepalive_start") != wantStart {
+		t.Errorf("actions=%v message=%q, wantStart=%t", client.actions, message, wantStart)
 	}
 	account, err := eng.store.GetAccount(t.Context(), accountID)
 	if err != nil {
@@ -241,11 +241,11 @@ func assertKeepAliveBoundaryResult(t *testing.T, eng *Engine, provider *keepAliv
 		}
 	}
 	// A skipped keepalive must not skip billing or the final heartbeat.
-	var balance aliyun.BillingBalance
+	var balance domain.BillingBalance
 	if ok, err := eng.store.BillingCache(t.Context(), accountID, "balance", "", time.Hour, &balance); err != nil || !ok || balance.Amount != 123.45 {
 		t.Errorf("balance cache ok=%t value=%#v err=%v", ok, balance, err)
 	}
-	var bill aliyun.BillingBill
+	var bill domain.BillingBill
 	if ok, err := eng.store.BillingCache(t.Context(), accountID, "instance_bill", entry.Format("2006-01"), time.Hour, &bill); err != nil || !ok || bill.TotalCost != 23.456 {
 		t.Errorf("bill cache ok=%t value=%#v err=%v", ok, bill, err)
 	}

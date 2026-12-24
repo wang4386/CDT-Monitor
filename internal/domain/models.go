@@ -8,10 +8,83 @@ const (
 	StatusStopped  = "Stopped"
 	StatusStarting = "Starting"
 	StatusStopping = "Stopping"
+	StatusPending  = "Pending"
 )
+
+// 云厂商标识（与数据库 accounts.provider、前端 DTO 一致）。
+const (
+	ProviderAliyunCDT    = "aliyun_cdt"
+	ProviderAWSLightsail = "aws_lightsail"
+)
+
+// Capabilities 云厂商能力矩阵。下发给前端驱动渲染，
+// 后端在发起任何网络请求前也按它拦截不支持的操作。
+// 新增能力字段时必须补齐两个厂商分支，否则编译失败（见 provider.CapabilitiesFor）。
+type Capabilities struct {
+	TrafficMonitor  bool   `json:"traffic_monitor"`
+	QuotaScope      string `json:"quota_scope"` // account | instance
+	BalanceQuery    bool   `json:"balance_query"`
+	InstancePower   bool   `json:"instance_power"`
+	ScheduledPower  bool   `json:"scheduled_power"`
+	SpotKeepAlive   bool   `json:"spot_keep_alive"`
+	ThresholdStop   bool   `json:"threshold_stop"`
+	DNSLinkage      bool   `json:"dns_linkage"`
+	UsageSplitInOut bool   `json:"usage_split_in_out"`
+	IPRotate        bool   `json:"ip_rotate"`
+	PeriodLabel     string `json:"period_label"`
+	QuotaUnit       string `json:"quota_unit"`
+}
+
+// InstanceDetails 实例详情（Provider 中立）。
+// IPv6Error 是可选的 ENI 查询失败说明：它不得丢弃状态与 IPv4。
+type InstanceDetails struct {
+	Status     string
+	PublicIP   string
+	PublicIPv6 string
+	// OSName is the raw OSName reported by DescribeInstances (e.g.
+	// "Debian 12.5 64位"); generic for custom images ("Others Linux").
+	OSName string
+	// An optional ENI lookup failure must not discard the instance status or IPv4.
+	IPv6Error error
+	// StaticIP 公网 IPv4 是否为静态 IP（仅 AWS 光帆有意义：只有静态 IP 停机再开机后不变）。
+	StaticIP bool
+	// QuotaGB 由 Provider 推导的月度套餐额度（GiB），nil 表示未识别套餐。
+	QuotaGB *float64
+}
+
+// BillingBalance 账户余额。仅 balance_query 为真的厂商提供。
+type BillingBalance struct {
+	Amount   float64 `json:"amount"`
+	Currency string  `json:"currency"`
+}
+
+// BillingBill 实例账单。仅 balance_query 为真的厂商提供。
+type BillingBill struct {
+	TotalCost float64 `json:"total_cost"`
+}
+
+// UsageReading 一次用量读数（Provider 中立，单位 GiB）。
+// Daily / Hourly 为可选的回填序列（账期累计值），AWS 光帆用它刷新图表。
+// QuotaGB 为 Provider 推导的当前额度（GiB），nil 表示未识别。
+type UsageReading struct {
+	UsedGB  float64
+	InGB    float64
+	OutGB   float64
+	QuotaGB *float64
+	At      time.Time
+	Daily   []TrafficPoint
+	Hourly  []TrafficPoint
+}
+
+// RotatedIP 一次换 IP 的结果。
+type RotatedIP struct {
+	OldIP string
+	NewIP string
+}
 
 type Account struct {
 	ID                int64     `json:"id"`
+	Provider          string    `json:"provider"`
 	AccessKeyID       string    `json:"access_key_id"`
 	AccessKeySecret   string    `json:"access_key_secret,omitempty"`
 	SecretConfigured  bool      `json:"secret_configured"`
@@ -47,6 +120,11 @@ type Account struct {
 	DailyReportTime  string    `json:"daily_report_time"`
 	StartCron        string    `json:"start_cron,omitempty"`
 	StopCron         string    `json:"stop_cron,omitempty"`
+	// 以下为运行期测量/派生字段，由引擎写入，不参与用户配置。
+	StaticIP   bool    `json:"static_ip,omitempty"`
+	AutoQuota  float64 `json:"auto_quota,omitempty"`
+	TrafficIn  float64 `json:"traffic_in,omitempty"`
+	TrafficOut float64 `json:"traffic_out,omitempty"`
 }
 
 type EmailConfig struct {
@@ -132,37 +210,42 @@ type BackupConfig struct {
 }
 
 type AccountSummary struct {
-	ID              int64      `json:"id"`
-	Account         string     `json:"account"`
-	TrafficScope    string     `json:"traffic_scope,omitempty"`
-	Remark          string     `json:"remark"`
-	Region          string     `json:"region"`
-	RegionName      string     `json:"region_name"`
-	FlowTotal       float64    `json:"flow_total"`
-	FlowUsed        float64    `json:"flow_used"`
-	Percentage      float64    `json:"percentage"`
-	Threshold       int        `json:"threshold"`
-	OverThreshold   bool       `json:"over_threshold"`
-	InstanceStatus  string     `json:"instance_status"`
-	PublicIP        string     `json:"public_ip,omitempty"`
-	PublicIPv6      string     `json:"public_ipv6,omitempty"`
-	OSName          string     `json:"os_name,omitempty"`
-	OSDetected      string     `json:"os_detected,omitempty"`
-	IPUpdatedAt     *time.Time `json:"ip_updated_at,omitempty"`
-	LastUpdated     time.Time  `json:"last_updated"`
-	Stale           bool       `json:"stale"`
-	MonthlyCost     *float64   `json:"monthly_cost,omitempty"`
-	Balance         *float64   `json:"balance,omitempty"`
-	Currency        string     `json:"currency,omitempty"`
-	BillingError    string     `json:"billing_error,omitempty"`
-	KeepAlive       *bool      `json:"keep_alive"`
-	ShutdownMode    string     `json:"shutdown_mode"`
-	ScheduleEnabled bool       `json:"schedule_enabled"`
-	ScheduleMode    string     `json:"schedule_mode"`
-	StartTime       string     `json:"start_time,omitempty"`
-	StopTime        string     `json:"stop_time,omitempty"`
-	DailyReport     *bool      `json:"daily_report"`
-	DailyReportTime string     `json:"daily_report_time,omitempty"`
+	ID              int64        `json:"id"`
+	Provider        string       `json:"provider"`
+	Capabilities    Capabilities `json:"capabilities"`
+	Account         string       `json:"account"`
+	TrafficScope    string       `json:"traffic_scope,omitempty"`
+	Remark          string       `json:"remark"`
+	Region          string       `json:"region"`
+	RegionName      string       `json:"region_name"`
+	FlowTotal       float64      `json:"flow_total"`
+	FlowUsed        float64      `json:"flow_used"`
+	TrafficIn       float64      `json:"traffic_in,omitempty"`
+	TrafficOut      float64      `json:"traffic_out,omitempty"`
+	StaticIP        bool         `json:"static_ip,omitempty"`
+	Percentage      float64      `json:"percentage"`
+	Threshold       int          `json:"threshold"`
+	OverThreshold   bool         `json:"over_threshold"`
+	InstanceStatus  string       `json:"instance_status"`
+	PublicIP        string       `json:"public_ip,omitempty"`
+	PublicIPv6      string       `json:"public_ipv6,omitempty"`
+	OSName          string       `json:"os_name,omitempty"`
+	OSDetected      string       `json:"os_detected,omitempty"`
+	IPUpdatedAt     *time.Time   `json:"ip_updated_at,omitempty"`
+	LastUpdated     time.Time    `json:"last_updated"`
+	Stale           bool         `json:"stale"`
+	MonthlyCost     *float64     `json:"monthly_cost,omitempty"`
+	Balance         *float64     `json:"balance,omitempty"`
+	Currency        string       `json:"currency,omitempty"`
+	BillingError    string       `json:"billing_error,omitempty"`
+	KeepAlive       *bool        `json:"keep_alive"`
+	ShutdownMode    string       `json:"shutdown_mode"`
+	ScheduleEnabled bool         `json:"schedule_enabled"`
+	ScheduleMode    string       `json:"schedule_mode"`
+	StartTime       string       `json:"start_time,omitempty"`
+	StopTime        string       `json:"stop_time,omitempty"`
+	DailyReport     *bool        `json:"daily_report"`
+	DailyReportTime string       `json:"daily_report_time,omitempty"`
 }
 
 type Job struct {

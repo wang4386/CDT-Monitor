@@ -267,6 +267,123 @@ func (s *Store) AddTrafficStatsForAccount(ctx context.Context, accountID int64, 
 	return written, err
 }
 
+// AddTrafficHourlyForAccount 仅写小时桶（不写日桶）。
+//
+// 实例级配额厂商（AWS 光帆）的日桶来自按 UTC 切分的日账本（累计值），
+// 如果这里再按「配置时区」写一个日桶点，同一天会出现两条 recorded_at
+// 不同的记录，图表重复且防退化校验会误判缺天。因此这类账号只走小时桶。
+func (s *Store) AddTrafficHourlyForAccount(ctx context.Context, accountID int64, accessKeyID, regionID, instanceID string, traffic float64, now time.Time) (bool, error) {
+	hour := now.Truncate(time.Hour).Unix()
+	var written bool
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		var marker int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM accounts WHERE id=? AND deleted_at=0 AND access_key_id=? AND region_id=? AND instance_id=?`, accountID, accessKeyID, regionID, instanceID).Scan(&marker); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO traffic_hourly(account_id,traffic,recorded_at) VALUES(?,?,?) ON CONFLICT(account_id,recorded_at) DO UPDATE SET traffic=excluded.traffic`, accountID, traffic, hour); err != nil {
+			return err
+		}
+		written = true
+		return nil
+	})
+	return written, err
+}
+
+// UpdateAccountRuntimeDerived 持久化由 Provider API 推导的运行期字段：
+// auto_quota（套餐额度 GB，用于 max_traffic 为空时兜底）、static_ip、
+// traffic_in / traffic_out（仅 usage_split_in_out 为真的厂商写入）。
+func (s *Store) UpdateAccountRuntimeDerived(ctx context.Context, accountID int64, autoQuota float64, staticIP bool, trafficIn, trafficOut float64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET auto_quota=?, static_ip=?, traffic_in=?, traffic_out=? WHERE id=? AND deleted_at=0`, autoQuota, boolInt(staticIP), trafficIn, trafficOut, accountID)
+	return err
+}
+
+// ReplaceHistoryForAccount 用 Provider 返回的账期累计序列回写历史图表。
+//
+// 仅实例级配额厂商（AWS 光帆）调用：它的用量按天账本给出累计值，
+// 与阿里云「单点采样」不同，写历史时直接按 (account_id, recorded_at)
+// 覆盖当月数据点。只写调用方传入的点，不清理上个月的历史。
+func (s *Store) ReplaceHistoryForAccount(ctx context.Context, accountID int64, daily, hourly []domain.TrafficPoint) error {
+	if len(daily) == 0 && len(hourly) == 0 {
+		return nil
+	}
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		writePoints := func(table string, points []domain.TrafficPoint) error {
+			if len(points) == 0 {
+				return nil
+			}
+			for _, point := range points {
+				recordedAt := point.At.Unix()
+				if recordedAt <= 0 {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO `+table+`(account_id,traffic,recorded_at) VALUES(?,?,?) ON CONFLICT(account_id,recorded_at) DO UPDATE SET traffic=excluded.traffic`, accountID, point.Traffic, recordedAt); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if err := writePoints("traffic_daily", daily); err != nil {
+			return err
+		}
+		if err := writePoints("traffic_hourly", hourly); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+// DailyDayKeys 返回某时间区间内已落账的日桶键（UTC 秒，升序）。
+//
+// 供「日账本防退化」使用：AWS 日粒度指标偶尔会丢掉某一天，
+// 而调用方是按返回的日期重新算累计值的 —— 丢一天会让累计总量悄悄变小，
+// 进而把超限误判成安全。已落账的日期不得在新一轮里消失。
+func (s *Store) DailyDayKeys(ctx context.Context, accountID int64, from, to time.Time) (map[int64]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT recorded_at FROM traffic_daily WHERE account_id=? AND recorded_at>=? AND recorded_at<?`, accountID, from.Unix(), to.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	days := make(map[int64]bool)
+	for rows.Next() {
+		var at int64
+		if err = rows.Scan(&at); err != nil {
+			return nil, err
+		}
+		days[at] = true
+	}
+	return days, rows.Err()
+}
+
+// ShouldBackfillHourly 判断是否该拉近 24 小时小时桶。
+//
+// 首次接入或距上次回填超过 1 小时才重新拉取小时指标并覆盖历史整点，
+// 避免每轮巡检重复发起小时查询。
+func (s *Store) ShouldBackfillHourly(ctx context.Context, accountID int64, now time.Time) (bool, error) {
+	var last int64
+	err := s.db.QueryRowContext(ctx, `SELECT last_hourly_at FROM accounts WHERE id=? AND deleted_at=0`, accountID).Scan(&last)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if last <= 0 {
+		return true, nil
+	}
+	currentHour := now.UTC().Truncate(time.Hour).Unix()
+	return currentHour-last > 3600, nil
+}
+
+// MarkHourlyBackfilled 记录小时桶的成功回填时刻（UTC 当前整点）。
+func (s *Store) MarkHourlyBackfilled(ctx context.Context, accountID int64, now time.Time) error {
+	currentHour := now.UTC().Truncate(time.Hour).Unix()
+	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET last_hourly_at=? WHERE id=? AND deleted_at=0`, currentHour, accountID)
+	return err
+}
+
 func (s *Store) History(ctx context.Context, accountID int64) (domain.History, error) {
 	history := domain.History{Hourly: []domain.TrafficPoint{}, Daily: []domain.TrafficPoint{}}
 	for query, target := range map[string]*[]domain.TrafficPoint{

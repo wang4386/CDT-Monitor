@@ -405,7 +405,7 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
       {subtab === 'records' && (
         <>
           {savedAccounts.length === 0 && (
-            <p className="inline-hint" style={{ marginBottom: 14 }}>请先在「实例」设置中保存至少一台阿里云 ECS 实例，再绑定 DDNS 记录。</p>
+            <p className="inline-hint" style={{ marginBottom: 14 }}>请先在「实例」设置中保存至少一台云端实例（阿里云 ECS 或 AWS 光帆），再绑定 DDNS 记录。</p>
           )}
           {dnsAccounts.length === 0 && (
             <p className="inline-hint" style={{ marginBottom: 14 }}>尚未添加 DNS 供应商账号，新记录将使用全局默认密钥（Cloudflare）；也可以在「账号」页添加 DNSPod / 阿里云 / 华为云账号。</p>

@@ -342,9 +342,10 @@ h3 { letter-spacing: 0; }
 .status-icon.warning { color: var(--amber); background: rgba(250,235,203,.7); }
 .account-title { min-width: 0; }
 .account-title h3 { margin: 0 0 4px; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.account-title__meta { display: flex; align-items: center; gap: 5px; min-width: 0; color: var(--muted-soft); font-size: 11px; line-height: 18px; }
+.account-title__meta { display: flex; flex-wrap: wrap; align-items: center; column-gap: 5px; row-gap: 3px; min-width: 0; color: var(--muted-soft); font-size: 11px; line-height: 18px; }
 .account-title__meta svg { flex: 0 0 auto; color: var(--blue); }
-.account-title__meta span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-title__meta span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.account-region { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; }
 .account-ip-button { appearance: none; display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; height: 22px; padding: 0 4px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-size: 10px; font-weight: 800; cursor: pointer; box-shadow: none !important; outline: 0; transform: none !important; filter: none; transition: color var(--duration-fast) ease; }
 .account-ip-button:hover, .account-ip-button:active, .account-ip-button:focus { color: var(--ink); background: transparent; box-shadow: none !important; outline: 0; transform: none !important; }
 .account-ip-button:focus-visible { color: var(--blue); text-decoration: underline; text-underline-offset: 3px; }
@@ -364,6 +365,12 @@ h3 { letter-spacing: 0; }
 .traffic-value > div > span { display: block; color: var(--muted-soft); font-size: 10px; font-weight: 800; letter-spacing: 0; margin-bottom: 5px; }
 .traffic-value strong { font-size: 30px; letter-spacing: 0; font-variant-numeric: tabular-nums; }
 .traffic-value small { color: var(--muted-soft); font-weight: 700; font-variant-numeric: tabular-nums; }
+.traffic-value small.traffic-split { display: block; margin-top: 4px; color: var(--muted); font-size: 10px; }
+/* 厂商标识芯片：区分同一列表里的阿里云 CDT 与 AWS 光帆。 */
+.provider-chip { flex: 0 0 auto; padding: 1px 6px; border-radius: 99px; background: rgba(120, 130, 145, .16); color: var(--muted); font-size: 9px; font-weight: 800; letter-spacing: .02em; }
+.static-ip-chip { flex: 0 0 auto; padding: 1px 6px; border-radius: 99px; background: rgba(247, 173, 61, .16); color: var(--amber); font-size: 9px; font-weight: 800; }
+.provider-note { display: flex; align-items: center; gap: 8px; padding: 8px 11px; border-radius: 10px; background: rgba(120, 130, 145, .10); color: var(--muted); font-size: 11px; line-height: 1.5; }
+.provider-note svg { flex: 0 0 auto; color: var(--blue); }
 .mini-icon { width: 36px; height: 36px; }
 .progress-track { height: 7px; margin-top: 13px; border-radius: 99px; background: rgba(195, 200, 207, .68); box-shadow: inset 0 1px 3px rgba(0,0,0,.08); overflow: hidden; }
 .progress-track i { display: block; height: 100%; border-radius: inherit; background: var(--ink); clip-path: inset(0 var(--clip-remainder, 0%) 0 0 round 99px); animation: progress-in .8s .35s var(--ease-emphasis) backwards; transition: clip-path 480ms var(--ease-out), background-color 240ms ease; }

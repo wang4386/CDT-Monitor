@@ -50,8 +50,8 @@ export async function fetchLatestReleaseFromGitHub() {
   }
 }
 
-export async function waitForJob(jobId: string, onProgress?: (status: string) => void) {
-  const deadline = Date.now() + 70_000
+export async function waitForJob(jobId: string, onProgress?: (status: string) => void, timeoutMs = 70_000) {
+  const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const job = await api<{ status: string; result?: string; error?: string }>(`/api/v1/jobs/${jobId}`)
     onProgress?.(job.status)

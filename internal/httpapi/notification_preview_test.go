@@ -8,11 +8,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/wang4386/CDT-Monitor/internal/aliyun"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/engine"
 	"github.com/wang4386/CDT-Monitor/internal/notify"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/store"
 )
 
@@ -164,7 +165,7 @@ func TestDailyReportPreviewUsesUnsavedWebhookAndPreservesStoredConfig(t *testing
 	}
 	request := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/daily-report", strings.NewReader(string(body)))
 	response := httptest.NewRecorder()
-	server := &Server{store: st, engine: engine.New(st, dailyPreviewProvider{}, notify.New(), slog.Default(), 1)}
+	server := &Server{store: st, engine: engine.New(st, provider.NewRegistry(dailyPreviewProvider{}), notify.New(), slog.Default(), 1)}
 	server.triggerDailyReport(response, request)
 	if response.Code != http.StatusOK {
 		t.Fatalf("status=%d, body=%s", response.Code, response.Body.String())
@@ -183,23 +184,28 @@ func TestDailyReportPreviewUsesUnsavedWebhookAndPreservesStoredConfig(t *testing
 
 type dailyPreviewProvider struct{}
 
-func (dailyPreviewProvider) GetTraffic(context.Context, domain.Account, string) (float64, error) {
-	return 1.25, nil
+func (dailyPreviewProvider) ID() string { return domain.ProviderAliyunCDT }
+
+func (dailyPreviewProvider) GetUsage(context.Context, domain.Account, string, provider.UsageOptions) (domain.UsageReading, error) {
+	return domain.UsageReading{UsedGB: 1.25, OutGB: 1.25, At: time.Now().UTC()}, nil
 }
 func (dailyPreviewProvider) GetInstanceStatus(context.Context, domain.Account, string) (string, error) {
 	return domain.StatusRunning, nil
 }
-func (dailyPreviewProvider) GetInstanceDetails(context.Context, domain.Account, string) (aliyun.InstanceDetails, error) {
-	return aliyun.InstanceDetails{Status: domain.StatusRunning}, nil
+func (dailyPreviewProvider) GetInstanceDetails(context.Context, domain.Account, string) (domain.InstanceDetails, error) {
+	return domain.InstanceDetails{Status: domain.StatusRunning}, nil
 }
 func (dailyPreviewProvider) ControlInstance(context.Context, domain.Account, string, string, string) error {
 	return nil
 }
-func (dailyPreviewProvider) GetAccountBalance(context.Context, domain.Account, string) (aliyun.BillingBalance, error) {
-	return aliyun.BillingBalance{}, nil
+func (dailyPreviewProvider) GetAccountBalance(context.Context, domain.Account, string) (domain.BillingBalance, error) {
+	return domain.BillingBalance{}, nil
 }
-func (dailyPreviewProvider) GetInstanceBill(context.Context, domain.Account, string, string) (aliyun.BillingBill, error) {
-	return aliyun.BillingBill{}, nil
+func (dailyPreviewProvider) GetInstanceBill(context.Context, domain.Account, string, string) (domain.BillingBill, error) {
+	return domain.BillingBill{}, nil
+}
+func (dailyPreviewProvider) RotateIP(context.Context, domain.Account, string) (domain.RotatedIP, error) {
+	return domain.RotatedIP{}, provider.ErrUnsupported
 }
 
 func TestDailyReportLegacyEmptyBodyStillEnqueues(t *testing.T) {

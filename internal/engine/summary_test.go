@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wang4386/CDT-Monitor/internal/aliyun"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/store"
 )
 
@@ -147,23 +147,28 @@ func TestAggregateTrafficEdgeCases(t *testing.T) {
 
 type summaryReportProvider struct{}
 
-func (summaryReportProvider) GetTraffic(context.Context, domain.Account, string) (float64, error) {
-	return 18.53, nil
+func (summaryReportProvider) ID() string { return domain.ProviderAliyunCDT }
+
+func (summaryReportProvider) GetUsage(context.Context, domain.Account, string, provider.UsageOptions) (domain.UsageReading, error) {
+	return domain.UsageReading{UsedGB: 18.53, OutGB: 18.53, At: time.Now().UTC()}, nil
 }
 func (summaryReportProvider) GetInstanceStatus(context.Context, domain.Account, string) (string, error) {
 	return domain.StatusRunning, nil
 }
-func (summaryReportProvider) GetInstanceDetails(context.Context, domain.Account, string) (aliyun.InstanceDetails, error) {
-	return aliyun.InstanceDetails{Status: domain.StatusRunning}, nil
+func (summaryReportProvider) GetInstanceDetails(context.Context, domain.Account, string) (domain.InstanceDetails, error) {
+	return domain.InstanceDetails{Status: domain.StatusRunning}, nil
 }
 func (summaryReportProvider) ControlInstance(context.Context, domain.Account, string, string, string) error {
 	return nil
 }
-func (summaryReportProvider) GetAccountBalance(context.Context, domain.Account, string) (aliyun.BillingBalance, error) {
-	return aliyun.BillingBalance{}, nil
+func (summaryReportProvider) GetAccountBalance(context.Context, domain.Account, string) (domain.BillingBalance, error) {
+	return domain.BillingBalance{}, nil
 }
-func (summaryReportProvider) GetInstanceBill(context.Context, domain.Account, string, string) (aliyun.BillingBill, error) {
-	return aliyun.BillingBill{}, nil
+func (summaryReportProvider) GetInstanceBill(context.Context, domain.Account, string, string) (domain.BillingBill, error) {
+	return domain.BillingBill{}, nil
+}
+func (summaryReportProvider) RotateIP(context.Context, domain.Account, string) (domain.RotatedIP, error) {
+	return domain.RotatedIP{}, provider.ErrUnsupported
 }
 
 func TestDailyReportDeduplicatesSharedPool(t *testing.T) {
@@ -205,7 +210,7 @@ func TestDailyReportDeduplicatesSharedPool(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	eng := New(st, summaryReportProvider{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := New(st, provider.NewRegistry(summaryReportProvider{}), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
 	if _, err := eng.generateAndSendDailyReport(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +270,7 @@ func TestControlPreservesTrafficUpdatedAt(t *testing.T) {
 	if err := st.UpdateRuntime(t.Context(), accs[0].ID, 12.34, domain.StatusRunning, oldTS); err != nil {
 		t.Fatal(err)
 	}
-	eng := New(st, summaryReportProvider{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := New(st, provider.NewRegistry(summaryReportProvider{}), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
 	if _, err := eng.control(t.Context(), accs[0].ID, "stop", "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +326,7 @@ func TestDailyReportPrefersExactPoolBaselineOverOlderSiblingSample(t *testing.T)
 		t.Fatal(err)
 	}
 
-	eng := New(st, summaryReportProvider{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := New(st, provider.NewRegistry(summaryReportProvider{}), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
 	if _, err := eng.generateAndSendDailyReport(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -360,8 +365,8 @@ func TestHugePoolSumsAndPercentRemainFinite(t *testing.T) {
 
 type failingTrafficProvider struct{ summaryReportProvider }
 
-func (failingTrafficProvider) GetTraffic(context.Context, domain.Account, string) (float64, error) {
-	return 0, errors.New("provider failed")
+func (failingTrafficProvider) GetUsage(context.Context, domain.Account, string, provider.UsageOptions) (domain.UsageReading, error) {
+	return domain.UsageReading{}, errors.New("provider failed")
 }
 
 func TestRefreshTrafficForReportRejectsPreviousMonthSample(t *testing.T) {
@@ -385,14 +390,15 @@ func TestRefreshTrafficForReportRejectsPreviousMonthSample(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Use a timestamp strictly from a previous CST month (e.g. 2 months ago).
-	nowCST := time.Now().In(cdtBillingZone)
-	prevMonth := time.Date(nowCST.Year(), nowCST.Month()-1, 15, 12, 0, 0, 0, cdtBillingZone).UTC()
+	cst := provider.BillingLocation(domain.ProviderAliyunCDT)
+	nowCST := time.Now().In(cst)
+	prevMonth := time.Date(nowCST.Year(), nowCST.Month()-1, 15, 12, 0, 0, 0, cst).UTC()
 	if err := st.UpdateRuntime(t.Context(), accs[0].ID, 199, domain.StatusRunning, prevMonth); err != nil {
 		t.Fatal(err)
 	}
 	loaded, _ := st.GetAccount(t.Context(), accs[0].ID)
 
-	eng := New(st, failingTrafficProvider{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := New(st, provider.NewRegistry(failingTrafficProvider{}), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
 	got, err := eng.refreshTrafficForReport(t.Context(), loaded, nowCST, time.Minute)
 	if err == nil {
 		t.Fatal("expected error from failing provider")

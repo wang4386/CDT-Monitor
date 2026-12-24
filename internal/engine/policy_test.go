@@ -10,6 +10,7 @@ import (
 
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/notify"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/store"
 )
 
@@ -486,7 +487,7 @@ func TestUsagePercent(t *testing.T) {
 }
 
 func TestRegionNameIncludesSeoul(t *testing.T) {
-	if name := RegionName("ap-northeast-2"); name != "韩国（首尔）" {
+	if name := provider.RegionName(domain.ProviderAliyunCDT, "ap-northeast-2"); name != "韩国（首尔）" {
 		t.Fatalf("got %q", name)
 	}
 }
@@ -887,7 +888,7 @@ func TestDailyReportRefreshesTrafficBeforeCalculation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	eng := New(st, billingTestProvider{}, notify.New(), nil, 1)
+	eng := New(st, provider.NewRegistry(billingTestProvider{}), notify.New(), nil, 1)
 	result, err := eng.generateAndSendDailyReport(ctx, true, accounts[0].ID)
 	if err != nil {
 		t.Fatalf("generateAndSendDailyReport failed: %v", err)

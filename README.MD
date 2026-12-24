@@ -1,6 +1,6 @@
 # CDT Monitor
 
-CDT Monitor 是一个用于阿里云 CDT 流量监控、ECS 实例自动化控制和费用观察的轻量级单机控制台。HTTP 服务、定时调度器、并发 Worker、SQLite、API 和前端静态资源全部集成在一个 Go 进程中，适合通过 Docker 或独立二进制快速部署。
+CDT Monitor 是一个用于多云流量监控（阿里云 CDT、AWS 光帆）、云主机自动化控制和费用观察的轻量级单机控制台。HTTP 服务、定时调度器、并发 Worker、SQLite、API 和前端静态资源全部集成在一个 Go 进程中，适合通过 Docker 或独立二进制快速部署。
 
 > 目标平台：Linux / Windows / macOS，amd64 / arm64
 > 数据库：SQLite WAL，不需要 MySQL 或 Redis
@@ -8,6 +8,9 @@ CDT Monitor 是一个用于阿里云 CDT 流量监控、ECS 实例自动化控�
 ## 功能
 
 - 多阿里云账号、地域和 ECS 实例集中管理。
+- 支持 AWS 光帆（Lightsail）实例：手写 SigV4 直连 JSON 1.1 端点，无需 aws-sdk；流量取 NetworkIn + NetworkOut，额度优先取 `gbPerMonthAllocated`，未知套餐回退 bundle 表（含半额度区域），按 UTC 自然月统计，并自动回填天/小时累计曲线。
+- 厂商能力矩阵（`/api/v1/providers`）：前端权限、开关、提示全部由能力位驱动——光帆开关机会换动态公网 IPv4，因此该厂商不开放定时开关机与抢占式保活（已自动隐藏），也不查余额 / 账单；其余能力（开机 / 停机、超限停机、入 / 出向拆分、换公网 IP）正常提供。
+- 光帆支持一键更换动态公网 IPv4（停机 → 启动 → 轮询新地址）；静态 IP 实例会被拒绝。
 - CDT 国内/海外流量分类聚合与用量历史图表。
 - 同一阿里云账号下多台实例共享同一 CDT 流量池时，总量按流量池去重统计，只计一次；实例卡片会标注「账号共享」。
 - 可配置流量阈值，支持“停机并通知”和“仅通知”。
@@ -267,6 +270,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o cdt-monitor ./cmd/cdt-monit
 
 - 公网部署必须在反向代理或网关层启用 HTTPS。
 - 阿里云 RAM 用户只授予 CDT 查询、ECS 查询/启停和可选 BSS 查询所需的最小权限。
+- AWS 光帆的 IAM 用户至少需要 `lightsail:GetInstance`、`lightsail:GetInstanceMetricData`、`lightsail:StartInstance`、`lightsail:StopInstance` 四个动作。建议限制到具体区域与实例资源，不要用根账号密钥。
 - IPv6 采集会先请求 `DescribeInstances` 的主网卡扩展字段；未返回地址时，按实例 ID 调用 `DescribeNetworkInterfaces` 查询主、副网卡。旧 RAM 策略需补充 `ecs:DescribeNetworkInterfaces` 读取权限，并授权对应 ENI 资源（[官方授权说明](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-describenetworkinterfaces)）。补查及分页最多等待 3 秒；权限不足或超时会记录警告，保留上次 IPv6，仍正常更新实例状态和 IPv4。成功查询确认无地址时才清除旧 IPv6。
 - 小组件只使用 `widget:read` Key；不要把 `instance:control` Key 放入公开脚本。
 - 定期撤销不再使用的 Key，并备份整个数据目录。

@@ -14,6 +14,7 @@ import (
 
 	"github.com/wang4386/CDT-Monitor/internal/ddns"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/store"
 )
 
@@ -418,8 +419,16 @@ func (e *DDNSExtension) syncRecordLocked(ctx context.Context, recordID int64, re
 			info.Healthy = true
 			info.IP = ip
 			info.UsedGB = acc.TrafficUsed
-			info.MaxGB = acc.MaxTraffic
-			info.InWindow, info.StopSoon = scheduleWindow(acc.StartCron, acc.StopCron, now)
+			// 额度回退：手动 max_traffic 优先，留空时用厂商 API 推导的 auto_quota
+			// （AWS 光帆的套餐额度在监控周期里写入）。两者都未如则为 0。
+			if acc.MaxTraffic > 0 {
+				info.MaxGB = acc.MaxTraffic
+			} else {
+				info.MaxGB = acc.AutoQuota
+			}
+			if provider.CapabilitiesForAccount(acc).ScheduledPower {
+				info.InWindow, info.StopSoon = scheduleWindow(acc.StartCron, acc.StopCron, now)
+			}
 			accountsByID[candID] = acc
 		}
 		infos = append(infos, info)
@@ -475,6 +484,10 @@ func (e *DDNSExtension) resolveHealthyCandidate(ctx context.Context, accounts []
 	acc, ok := findAccount(accounts, accountID)
 	if !ok {
 		return domain.Account{}, "", fmt.Errorf("#%d 不存在", accountID)
+	}
+	// 能力闸门：dns_linkage 为假的厂商不得进入 DDNS 候选池。
+	if !provider.CapabilitiesForAccount(acc).DNSLinkage {
+		return domain.Account{}, "", fmt.Errorf("#%d 所属厂商不支持 DNS 联动", accountID)
 	}
 	if acc.InstanceStatus != domain.StatusRunning {
 		return domain.Account{}, "", fmt.Errorf("#%d %s", accountID, acc.InstanceStatus)

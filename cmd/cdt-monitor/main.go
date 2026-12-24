@@ -20,7 +20,9 @@ import (
 	"github.com/wang4386/CDT-Monitor/internal/backupcloud"
 	"github.com/wang4386/CDT-Monitor/internal/engine"
 	"github.com/wang4386/CDT-Monitor/internal/httpapi"
+	"github.com/wang4386/CDT-Monitor/internal/lightsail"
 	"github.com/wang4386/CDT-Monitor/internal/notify"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/store"
 	"github.com/wang4386/CDT-Monitor/internal/web"
 )
@@ -76,9 +78,9 @@ func main() {
 		return
 	}
 
-	provider := aliyun.NewClient()
+	registry := provider.NewRegistry(aliyun.NewClient(), lightsail.NewClient())
 	notifier := notify.New()
-	eng := engine.New(st, provider, notifier, logger, *workers)
+	eng := engine.New(st, registry, notifier, logger, *workers)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	eng.Start(ctx)
