@@ -741,7 +741,7 @@ func TestSaveConfigResetsTrafficStateWhenTrafficScopeChanges(t *testing.T) {
 	if err != nil || updated {
 		t.Fatalf("expected stale scope runtime write to be ignored: updated=%v err=%v", updated, err)
 	}
-	updatedIP, err := st.UpdateRuntimeWithIPsForAccount(ctx, accs[0].ID, "LTAI-scope-1", "cn-hangzhou", "i-wrong", 99.0, domain.StatusRunning, "203.0.113.9", "", true, time.Now().UTC(), time.Now().UTC())
+	updatedIP, err := st.UpdateRuntimeWithIPsForAccount(ctx, accs[0].ID, "LTAI-scope-1", "cn-hangzhou", "i-wrong", 99.0, domain.StatusRunning, "203.0.113.9", "", true, time.Now().UTC(), time.Now().UTC(), "")
 	if err != nil || updatedIP {
 		t.Fatalf("expected stale instance_id IP write to be ignored: updated=%v err=%v", updatedIP, err)
 	}
@@ -752,5 +752,69 @@ func TestSaveConfigResetsTrafficStateWhenTrafficScopeChanges(t *testing.T) {
 	wroteSnap, err := st.RecordTrafficSnapshotForAccount(ctx, accs[0].ID, "LTAI-scope-1", "cn-hongkong", "i-hk", now.Format("2006-01-02"), "start", 99.0, "08:00")
 	if err != nil || wroteSnap {
 		t.Fatalf("expected stale snapshot write to be ignored: wrote=%v err=%v", wroteSnap, err)
+	}
+}
+
+func TestAccountOSFieldsRoundTrip(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	config := domain.Config{AdminPassword: "Strong-Password-42!", TrafficThreshold: 95, ShutdownMode: "KeepCharging", ThresholdAction: "stop_and_notify", APIInterval: 600, Timezone: "Asia/Shanghai", Accounts: []domain.Account{{AccessKeyID: "LTAItest", AccessKeySecret: "secret", RegionID: "cn-hongkong", InstanceID: "i-test", MaxTraffic: 200, SiteType: "china"}}}
+	if err = st.Setup(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	accounts, _ := st.ListAccounts(ctx)
+	id := accounts[0].ID
+
+	updated, err := st.UpdateRuntimeWithIPsForAccount(ctx, id, "LTAItest", "cn-hongkong", "i-test", 1, domain.StatusRunning, "203.0.113.1", "", true, time.Now().UTC(), time.Now().UTC(), "Others Linux 64位")
+	if err != nil || !updated {
+		t.Fatalf("runtime write: updated=%v err=%v", updated, err)
+	}
+	changed, err := st.SetAccountOSDetected(ctx, id, "alpine")
+	if err != nil || !changed {
+		t.Fatalf("first detect write: changed=%v err=%v", changed, err)
+	}
+	changed, err = st.SetAccountOSDetected(ctx, id, "alpine")
+	if err != nil || changed {
+		t.Fatalf("repeat detect write must be a no-op: changed=%v err=%v", changed, err)
+	}
+	accounts, _ = st.ListAccounts(ctx)
+	if accounts[0].OSName != "Others Linux 64位" || accounts[0].OSDetected != "alpine" {
+		t.Fatalf("after writes: os_name=%q os_detected=%q", accounts[0].OSName, accounts[0].OSDetected)
+	}
+
+	// An empty OSName from a later poll keeps the stored value.
+	if _, err = st.UpdateRuntimeWithIPsForAccount(ctx, id, "LTAItest", "cn-hongkong", "i-test", 2, domain.StatusRunning, "203.0.113.1", "", true, time.Now().UTC(), time.Now().UTC(), ""); err != nil {
+		t.Fatal(err)
+	}
+	accounts, _ = st.ListAccounts(ctx)
+	if accounts[0].OSName != "Others Linux 64位" {
+		t.Fatalf("empty os_name poll wiped the value: %q", accounts[0].OSName)
+	}
+
+	// A config save preserves both fields.
+	config.AdminPassword = ""
+	config.Accounts[0].ID = id
+	config.Accounts[0].AccessKeySecret = ""
+	config.Accounts[0].Remark = "updated"
+	if err = st.SaveConfig(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	accounts, _ = st.ListAccounts(ctx)
+	if accounts[0].OSName != "Others Linux 64位" || accounts[0].OSDetected != "alpine" {
+		t.Fatalf("config save lost OS fields: os_name=%q os_detected=%q", accounts[0].OSName, accounts[0].OSDetected)
+	}
+
+	// Pointing the row at a different instance clears both fields.
+	config.Accounts[0].InstanceID = "i-other"
+	if err = st.SaveConfig(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	accounts, _ = st.ListAccounts(ctx)
+	if accounts[0].OSName != "" || accounts[0].OSDetected != "" {
+		t.Fatalf("identity change kept OS fields: os_name=%q os_detected=%q", accounts[0].OSName, accounts[0].OSDetected)
 	}
 }

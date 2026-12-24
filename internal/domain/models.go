@@ -20,28 +20,33 @@ type Account struct {
 	PublicIP          string    `json:"-"`
 	PublicIPv6        string    `json:"-"`
 	PublicIPUpdatedAt time.Time `json:"-"`
-	MaxTraffic        float64   `json:"max_traffic"`
-	ScheduleEnabled   bool      `json:"schedule_enabled"`
-	ScheduleMode      string    `json:"schedule_mode"`
-	StartTime         string    `json:"start_time"`
-	StopTime          string    `json:"stop_time"`
-	Remark            string    `json:"remark"`
-	SiteType          string    `json:"site_type"`
-	TrafficUsed       float64   `json:"traffic_used"`
-	InstanceStatus    string    `json:"instance_status"`
-	UpdatedAt         time.Time `json:"updated_at"`
-	LastKeepAliveAt   time.Time `json:"last_keep_alive_at,omitempty"`
-	MonthlyCost       *float64  `json:"monthly_cost,omitempty"`
-	Balance           *float64  `json:"balance,omitempty"`
-	Currency          string    `json:"currency,omitempty"`
-	BillingError      string    `json:"billing_error,omitempty"`
-	BillingUpdatedAt  time.Time `json:"billing_updated_at,omitempty"`
-	KeepAlive         *bool     `json:"keep_alive"`
-	ShutdownMode      string    `json:"shutdown_mode"`
-	DailyReport       *bool     `json:"daily_report"`
-	DailyReportTime   string    `json:"daily_report_time"`
-	StartCron         string    `json:"start_cron,omitempty"`
-	StopCron          string    `json:"stop_cron,omitempty"`
+	// OSName is the raw OSName reported by DescribeInstances (refreshed
+	// with the IPs); OSDetected is the /etc/os-release ID probed over an
+	// established terminal session (Plan 07). Both only feed the card icon.
+	OSName           string    `json:"-"`
+	OSDetected       string    `json:"-"`
+	MaxTraffic       float64   `json:"max_traffic"`
+	ScheduleEnabled  bool      `json:"schedule_enabled"`
+	ScheduleMode     string    `json:"schedule_mode"`
+	StartTime        string    `json:"start_time"`
+	StopTime         string    `json:"stop_time"`
+	Remark           string    `json:"remark"`
+	SiteType         string    `json:"site_type"`
+	TrafficUsed      float64   `json:"traffic_used"`
+	InstanceStatus   string    `json:"instance_status"`
+	UpdatedAt        time.Time `json:"updated_at"`
+	LastKeepAliveAt  time.Time `json:"last_keep_alive_at,omitempty"`
+	MonthlyCost      *float64  `json:"monthly_cost,omitempty"`
+	Balance          *float64  `json:"balance,omitempty"`
+	Currency         string    `json:"currency,omitempty"`
+	BillingError     string    `json:"billing_error,omitempty"`
+	BillingUpdatedAt time.Time `json:"billing_updated_at,omitempty"`
+	KeepAlive        *bool     `json:"keep_alive"`
+	ShutdownMode     string    `json:"shutdown_mode"`
+	DailyReport      *bool     `json:"daily_report"`
+	DailyReportTime  string    `json:"daily_report_time"`
+	StartCron        string    `json:"start_cron,omitempty"`
+	StopCron         string    `json:"stop_cron,omitempty"`
 }
 
 type EmailConfig struct {
@@ -141,6 +146,8 @@ type AccountSummary struct {
 	InstanceStatus  string     `json:"instance_status"`
 	PublicIP        string     `json:"public_ip,omitempty"`
 	PublicIPv6      string     `json:"public_ipv6,omitempty"`
+	OSName          string     `json:"os_name,omitempty"`
+	OSDetected      string     `json:"os_detected,omitempty"`
 	IPUpdatedAt     *time.Time `json:"ip_updated_at,omitempty"`
 	LastUpdated     time.Time  `json:"last_updated"`
 	Stale           bool       `json:"stale"`

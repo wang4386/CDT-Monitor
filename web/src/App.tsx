@@ -2,10 +2,10 @@ import { Children, cloneElement, isValidElement, lazy, Suspense, useCallback, us
 import type { CSSProperties, ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import {
-	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, Blocks, CalendarClock, Check, ChevronDown, ChevronRight, CircleDollarSign,
+	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, Blocks, CalendarClock, CalendarDays, Check, ChevronDown, ChevronRight, CircleDollarSign,
 	  Clock3, Cloud, Copy, Database, ExternalLink, Eye, EyeOff, FileClock, FileText, Fingerprint, Gauge,
 	  Globe2, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin, Waypoints,
-  Mail, Menu, Play, Plus, Power, RefreshCw, Save, Search, Server, Settings, ShieldCheck,
+  Mail, Menu, Play, Plus, Power, RefreshCw, Save, Search, Server, Settings, ShieldCheck, SquareTerminal,
   Trash2, UserCog, Webhook, X, Zap,
 } from 'lucide-react'
 import { APIError, api, fetchLatestReleaseFromGitHub, waitForJob } from './api'
@@ -13,19 +13,25 @@ import TimePicker from './TimePicker'
 import { ThemeMenu } from './Appearance'
 import { BackupSettings } from './BackupSettings'
 import { ExtensionsSettings, type ExtensionStatus } from './ExtensionsSettings'
+import { TerminalSettings } from './TerminalSettings'
 import { decodeCreationOptions, decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
 import { ElegantSelect, Field, Segmented, SelectField, ToggleRow, type SelectOption } from './controls'
+import { OSIconGlyph, resolveOSIcon } from './osIcons'
+import { AnimatedNumber } from './motion/AnimatedNumber'
+import { Presence } from './motion/Presence'
+import { useSpotlight } from './motion/useSpotlight'
 import {
   APIKeyRecord, Account, AccountSummary, Config, History, Job, LogEntry, PasskeyRecord,
   StatusResponse, SystemInfo, defaultConfig, emptyAccount,
 } from './types'
 
 type Phase = 'loading' | 'setup' | 'login' | 'dashboard' | 'fatal'
-type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string }
+type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string; leaving?: boolean }
 type PasskeyCeremony = { session_id: string; public_key: { publicKey: Record<string, unknown> } }
 
 const HistoryChart = lazy(() => import('./HistoryChart'))
 const DDNSExtension = lazy(() => import('./DDNSExtension'))
+const TerminalModal = lazy(() => import('./TerminalModal'))
 
 const regions: SelectOption[] = [
   ['cn-hongkong', '中国香港'], ['cn-hangzhou', '华东 1（杭州）'], ['cn-shanghai', '华东 2（上海）'],
@@ -55,7 +61,10 @@ export default function App() {
   const notify = useCallback((message: string, tone: Toast['tone'] = 'info') => {
     const id = Date.now() + Math.random()
     setToasts((current) => [...current, { id, message, tone }])
-    window.setTimeout(() => setToasts((current) => current.filter((item) => item.id !== id)), 4000)
+    window.setTimeout(() => setToasts((current) => current.map((item) => item.id === id ? { ...item, leaving: true } : item)), 4000)
+  }, [])
+  const dismissToast = useCallback((id: number) => {
+    setToasts((current) => current.filter((item) => item.id !== id))
   }, [])
 
   const loadDashboard = useCallback(async () => {
@@ -121,7 +130,8 @@ export default function App() {
         notify={notify}
         onLogout={() => setPhase('login')}
       />
-      {settingsOpen && config && (
+      <Presence show={settingsOpen && Boolean(config)}>
+        {config && settingsOpen && (
         <SettingsPanel
           initial={config}
           initialTab={settingsTab}
@@ -129,10 +139,15 @@ export default function App() {
           onSaved={(next) => { setConfig(next); setSettingsOpen(false); void refreshStatus(true) }}
           notify={notify}
         />
-      )}
-      {adminOpen && <AdminSettingsPanel onClose={() => setAdminOpen(false)} notify={notify} />}
-      {historyAccount && <HistoryModal account={historyAccount} onClose={() => setHistoryAccount(null)} />}
-      <ToastStack items={toasts} />
+        )}
+      </Presence>
+      <Presence show={adminOpen}>
+        {adminOpen && <AdminSettingsPanel onClose={() => setAdminOpen(false)} notify={notify} />}
+      </Presence>
+      <Presence show={Boolean(historyAccount)}>
+        {historyAccount && <HistoryModal account={historyAccount} onClose={() => setHistoryAccount(null)} />}
+      </Presence>
+      <ToastStack items={toasts} onDismiss={dismissToast} />
     </>
   )
 }
@@ -300,11 +315,14 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
 }) {
   const [configuringAccount, setConfiguringAccount] = useState<Account | null>(null)
   const [ddnsMembership, setDDNSMembership] = useState<Record<string, { record_id: number; name: string; color: string }>>({})
+  const [terminalEnabled, setTerminalEnabled] = useState(false)
+  const [terminalAccount, setTerminalAccount] = useState<AccountSummary | null>(null)
   useEffect(() => {
     let cancelled = false
     api<{ extensions: ExtensionStatus[] }>('/api/v1/extensions')
       .then(async (res) => {
         if (cancelled || !Array.isArray(res?.extensions)) return
+        setTerminalEnabled(res.extensions.some((ext) => ext.id === 'terminal' && ext.enabled))
         if (!res.extensions.some((ext) => ext.id === 'ddns' && ext.enabled)) return
         const m = await api<{ membership: Record<string, { record_id: number; name: string; color: string }> }>('/api/v1/extensions/ddns/membership')
         if (!cancelled && m?.membership && typeof m.membership === 'object') setDDNSMembership(m.membership)
@@ -316,6 +334,7 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
   const [busy, setBusy] = useState<Record<number, string>>({})
   const [mobileMenu, setMobileMenu] = useState(false)
   const [refreshingAll, setRefreshingAll] = useState(false)
+  const metricSpotlight = useSpotlight<HTMLElement>()
   const running = status.accounts.filter((account) => account.instance_status === 'Running').length
   const warning = status.accounts.filter((account) => account.over_threshold).length
   const used = typeof status.total_flow_used === 'number' && Number.isFinite(status.total_flow_used)
@@ -413,7 +432,7 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
       <header className="topbar">
         <div className="brand-lockup"><BrandMark /><div><b>CDT MONITOR</b><span>CONTROL PLANE</span></div></div>
         <div id="dashboard-actions" className={`topbar-actions ${mobileMenu ? 'open' : ''}`} aria-busy={refreshingAll}>
-          <div className={`heartbeat ${heartbeatAge > 180 ? 'heartbeat--warn' : ''}`}><i />{heartbeatAge > 180 ? '监控任务延迟' : '自动化运行中'}</div>
+          <div className={`heartbeat ${heartbeatAge > 180 ? 'heartbeat--warn' : ''}`}><i /><span className="shiny">{heartbeatAge > 180 ? '监控任务延迟' : '自动化运行中'}</span></div>
           <IconButton label={refreshingAll ? '正在强制刷新全部实例' : '强制刷新全部实例'} disabled={refreshingAll} onClick={() => void refreshAll()}>{refreshingAll ? <LoaderCircle className="spin" size={18} /> : <RefreshCw size={18} />}</IconButton>
           <ThemeMenu />
           <IconButton label="设置" onClick={openSettings}><Settings size={18} /></IconButton>
@@ -424,11 +443,11 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
       </header>
 
       <section className="overview-head"><div><p className="eyebrow">LIVE INFRASTRUCTURE</p><h1>资源控制台</h1><p className="muted">{new Date().toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' })}</p></div><div className="overview-time"><Clock3 size={17} /><span>上次任务</span><b>{status.system_last_run ? formatTime(status.system_last_run) : '尚未运行'}</b></div></section>
-      <section className="metric-strip">
-        <Metric icon={<Server />} label="实例总数" value={`${status.accounts.length}`} suffix="台" tone="blue" />
-        <Metric icon={<Activity />} label="运行中" value={`${running}`} suffix="台" tone="green" />
-        <Metric icon={<Gauge />} label="累计流量" value={used.toFixed(1)} suffix="GB" tone="cyan" />
-        <Metric icon={<AlertTriangle />} label="阈值告警" value={`${warning}`} suffix="项" tone="amber" />
+      <section className="metric-strip" ref={metricSpotlight.ref} onPointerMove={metricSpotlight.onPointerMove} onPointerLeave={metricSpotlight.onPointerLeave}>
+        <Metric icon={<Server />} label="实例总数" value={status.accounts.length} suffix="台" tone="blue" />
+        <Metric icon={<Activity />} label="运行中" value={running} suffix="台" tone="green" />
+        <Metric icon={<Gauge />} label="累计流量" value={used} decimals={1} suffix="GB" tone="cyan" />
+        <Metric icon={<AlertTriangle />} label="阈值告警" value={warning} suffix="项" tone="amber" />
       </section>
 
       <div className="section-heading"><div><p className="eyebrow">MANAGED INSTANCES</p><h2>实例与流量</h2></div><span>{status.accounts.length} 个配置</span></div>
@@ -436,10 +455,11 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
         <button className="empty-state" onClick={() => onSettings()}><Cloud /><h3>添加第一个云端实例</h3><p>进入设置完成 AccessKey 与实例信息配置</p><span>打开设置<ChevronRight size={16} /></span></button>
       ) : (
         <section className="account-grid">
-			          {status.accounts.map((account) => <AccountCard key={account.id} account={account} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} />)}
+				          {status.accounts.map((account, index) => <AccountCard key={account.id} account={account} index={index} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} terminalEntry={terminalEnabled} onTerminal={() => setTerminalAccount(account)} />)}
         </section>
       )}
-      {configuringAccount && (
+      <Presence show={Boolean(configuringAccount)}>
+        {configuringAccount && (
         <InstanceSettingsModal
           account={configuringAccount}
 	          timezone={config.timezone}
@@ -452,34 +472,54 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
           }}
           notify={notify}
         />
-      )}
-			      {ipSelection && <PublicIPModal account={ipSelection.account} anchor={ipSelection.anchor} instanceID={config.accounts.find((item) => item.id === ipSelection.account.id)?.instance_id || ''} onClose={() => setIPSelection(null)} />}
+        )}
+      </Presence>
+      <Presence show={Boolean(ipSelection)}>
+        {ipSelection && <PublicIPModal account={ipSelection.account} anchor={ipSelection.anchor} instanceID={config.accounts.find((item) => item.id === ipSelection.account.id)?.instance_id || ''} onClose={() => setIPSelection(null)} />}
+      </Presence>
+      <Presence show={Boolean(terminalAccount)}>
+        {terminalAccount && (
+        <Suspense fallback={null}>
+          <TerminalModal account={terminalAccount} onClose={() => setTerminalAccount(null)} notify={notify} />
+        </Suspense>
+        )}
+      </Presence>
     </main>
   )
 }
 
-function AccountCard({ account, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS }: { account: AccountSummary; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void }) {
+function AccountCard({ account, index, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS, terminalEntry, onTerminal }: { account: AccountSummary; index: number; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void; terminalEntry?: boolean; onTerminal?: () => void }) {
   const statusTone = statusClass(account.instance_status)
+  const osIcon = resolveOSIcon(account.os_detected, account.os_name)
   const currency = account.currency === 'USD' ? '$' : '¥'
   const hasBilling = account.monthly_cost !== undefined || account.balance !== undefined
   const effectiveKeepAlive = account.keep_alive != null ? account.keep_alive : keepAlive
+  const spotlight = useSpotlight<HTMLElement>()
+  const cardStyle = { '--i': index } as CSSProperties
+  const progress = Number.isFinite(account.percentage) ? Math.max(0, Math.min(100, account.percentage)) / 100 : 0
+  const progressStyle = {
+    '--p': progress,
+    '--clip-remainder': `${100 - progress * 100}%`,
+    clipPath: `inset(0 ${100 - progress * 100}% 0 0 round 99px)`,
+  } as CSSProperties
   return (
-    <article className={`glass-card account-card ${account.over_threshold ? 'account-card--alert' : ''}`}>
+    <article ref={spotlight.ref} onPointerMove={spotlight.onPointerMove} onPointerLeave={spotlight.onPointerLeave} style={cardStyle} className={`glass-card account-card ${account.over_threshold ? 'account-card--alert' : ''}`}>
 	      <header className="account-card__header">
-        <div className={`status-icon ${statusTone}`}><Server size={20} /></div>
-	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><i style={{ background: ddnsEntry.color || '#64748b' }} /><Waypoints size={13} />DDNS</button>}</div></div>
+        {osIcon ? <div className="status-icon" style={{ color: osIcon.color, background: osIcon.tint }} title={account.os_detected || account.os_name}><OSIconGlyph def={osIcon} /></div> : <div className={`status-icon ${statusTone}`}><Server size={20} /></div>}
+	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><Waypoints size={13} />DDNS<i style={{ background: ddnsEntry.color || '#64748b' }} /></button>}</div></div>
         <div className="account-card__side">
           <div className={`status-pill ${statusTone}`}><i />{statusLabel(account.instance_status)}</div>
-          {billingEnabled && <div className="account-billing" aria-label="账单与余额"><div><span>本月费用</span><b>{account.monthly_cost === undefined ? '待同步' : `${currency}${account.monthly_cost.toFixed(2)}`}</b></div><div><span>账户余额</span><b>{account.balance === undefined ? '待同步' : `${currency}${account.balance.toFixed(2)}`}</b></div><small className={account.billing_error ? 'billing-error' : ''}>{account.billing_error || (hasBilling ? '已同步' : '待同步')}</small></div>}
+          {billingEnabled && <div className="account-billing" aria-label="账单与余额"><div><span>本月费用</span><b><AnimatedNumber value={account.monthly_cost} decimals={2} prefix={currency} placeholder="待同步" /></b></div><div><span>账户余额</span><b><AnimatedNumber value={account.balance} decimals={2} prefix={currency} placeholder="待同步" /></b></div><small className={account.billing_error ? 'billing-error' : ''}>{account.billing_error || (hasBilling ? '已同步' : busy === 'refresh' ? <span className="shiny">同步中</span> : '待同步')}</small></div>}
         </div>
       </header>
-      <div className="traffic-value"><div><span>{sharedTraffic ? '本月 CDT 流量 · 账号共享' : '本月 CDT 流量'}</span><strong>{account.flow_used.toFixed(2)}</strong><small> / {account.flow_total.toFixed(0)} GB</small></div><button className="mini-icon" onClick={onHistory} aria-label="查看历史流量"><HistoryIcon size={17} /></button></div>
-      <div className="progress-track"><i style={{ width: `${Math.min(100, account.percentage)}%` }} className={account.over_threshold ? 'danger' : account.percentage >= account.threshold * .8 ? 'warning' : ''} /></div>
-      <div className="progress-meta"><span>{account.percentage.toFixed(2)}% 已使用</span><span>阈值 {account.threshold}%</span></div>
+      <div className="traffic-value"><div><span>{sharedTraffic ? '本月 CDT 流量 · 账号共享' : '本月 CDT 流量'}</span><strong><AnimatedNumber value={account.flow_used} decimals={2} /></strong><small> / {account.flow_total.toFixed(0)} GB</small></div><button className="mini-icon" onClick={onHistory} aria-label="查看历史流量"><HistoryIcon size={17} /></button></div>
+      <div className="progress-track"><i style={progressStyle} className={account.over_threshold ? 'danger' : account.percentage >= account.threshold * .8 ? 'warning' : ''} /></div>
+      <div className="progress-meta"><span><AnimatedNumber value={account.percentage} decimals={2} suffix="%"/> 已使用</span><span>阈值 {account.threshold}%</span></div>
       <footer className="account-card__footer">
         <span className={account.stale ? 'stale' : ''}><Clock3 size={14} />{account.last_updated ? formatTime(account.last_updated) : '等待首次同步'}</span>
         <div className="control-group">
           <IconButton label="实例设置" onClick={onConfigure}><Settings /></IconButton>
+          {terminalEntry && <IconButton label="在线终端" onClick={() => onTerminal?.()}><SquareTerminal /></IconButton>}
           <IconButton label="刷新实例" disabled={!!busy} onClick={() => onAction('refresh')}>{busy === 'refresh' ? <LoaderCircle className="spin" /> : <RefreshCw />}</IconButton>
           {account.instance_status === 'Stopped' && <IconButton label="开机" disabled={!!busy} tone="positive" onClick={() => onAction('start')}>{busy === 'start' ? <LoaderCircle className="spin" /> : <Play />}</IconButton>}
           {account.instance_status === 'Running' && <IconButton label={effectiveKeepAlive ? '保活启用，不能关机' : '关机'} disabled={!!busy || effectiveKeepAlive} tone="danger" onClick={() => onAction('stop')}>{busy === 'stop' ? <LoaderCircle className="spin" /> : <Power />}</IconButton>}
@@ -671,7 +711,7 @@ function InstanceSettingsModal({
 }
 
 function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { initial: Config; initialTab?: string; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
-  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'extensions' | 'ddns' | 'logs' | 'about'>((initialTab as 'general' | undefined) || 'general')
+  const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'extensions' | 'ddns' | 'terminal' | 'logs' | 'about'>((initialTab as 'general' | undefined) || 'general')
   const [config, setConfig] = useState<Config>(() => structuredClone(initial))
   const [busy, setBusy] = useState(false)
   const [enabledExtensions, setEnabledExtensions] = useState<string[]>([])
@@ -679,7 +719,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
   const syncEnabledExtensions = useCallback((list: ExtensionStatus[]) => {
     const active = list.filter((ext) => ext.enabled).map((ext) => ext.id)
     setEnabledExtensions(active)
-    setTab((current) => (current === 'ddns' && !active.includes('ddns') ? 'extensions' : current))
+    setTab((current) => ((current === 'ddns' && !active.includes('ddns')) || (current === 'terminal' && !active.includes('terminal')) ? 'extensions' : current))
   }, [])
 
   useEffect(() => {
@@ -693,6 +733,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
   }, [syncEnabledExtensions])
 
   const ddnsEnabled = enabledExtensions.includes('ddns')
+  const terminalEnabled = enabledExtensions.includes('terminal')
 
   const save = async () => {
     setBusy(true)
@@ -718,6 +759,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
     ['backup', <Archive />, '备份'],
     ['extensions', <Blocks />, '扩展'],
     ...(ddnsEnabled ? [['ddns', <Waypoints />, 'DDNS'] as const] : []),
+    ...(terminalEnabled ? [['terminal', <SquareTerminal />, '终端'] as const] : []),
     ['logs', <FileClock />, '日志'],
     ['about', <Info />, '关于'],
   ]
@@ -727,7 +769,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
       <section className="settings-panel">
         <header><div><p className="eyebrow">SYSTEM PREFERENCES</p><h2>控制台设置</h2></div><IconButton label="关闭" onClick={onClose}><X /></IconButton></header>
         <nav className="settings-tabs">{tabs.map(([value, icon, label]) => <button key={value} className={tab === value ? 'active' : ''} onClick={() => setTab(value)}>{icon}{label}</button>)}</nav>
-        <div className="settings-content">
+        <div className="settings-content" key={tab} data-motion-tab>
           {tab === 'general' && <GeneralSettings config={config} onChange={setConfig} />}
           {tab === 'accounts' && <AccountSettings config={config} onChange={setConfig} />}
           {tab === 'notify' && <NotificationSettings config={config} onChange={setConfig} notify={notify} />}
@@ -737,7 +779,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
             <ExtensionsSettings
               notify={notify}
               onStatusChange={syncEnabledExtensions}
-              onOpenExtension={(id) => { if (id === 'ddns') setTab('ddns') }}
+              onOpenExtension={(id) => { if (id === 'ddns') setTab('ddns'); if (id === 'terminal') setTab('terminal') }}
             />
           )}
           {tab === 'ddns' && ddnsEnabled && (
@@ -745,6 +787,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
               <DDNSExtension accounts={initial.accounts} notify={notify} />
             </Suspense>
           )}
+          {tab === 'terminal' && terminalEnabled && <TerminalSettings notify={notify} />}
           {tab === 'logs' && <LogSettings notify={notify} />}
           {tab === 'about' && <AboutSettings notify={notify} />}
         </div>
@@ -845,18 +888,25 @@ function ScheduleOrchestrator({ enabled, mode, startTime, stopTime, startCron, s
   return <section className="schedule-orchestrator" aria-label="定时任务编排">
     <header className="schedule-orchestrator__head"><div className="schedule-orchestrator__title"><span><CalendarClock size={17} /></span><div><h3>定时任务编排</h3><p>{mode === 'simple' ? '按每日时间开机与关机' : '按 Cron 表达式执行开机与关机'}</p></div></div><label className="schedule-enabled"><span>启用</span><input type="checkbox" checked={enabled} onChange={(event) => onChange({ schedule_enabled: event.target.checked })} /><i><em /></i></label></header>
     <div className="schedule-orchestrator__mode" role="group" aria-label="定时任务模式" data-mode={mode}><span className="schedule-orchestrator__thumb" aria-hidden="true" /><button type="button" aria-pressed={mode === 'simple'} onClick={() => onChange({ schedule_mode: 'simple' })}>简单</button><button type="button" aria-pressed={mode === 'advanced'} onClick={() => onChange({ schedule_mode: 'advanced' })}>进阶</button></div>
-    {enabled && (mode === 'simple' ? <div className="schedule-time-grid"><TimePicker label="开机时间" value={startTime} onChange={(value) => onChange({ start_time: value })} /><TimePicker label="关机时间" value={stopTime} onChange={(value) => onChange({ stop_time: value })} /></div> : <div className="cron-schedules"><CronScheduleEditor label="定时开机" value={startCron} timezone={timezone} defaultCron="0 0 1 * *" onChange={(value) => onChange({ start_cron: value })} /><CronScheduleEditor label="定时关机" value={stopCron} timezone={timezone} defaultCron="0 0 15 * *" onChange={(value) => onChange({ stop_cron: value })} /></div>)}
+    {enabled && (mode === 'simple' ? <div className="schedule-time-grid"><TimePicker label="开机时间" value={startTime} onChange={(value) => onChange({ start_time: value })} /><TimePicker label="关机时间" value={stopTime} onChange={(value) => onChange({ stop_time: value })} /></div> : <div className="cron-schedules"><CronScheduleEditor tone="start" label="定时开机" value={startCron} timezone={timezone} defaultCron="0 0 1 * *" onChange={(value) => onChange({ start_cron: value })} /><CronScheduleEditor tone="stop" label="定时关机" value={stopCron} timezone={timezone} defaultCron="0 0 15 * *" onChange={(value) => onChange({ stop_cron: value })} /></div>)}
   </section>
 }
 
-function CronScheduleEditor({ label, value, timezone, defaultCron, onChange }: { label: string; value: string; timezone: string; defaultCron: string; onChange: (value: string) => void }) {
-  const selectId = useId()
-  const daySelectId = useId()
-  const [preview, setPreview] = useState<string[]>([])
+function CronScheduleEditor({ label, value, timezone, defaultCron, tone, onChange }: { label: string; value: string; timezone: string; defaultCron: string; tone: 'start' | 'stop'; onChange: (value: string) => void }) {
+  const [dayOpen, setDayOpen] = useState(false)
+  const [preview, setPreview] = useState<{ expression: string; mode: string; occurrences: string[] }>({ expression: '', mode: '', occurrences: [] })
+  const [previewOpen, setPreviewOpen] = useState(false)
   const [previewError, setPreviewError] = useState('')
   const [previewBusy, setPreviewBusy] = useState(false)
   const [mode, setMode] = useState<'off' | 'daily' | 'weekly' | 'monthly' | 'custom'>(() => cronMode(value))
-  useEffect(() => setMode(cronMode(value)), [value])
+  const dayPanelRef = useRef<HTMLDivElement>(null)
+  const previewSeqRef = useRef(0)
+  const previewAbortRef = useRef<AbortController | null>(null)
+  useEffect(() => { setMode(cronMode(value)); setDayOpen(false) }, [value])
+  // 内联展开后滚入视野，避免底部编辑器被吸底保存栏裁切
+  useEffect(() => {
+    if (dayOpen) dayPanelRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [dayOpen])
   const parts = (value || defaultCron).trim().split(/\s+/)
   const minute = /^\d+$/.test(parts[0] || '') ? Number(parts[0]) : 0
   const hour = /^\d+$/.test(parts[1] || '') ? Number(parts[1]) : 0
@@ -879,38 +929,103 @@ function CronScheduleEditor({ label, value, timezone, defaultCron, onChange }: {
     value,
     label: value === '0' ? '周日' : `周${['一', '二', '三', '四', '五', '六'][Number(value) - 1]}`,
   }))
-  const previewPlan = async () => {
+  const customFields = value.trim() ? value.trim().split(/\s+/) : []
+  const customValid = customFields.length === 5 && customFields.every((field) => /^[\d*][\d*/,-]*$/.test(field))
+  const fetchPreview = async (expression: string) => {
+    // 取消上一次请求并用序列号兜底，避免慢请求覆盖新结果
+    previewAbortRef.current?.abort()
+    const controller = new AbortController()
+    previewAbortRef.current = controller
+    const seq = ++previewSeqRef.current
+    setPreviewBusy(true)
+    try {
+      const result = await api<{ occurrences: string[] }>('/api/v1/schedules/preview', { method: 'POST', body: JSON.stringify({ expression, timezone, count: 3 }), signal: controller.signal })
+      if (seq !== previewSeqRef.current) return
+      setPreview({ expression, mode: cronMode(expression), occurrences: result.occurrences })
+      setPreviewError('')
+    } catch (error) {
+      if (seq !== previewSeqRef.current || (error instanceof Error && error.name === 'AbortError')) return
+      // 保留上次有效预览（降透明度展示），避免手写中途非法时面板跳动
+      setPreviewError(error instanceof Error ? error.message : '表达式无法预览')
+    } finally {
+      if (seq === previewSeqRef.current) setPreviewBusy(false)
+    }
+  }
+  const togglePreview = async () => {
+    if (previewOpen) { setPreviewOpen(false); return }
+    setPreviewOpen(true)
     if (!value.trim()) {
-      setPreview([])
       setPreviewError('先选择或输入一个表达式')
       return
     }
-    setPreviewBusy(true)
-    setPreviewError('')
-    try {
-      const result = await api<{ occurrences: string[] }>('/api/v1/schedules/preview', { method: 'POST', body: JSON.stringify({ expression: value, timezone, count: 5 }) })
-      setPreview(result.occurrences.map((item) => formatScheduleTime(item, timezone)))
-    } catch (error) {
-      setPreview([])
-      setPreviewError(error instanceof Error ? error.message : '表达式无法预览')
-    } finally {
-      setPreviewBusy(false)
-    }
+    await fetchPreview(value)
   }
+  // 预览展开时表达式变化（切周期/改时间/手写）实时刷新预期结果
+  useEffect(() => {
+    if (!previewOpen || !value.trim()) return
+    // 切周期/改时间立即刷新，只有手写表达式防抖，避免旧结果停留
+    const timer = setTimeout(() => { void fetchPreview(value) }, mode === 'custom' ? 300 : 0)
+    return () => clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value, previewOpen])
   return <div className="cron-editor">
-    <div className="cron-editor__head"><div><label>{label}</label><span>五字段：分 时 日 月 周</span></div><button type="button" className="button button--secondary button--small cron-preview-button" disabled={previewBusy || !value} onClick={() => void previewPlan()}>{previewBusy ? <LoaderCircle className="spin" /> : <CalendarClock />}预览</button></div>
-    <div className="cron-editor__row">
-      <div className="cron-select"><ElegantSelect id={selectId} value={mode} options={[{ value: 'off', label: '不启用' }, { value: 'daily', label: '每天' }, { value: 'weekly', label: '每周' }, { value: 'monthly', label: '每月' }, { value: 'custom', label: '自定义' }]} onChange={(next) => updateMode(next as typeof mode)} searchable={false} searchPlaceholder="" /></div>
-      {mode === 'custom' ? <input className="cron-expression" aria-label={`${label}表达式`} value={value} placeholder="0 0 1 * *" onChange={(event) => onChange(event.target.value)} /> : mode !== 'off' ? <div className="cron-schedule-fields">
-        <TimePicker label={`${label}时间`} value={time} onChange={updateTime} />
-        {mode === 'monthly' && <div className="cron-select cron-select--day"><ElegantSelect id={daySelectId} value={day} options={Array.from({ length: 31 }, (_, index) => ({ value: String(index + 1), label: `${index + 1}日` }))} onChange={updateDay} searchable={false} searchPlaceholder="" /></div>}
-        {mode === 'weekly' && <div className="cron-select cron-select--day"><ElegantSelect id={daySelectId} value={weekday} options={weekdayOptions} onChange={updateWeekday} searchable={false} searchPlaceholder="" /></div>}
-      </div> : <span className="cron-disabled">未启用</span>}
+    <div className="cron-editor__head">
+      <i className={`cron-editor__dot cron-editor__dot--${tone}${mode === 'off' ? ' is-off' : ''}`} aria-hidden="true" />
+      <label>{label}</label>
+      {value && mode !== 'custom' && <code className="cron-chip">{value}</code>}
+      {mode === 'off' ? <span className="cron-off-label">未开启</span> : <button type="button" className={`button button--small cron-preview-button${previewOpen ? ' is-open' : ''}`} disabled={previewBusy || !value} aria-expanded={previewOpen} onClick={() => void togglePreview()}>{previewBusy ? <LoaderCircle className="spin" /> : <CalendarClock />}{previewOpen ? '收起' : '预览'}</button>}
     </div>
-    {value && <code className="cron-expression-preview">{value}</code>}
-    {previewError && <p className="cron-feedback cron-feedback--error"><AlertTriangle size={14} />{previewError}</p>}
-    {preview.length > 0 && <div className="cron-preview"><span>未来 5 次 · {timezone}</span>{preview.map((item) => <time key={item}>{item}</time>)}</div>}
+    <Segmented value={mode} options={[['off', '关闭'], ['daily', '每天'], ['weekly', '每周'], ['monthly', '每月'], ['custom', '自定']]} onChange={(next) => updateMode(next as typeof mode)} />
+    {mode === 'daily' && <div className="cron-param cron-param--time"><span><Clock3 size={16} aria-hidden="true" />执行时间</span><TimePicker label={`${label}时间`} value={time} onChange={updateTime} /></div>}
+    {(mode === 'weekly' || mode === 'monthly') && <>
+      <div className="cron-param-grid">
+        <button type="button" className={`cron-day-trigger${dayOpen ? ' is-open' : ''}`} aria-expanded={dayOpen} onClick={() => setDayOpen((open) => !open)}><CalendarDays size={16} aria-hidden="true" /><span>{mode === 'monthly' ? `每月${day}日` : weekdayOptions.find((option) => option.value === weekday)?.label}</span><ChevronDown size={16} aria-hidden="true" /></button>
+        <TimePicker label={`${label}时间`} value={time} onChange={updateTime} />
+      </div>
+      {dayOpen && (mode === 'weekly'
+        ? <div className="cron-day-panel" ref={dayPanelRef}><span>选择每周执行日</span><div className="cron-weekday-strip">{weekdayOptions.map((option) => <button type="button" key={option.value} className={weekday === option.value ? 'active' : ''} aria-pressed={weekday === option.value} onClick={() => { updateWeekday(option.value); setDayOpen(false) }}>{option.label.replace('周', '')}</button>)}</div></div>
+        : <div className="cron-day-panel" ref={dayPanelRef}><span>选择每月执行日期</span><div className="cron-monthday-grid">{Array.from({ length: 31 }, (_, index) => String(index + 1)).map((value) => <button type="button" key={value} className={day === value ? 'active' : ''} aria-pressed={day === value} onClick={() => { updateDay(value); setDayOpen(false) }}>{value}</button>)}</div></div>)}
+    </>}
+    {mode === 'custom' && <div className="cron-custom">
+      <input className="cron-expression" aria-label={`${label}表达式`} value={value} placeholder="0 0 1 * *" onChange={(event) => onChange(event.target.value)} />
+      <div className="cron-custom__meta">
+        <span className="cron-field-chips">{['分', '时', '日', '月', '周'].map((field) => <i key={field}>{field}</i>)}</span>
+        <span className={customValid ? 'cron-valid' : 'cron-invalid'}>{customValid ? '5 字段有效' : '需 5 个字段'}</span>
+      </div>
+    </div>}
+    {previewOpen && <div className="cron-preview-panel">
+      {preview.occurrences.length > 0 && <>
+        <div className="cron-preview-panel__head"><span>预计接下来 3 次执行</span><code>{preview.expression}</code></div>
+        <div className={`cron-preview-chips${previewError || previewBusy || preview.expression !== value ? ' is-stale' : ''}`}>{preview.occurrences.map((item, index) => <time key={item}>{formatOccurrence(item, timezone, preview.mode, index)}</time>)}</div>
+      </>}
+      {previewError
+        ? <p className="cron-feedback cron-feedback--error"><AlertTriangle size={14} />{previewError}</p>
+        : preview.occurrences.length === 0 && <p className="cron-feedback">正在计算…</p>}
+    </div>}
   </div>
+}
+
+function formatOccurrence(value: string, timezone: string, mode: string, index: number) {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', weekday: 'short' }).formatToParts(date)
+  const get = (type: string) => parts.find((part) => part.type === type)?.value || ''
+  const clock = `${get('hour')}:${get('minute')}`
+  const todayParts = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date())
+  const tget = (type: string) => Number(todayParts.find((part) => part.type === type)?.value || 0)
+  const diffDays = Math.round((Date.UTC(Number(get('year')), Number(get('month')) - 1, Number(get('day'))) - Date.UTC(tget('year'), tget('month') - 1, tget('day'))) / 86400000)
+  const weekdayLabel = { Mon: '周一', Tue: '周二', Wed: '周三', Thu: '周四', Fri: '周五', Sat: '周六', Sun: '周日' }[get('weekday')] || ''
+  if (mode === 'weekly') {
+    const prefix = diffDays < 7 ? '下' : diffDays < 14 ? '下下' : `${Math.round(diffDays / 7)}周后 `
+    return `${prefix}${weekdayLabel} ${clock}`
+  }
+  if (mode === 'monthly') {
+    const monthDiff = (Number(get('year')) - tget('year')) * 12 + Number(get('month')) - tget('month')
+    const prefix = monthDiff <= 0 ? '本月' : monthDiff === 1 ? '下月' : `${monthDiff}个月后 `
+    return `${prefix}${Number(get('day'))}日 ${clock}`
+  }
+  const prefix = diffDays <= 0 ? '今天' : diffDays === 1 ? '明天' : diffDays === 2 ? '后天' : diffDays <= 7 ? `${diffDays}天后` : `${Number(get('month'))}月${Number(get('day'))}日`
+  return `${prefix} ${clock}`
 }
 
 function cronMode(value: string): 'off' | 'daily' | 'weekly' | 'monthly' | 'custom' {
@@ -1011,7 +1126,9 @@ function NotificationSettings({ config, onChange, notify }: { config: Config; on
       <button className="button button--secondary" disabled={testing} onClick={() => void test()}>{testing ? <LoaderCircle className="spin" /> : <Bell />}发送测试</button>
       <button className="button button--secondary" disabled={testingDaily} onClick={() => void testDailyReport()}>{testingDaily ? <LoaderCircle className="spin" /> : <FileText />}发送日报测试</button>
     </div>
-    {modal && <WebhookTemplateModal name={modal.name} provider={modal.provider} form={form} onChange={setForm} onClose={() => setModal(null)} onApply={applyTemplate} />}
+    <Presence show={Boolean(modal)}>
+      {modal && <WebhookTemplateModal name={modal.name} provider={modal.provider} form={form} onChange={setForm} onClose={() => setModal(null)} onApply={applyTemplate} />}
+    </Presence>
   </div>
 }
 
@@ -1078,7 +1195,7 @@ function LogSettings({ notify }: { notify: (message: string, tone?: Toast['tone'
   }, [notify, tab])
   useEffect(() => { void load() }, [load])
   const clear = async () => { try { await api(`/api/v1/logs?tab=${tab}`, { method: 'DELETE', body: '{}' }); setLogs([]); await load(); notify('日志已清空', 'success') } catch (cause) { notify(cause instanceof Error ? cause.message : '日志清理失败', 'error') } }
-  return <div className="settings-section"><div className="section-title-row"><SectionTitle icon={<FileClock />} title="运行日志" subtitle="EVENT STREAM" /><div className="log-actions"><Segmented value={tab} options={[['action', '动作'], ['heartbeat', '心跳']]} onChange={(value) => setTab(value as typeof tab)} /><IconButton label="清空" tone="danger" onClick={() => void clear()}><Trash2 /></IconButton></div></div><div className="log-list">{logs.length === 0 && <div className="subtle-empty"><FileClock />暂无日志</div>}{logs.map((log) => <div className="log-row" key={log.id}><i className={`log-dot log-dot--${log.type}`} /><div><p>{log.message}</p><span>{formatDate(log.created_at)} · {log.type.toUpperCase()}</span></div></div>)}</div></div>
+  return <div className="settings-section"><div className="section-title-row"><SectionTitle icon={<FileClock />} title="运行日志" subtitle="EVENT STREAM" /><div className="log-actions"><Segmented value={tab} options={[['action', '动作'], ['heartbeat', '心跳']]} onChange={(value) => setTab(value as typeof tab)} /><IconButton label="清空" tone="danger" onClick={() => void clear()}><Trash2 /></IconButton></div></div><div className="log-list">{logs.length === 0 && <div className="subtle-empty"><FileClock />暂无日志</div>}{logs.map((log, index) => <div className={`log-row ${index < 12 ? 'log-row--stagger' : ''}`} key={log.id} style={{ '--i': Math.min(index, 11) } as CSSProperties}><i className={`log-dot log-dot--${log.type}`} /><div><p>{log.message}</p><span>{formatDate(log.created_at)} · {log.type.toUpperCase()}</span></div></div>)}</div></div>
 }
 
 function AdminSettingsPanel({ onClose, notify }: { onClose: () => void; notify: (message: string, tone?: Toast['tone']) => void }) {
@@ -1186,13 +1303,13 @@ function HistoryModal({ account, onClose }: { account: AccountSummary; onClose: 
 
 function BrandMark() { return <span className="brand-mark"><Cloud size={21} /></span> }
 function StepDots({ current }: { current: number }) { return <div className="step-dots">{[0, 1, 2].map((step) => <i className={step <= current ? 'active' : ''} key={step} />)}</div> }
-function Metric({ icon, label, value, suffix, tone = 'neutral' }: { icon: React.ReactNode; label: string; value: string; suffix: string; tone?: string }) { return <article className={`metric metric--${tone}`}><span className="metric-icon">{icon}</span><div><label>{label}</label><strong>{value}<small>{suffix}</small></strong></div></article> }
+function Metric({ icon, label, value, decimals = 0, suffix, tone = 'neutral' }: { icon: React.ReactNode; label: string; value: number; decimals?: number; suffix: string; tone?: string }) { return <article className={`metric metric--${tone}`}><span className="metric-icon">{icon}</span><div><label>{label}</label><strong><AnimatedNumber value={value} decimals={decimals} /><small>{suffix}</small></strong></div></article> }
 function SectionTitle({ icon, title, subtitle }: { icon: React.ReactNode; title: string; subtitle: string }) { return <div className="section-title"><span>{icon}</span><div><p>{subtitle}</p><h3>{title}</h3></div></div> }
 
 
 function PasswordField({ label, value, visible, onVisible, onChange, autoComplete }: { label: string; value: string; visible: boolean; onVisible: () => void; onChange: (value: string) => void; autoComplete: string }) { return <Field label={label}><LockKeyhole size={17} /><input type={visible ? 'text' : 'password'} value={value} onChange={(event) => onChange(event.target.value)} autoComplete={autoComplete} /><button type="button" className="input-action" onClick={onVisible} aria-label={visible ? '隐藏密码' : '显示密码'}>{visible ? <EyeOff /> : <Eye />}</button></Field> }
 function IconButton({ label, title, children, onClick, disabled, tone = 'default', className = '', ariaExpanded, ariaControls }: { label: string; title?: string; children: React.ReactNode; onClick: () => void; disabled?: boolean; tone?: string; className?: string; ariaExpanded?: boolean; ariaControls?: string }) { return <button className={`icon-button icon-button--${tone} ${className}`} aria-label={label} aria-expanded={ariaExpanded} aria-controls={ariaControls} title={title || label} onClick={onClick} disabled={disabled}>{children}</button> }
-function ToastStack({ items }: { items: Toast[] }) { return <div className="toast-stack" aria-live="polite">{items.map((toast) => <div className={`toast toast--${toast.tone}`} key={toast.id}>{toast.tone === 'success' ? <Check /> : toast.tone === 'error' ? <AlertTriangle /> : <Activity />}{toast.message}</div>)}</div> }
+function ToastStack({ items, onDismiss }: { items: Toast[]; onDismiss: (id: number) => void }) { return <div className="toast-stack" aria-live="polite">{items.map((toast) => <Presence key={toast.id} show={!toast.leaving} duration={180} onExited={() => onDismiss(toast.id)}><div className={`toast toast--${toast.tone}`} key={toast.id}>{toast.tone === 'success' ? <Check /> : toast.tone === 'error' ? <AlertTriangle /> : <Activity />}{toast.message}</div></Presence>)}</div> }
 
 function statusClass(status: string) { if (status === 'Running') return 'positive'; if (status === 'Stopped') return 'negative'; if (status === 'Starting' || status === 'Stopping' || status === 'Pending') return 'warning'; return 'neutral' }
 function statusLabel(status: string) { return ({ Running: '运行中', Stopped: '已停止', Starting: '启动中', Stopping: '停止中', Pending: '等待中', Unknown: '未知' } as Record<string, string>)[status] || status }

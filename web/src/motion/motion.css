@@ -1,0 +1,175 @@
+.animated-number {
+  position: relative;
+  display: inline-grid;
+  vertical-align: baseline;
+  font-variant-numeric: tabular-nums;
+}
+
+.animated-number__value,
+.animated-number__placeholder {
+  grid-area: 1 / 1;
+  transition: opacity var(--duration-micro) ease;
+}
+
+.animated-number__value { opacity: 0; }
+.animated-number__value.is-visible { opacity: 1; }
+.animated-number__placeholder { opacity: 0; white-space: nowrap; }
+.animated-number__placeholder.is-visible { opacity: 1; }
+
+.segmented {
+  position: relative;
+  isolation: isolate;
+}
+
+.segmented__thumb {
+  position: absolute;
+  z-index: 0;
+  top: 4px;
+  bottom: 4px;
+  border-radius: 9px;
+  background: var(--surface-raised);
+  box-shadow: 0 4px 12px -8px rgba(0,0,0,.4), inset 0 0 0 1px var(--inner-line);
+  opacity: 0;
+  transition: left var(--duration-base) var(--ease-emphasis), width var(--duration-base) var(--ease-emphasis);
+  pointer-events: none;
+}
+
+.segmented__thumb.is-ready { opacity: 1; }
+.segmented button { position: relative; z-index: 1; background: transparent; }
+.segmented:has(.segmented__thumb.is-ready) button.active { background: transparent; box-shadow: none; }
+
+.metric-strip::before,
+.account-card::before {
+  content: "";
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(360px circle at var(--mx, 50%) var(--my, 50%), var(--spotlight), transparent 72%);
+  opacity: 0;
+  transition: opacity var(--duration-panel) ease;
+  pointer-events: none;
+}
+
+.metric-strip > * { position: relative; z-index: 1; }
+.account-card > * { position: relative; z-index: 1; }
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .metric-strip:hover::before,
+  .account-card:hover::before { opacity: 1; }
+}
+
+.status-pill.warning i {
+  animation: status-dot-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes status-dot-pulse {
+  50% { opacity: .45; transform: scale(.78); }
+}
+
+.shiny {
+  color: currentColor;
+  background-image: linear-gradient(105deg, currentColor 0%, currentColor 38%, var(--shiny-highlight) 50%, currentColor 62%, currentColor 100%);
+  background-size: 240% 100%;
+  background-position: 100% 50%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: shiny-sweep 2.4s linear infinite;
+}
+
+@keyframes shiny-sweep {
+  to { background-position: -140% 50%; }
+}
+
+.settings-content[data-motion-tab] { animation: tab-in 180ms var(--ease-out) both; }
+
+@keyframes tab-in {
+  from { opacity: .35; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.log-row--stagger {
+  animation: list-row-in .34s var(--ease-out) both;
+  animation-delay: calc(min(var(--i, 0), 11) * var(--stagger-step));
+}
+
+@keyframes list-row-in {
+  from { opacity: 0; transform: translateY(7px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.presence { display: contents; }
+.presence.is-leaving,
+.presence[aria-hidden="true"],
+.presence[aria-hidden="true"] > * {
+  pointer-events: none !important;
+}
+
+.presence.is-leaving > .modal-layer {
+  animation: presence-modal-exit var(--duration-exit) ease-in both !important;
+}
+
+.presence.is-leaving > .modal-layer > :not(.modal-scrim) {
+  animation: none !important;
+}
+
+.presence.is-leaving > .modal-layer .modal-scrim {
+  animation: presence-scrim-exit var(--duration-exit) ease-in both !important;
+}
+
+.presence.is-leaving > .toast {
+  animation: presence-toast-exit var(--duration-micro) ease-in both !important;
+}
+
+@keyframes presence-modal-exit {
+  from { opacity: 1; transform: translateY(0) scale(1); }
+  to { opacity: 0; transform: translateY(8px) scale(.99); }
+}
+
+@keyframes presence-scrim-exit {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes presence-toast-exit {
+  from { opacity: 1; transform: translateX(0) scale(1); }
+  to { opacity: 0; transform: translateX(10px) scale(.99); }
+}
+
+:root { view-transition-name: root; }
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 220ms;
+  animation-timing-function: var(--ease-out);
+}
+
+::view-transition-old(root) { animation-name: theme-crossfade-out; }
+::view-transition-new(root) { animation-name: theme-crossfade-in; }
+
+@keyframes theme-crossfade-out { to { opacity: 0; } }
+@keyframes theme-crossfade-in { from { opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .animated-number__value,
+  .animated-number__placeholder { transition-duration: .001ms !important; }
+  .metric-strip::before,
+  .account-card::before { transition-duration: .001ms !important; }
+  .shiny,
+  .status-pill.warning i,
+  .log-row--stagger,
+  .settings-content[data-motion-tab],
+  .presence.is-leaving > .modal-layer,
+  .presence.is-leaving > .modal-layer .modal-scrim,
+  .presence.is-leaving > .toast,
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none !important;
+  }
+  .segmented__thumb { transition-duration: .001ms !important; }
+}
+
+@media (max-width: 640px) {
+  .select-chevron, .time-picker__chevron { display: none; }
+}

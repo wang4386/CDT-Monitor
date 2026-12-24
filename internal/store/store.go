@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/wang4386/CDT-Monitor/internal/security"
@@ -17,6 +18,10 @@ type Store struct {
 	db      *sql.DB
 	cipher  *security.Cipher
 	dataDir string
+
+	termCipherOnce sync.Once
+	termCipher     *security.Cipher
+	termCipherErr  error
 }
 
 func Open(dataDir string) (*Store, error) {

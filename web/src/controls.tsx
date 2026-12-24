@@ -17,7 +17,42 @@ export function Field({ label, children }: { label: string; children: ReactNode 
   })
   return <div className="field"><label htmlFor={id}>{label}</label><div className="input-shell">{linked}</div></div>
 }
-export function Segmented({ value, options, onChange }: { value: string; options: readonly (readonly [string, string])[]; onChange: (value: string) => void }) { return <div className="segmented">{options.map(([key, label]) => <button type="button" className={value === key ? 'active' : ''} key={key} onClick={() => onChange(key)}>{label}</button>)}</div> }
+export function Segmented({ value, options, onChange }: { value: string; options: readonly (readonly [string, string])[]; onChange: (value: string) => void }) {
+  const rootRef = useRef<HTMLDivElement>(null)
+  const [thumb, setThumb] = useState<{ left: number; width: number } | null>(null)
+  const selectedIndex = options.findIndex(([key]) => key === value)
+
+  const measureThumb = useCallback(() => {
+    const root = rootRef.current
+    const selected = root?.querySelectorAll<HTMLButtonElement>('button')[selectedIndex]
+    if (!root || !selected) {
+      setThumb(null)
+      return
+    }
+    setThumb({ left: selected.offsetLeft, width: selected.offsetWidth })
+  }, [selectedIndex, options.length])
+
+  useLayoutEffect(() => {
+    measureThumb()
+    const root = rootRef.current
+    if (!root || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measureThumb)
+    observer.observe(root)
+    root.querySelectorAll('button').forEach((button) => observer.observe(button))
+    return () => observer.disconnect()
+  }, [measureThumb])
+
+  return (
+    <div className="segmented" ref={rootRef}>
+      <span
+        className={`segmented__thumb ${thumb ? 'is-ready' : ''}`}
+        aria-hidden="true"
+        style={thumb ? { left: thumb.left, width: thumb.width } : undefined}
+      />
+      {options.map(([key, label]) => <button type="button" className={value === key ? 'active' : ''} key={key} onClick={() => onChange(key)}>{label}</button>)}
+    </div>
+  )
+}
 export function ToggleRow({ title, icon, checked, onChange }: { title: string; icon: ReactNode; checked: boolean; onChange: (checked: boolean) => void }) { return <label className="toggle-row"><span>{icon}</span><b>{title}</b><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} /><i className="toggle"><em /></i></label> }
 
 export function SelectField({ label, value, options, onChange, searchable = false, searchPlaceholder = '搜索选项' }: { label: string; value: string; options: SelectOption[]; onChange: (value: string) => void; searchable?: boolean; searchPlaceholder?: string }) {

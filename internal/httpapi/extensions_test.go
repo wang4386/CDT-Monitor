@@ -86,7 +86,7 @@ func TestExtensionsHTTPAuthCSRFAndDefaultDisabled(t *testing.T) {
 		return rec
 	}
 
-	// 2. List extensions -> ddns present and disabled by default.
+	// 2. List extensions -> ddns and terminal present, both disabled by default.
 	recList := doAuthed(http.MethodGet, "/api/v1/extensions", "", false)
 	if recList.Code != http.StatusOK {
 		t.Fatalf("list extensions failed: %d %s", recList.Code, recList.Body.String())
@@ -97,13 +97,18 @@ func TestExtensionsHTTPAuthCSRFAndDefaultDisabled(t *testing.T) {
 			Enabled bool   `json:"enabled"`
 		} `json:"extensions"`
 	}
-	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil || len(listResp.Extensions) != 1 || listResp.Extensions[0].ID != "ddns" || listResp.Extensions[0].Enabled {
+	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil || len(listResp.Extensions) != 2 ||
+		listResp.Extensions[0].ID != "ddns" || listResp.Extensions[0].Enabled ||
+		listResp.Extensions[1].ID != "terminal" || listResp.Extensions[1].Enabled {
 		t.Fatalf("unexpected extensions payload: %s", recList.Body.String())
 	}
 
-	// 3. Disabled ddns routes return 404.
+	// 3. Disabled extension routes return 404.
 	if rec404 := doAuthed(http.MethodGet, "/api/v1/extensions/ddns/records", "", false); rec404.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on disabled ddns route, got %d", rec404.Code)
+	}
+	if rec404 := doAuthed(http.MethodGet, "/api/v1/extensions/terminal/profiles", "", false); rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on disabled terminal route, got %d", rec404.Code)
 	}
 
 	// 4. Mutating without CSRF rejected with 403.
@@ -124,5 +129,82 @@ func TestExtensionsHTTPAuthCSRFAndDefaultDisabled(t *testing.T) {
 	}
 	if recDis := doAuthed(http.MethodPost, "/api/v1/extensions/ddns/disable", "{}", true); recDis.Code != http.StatusOK {
 		t.Fatalf("disable ddns failed: %d", recDis.Code)
+	}
+}
+
+// Terminal routes must reject API keys outright — even a key carrying an
+// "admin" scope — while an admin session passes the guard and only fails
+// later at the re-auth window check (Plan 05 §11-2).
+func TestTerminalRoutesRejectAPIKeys(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Setup(t.Context(), domain.Config{
+		AdminPassword: "Strong-Password-42!", TrafficThreshold: 95, ShutdownMode: "StopCharging",
+		ThresholdAction: "stop_and_notify", APIInterval: 600, Timezone: "Asia/Shanghai",
+		Accounts: []domain.Account{
+			{AccessKeyID: "LTAI-http", AccessKeySecret: "secret-http", RegionID: "cn-hongkong", InstanceID: "i-http", MaxTraffic: 200, SiteType: "china"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	eng := engine.New(st, nil, nil, logger, 1)
+	srv := New(st, eng, fstest.MapFS{"index.html": {Data: []byte("<html></html>")}}, logger)
+
+	// Worst case: an API key whose scopes include "admin", created directly
+	// in the store (the HTTP API refuses to mint such keys).
+	_, apiToken, err := st.CreateAPIKey(t.Context(), "evil", []string{"admin"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqLogin := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"password":"Strong-Password-42!"}`))
+	reqLogin.Header.Set("Content-Type", "application/json")
+	recLogin := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recLogin, reqLogin)
+	if recLogin.Code != http.StatusOK {
+		t.Fatalf("login failed: %d %s", recLogin.Code, recLogin.Body.String())
+	}
+	cookies := recLogin.Result().Cookies()
+	var csrf string
+	for _, c := range cookies {
+		if c.Name == "cdt_csrf" {
+			csrf = c.Value
+		}
+	}
+	doSession := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		if method != http.MethodGet {
+			req.Header.Set("X-CDT-CSRF", csrf)
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := doSession(http.MethodPost, "/api/v1/extensions/terminal/enable"); rec.Code != http.StatusOK {
+		t.Fatalf("enable terminal failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Session passes the guard; the window check is what rejects (401 with
+	// terminal_verify_required, not the guard's unauthorized).
+	rec := doSession(http.MethodGet, "/api/v1/extensions/terminal/profiles")
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "terminal_verify_required") {
+		t.Fatalf("session request should reach window check, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// API key with admin scope is stopped by the guard itself.
+	reqKey := httptest.NewRequest(http.MethodGet, "/api/v1/extensions/terminal/profiles", nil)
+	reqKey.Header.Set("Authorization", "Bearer "+apiToken)
+	recKey := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recKey, reqKey)
+	if recKey.Code != http.StatusUnauthorized || !strings.Contains(recKey.Body.String(), "需要管理员会话登录") {
+		t.Fatalf("API key should be rejected by the session guard, got %d %s", recKey.Code, recKey.Body.String())
 	}
 }

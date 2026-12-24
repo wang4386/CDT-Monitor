@@ -6,6 +6,7 @@ import { Field, ToggleRow } from './controls'
 import TimePicker from './TimePicker'
 import { defaultConfig } from './types'
 import type { BackupConfig, Config, RemoteBackupFile, StorageInfo } from './types'
+import { Presence } from './motion/Presence'
 import './backup.css'
 
 type Notify = (message: string, tone?: 'success' | 'error' | 'info') => void
@@ -198,8 +199,10 @@ function ExportImport({ info, notify, onChanged }: { info: StorageInfo | null; n
       </div>
     </div>
 
-    {verifyFor && <VerifyDialog action={verifyFor} fileName={importFile?.name} notify={notify} onClose={() => setVerifyFor(null)}
-      onVerified={async (credentials) => { if (verifyFor === 'export') await doExport(credentials); else await doImport(credentials) }} />}
+    <Presence show={verifyFor !== null}>
+      {verifyFor && <VerifyDialog action={verifyFor} fileName={importFile?.name} notify={notify} onClose={() => setVerifyFor(null)}
+        onVerified={async (credentials) => { if (verifyFor === 'export') await doExport(credentials); else await doImport(credentials) }} />}
+    </Presence>
   </section>
 }
 
@@ -277,8 +280,10 @@ function CloudTargetSection({ target, title, enabled, onToggle, notify, onChange
         </div>)}
       </div>}
     </>}
-    {verifyFor && <VerifyDialog action={verifyFor} fileName={downloadName} notify={notify} onClose={() => setVerifyFor(null)}
-      onVerified={async (credentials) => { if (verifyFor === 'upload') await doUpload(credentials); else await doDownload(credentials) }} />}
+    <Presence show={verifyFor !== null}>
+      {verifyFor && <VerifyDialog action={verifyFor} fileName={downloadName} notify={notify} onClose={() => setVerifyFor(null)}
+        onVerified={async (credentials) => { if (verifyFor === 'upload') await doUpload(credentials); else await doDownload(credentials) }} />}
+    </Presence>
   </div>
 }
 

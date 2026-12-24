@@ -23,25 +23,33 @@ type Cipher struct {
 }
 
 func LoadOrCreateCipher(dataDir string) (*Cipher, error) {
-	path := filepath.Join(dataDir, "master.key")
+	return LoadOrCreateCipherNamed(dataDir, "master.key")
+}
+
+// LoadOrCreateCipherNamed loads (or creates with 0600 permissions) the
+// 32-byte key stored in dataDir/name and returns an AES-256-GCM cipher for
+// it. It exists so feature-specific secrets can use a dedicated key file
+// that backup packaging does not sweep up together with master.key.
+func LoadOrCreateCipherNamed(dataDir, name string) (*Cipher, error) {
+	path := filepath.Join(dataDir, name)
 	key, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		key = make([]byte, 32)
 		if _, err = rand.Read(key); err != nil {
-			return nil, fmt.Errorf("generate master key: %w", err)
+			return nil, fmt.Errorf("generate %s: %w", name, err)
 		}
 		if err = os.WriteFile(path, []byte(base64.RawURLEncoding.EncodeToString(key)), 0o600); err != nil {
-			return nil, fmt.Errorf("write master key: %w", err)
+			return nil, fmt.Errorf("write %s: %w", name, err)
 		}
 	} else if err != nil {
-		return nil, fmt.Errorf("read master key: %w", err)
+		return nil, fmt.Errorf("read %s: %w", name, err)
 	}
 
 	if decoded, decodeErr := base64.RawURLEncoding.DecodeString(strings.TrimSpace(string(key))); decodeErr == nil {
 		key = decoded
 	}
 	if len(key) != 32 {
-		return nil, fmt.Errorf("master key must contain 32 bytes")
+		return nil, fmt.Errorf("%s must contain 32 bytes", name)
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {

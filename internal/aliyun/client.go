@@ -36,6 +36,9 @@ type InstanceDetails struct {
 	Status     string
 	PublicIP   string
 	PublicIPv6 string
+	// OSName is the image OS name from DescribeInstances (e.g.
+	// "Debian 12.5 64位"); generic for custom images ("Others Linux").
+	OSName string
 	// An optional ENI lookup failure must not discard the instance status or IPv4.
 	IPv6Error error
 }
@@ -210,7 +213,7 @@ func (c *Client) GetInstanceDetails(ctx context.Context, account domain.Account,
 	if publicIPv6 == "" {
 		publicIPv6 = firstNetworkInterfaceIPv6(instance)
 	}
-	details := InstanceDetails{Status: stringValue(instance["Status"]), PublicIP: publicIP, PublicIPv6: publicIPv6}
+	details := InstanceDetails{Status: stringValue(instance["Status"]), PublicIP: publicIP, PublicIPv6: publicIPv6, OSName: stringValue(instance["OSName"])}
 	if details.PublicIPv6 == "" {
 		// Bound the whole optional lookup, including retries and pagination.
 		lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)

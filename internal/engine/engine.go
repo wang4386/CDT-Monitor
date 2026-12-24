@@ -431,7 +431,7 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 		}
 		if detailsErr == nil && statusErr == nil && account.InstanceID != "" {
 			ipUpdatedAt := time.Now().UTC()
-			updated, writeErr := e.store.UpdateRuntimeWithIPsForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, status, details.PublicIP, details.PublicIPv6, details.IPv6Error == nil, ipUpdatedAt, updatedAt)
+			updated, writeErr := e.store.UpdateRuntimeWithIPsForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, status, details.PublicIP, details.PublicIPv6, details.IPv6Error == nil, ipUpdatedAt, updatedAt, details.OSName)
 			if writeErr != nil {
 				return "", writeErr
 			}
@@ -439,6 +439,9 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 				return "account scope changed; skipped stale write", nil
 			}
 			account.PublicIP, account.PublicIPv6, account.PublicIPUpdatedAt = details.PublicIP, details.PublicIPv6, ipUpdatedAt
+			if details.OSName != "" {
+				account.OSName = details.OSName
+			}
 		} else {
 			updated, writeErr := e.store.UpdateRuntimeForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, status, updatedAt, account.InstanceID != "")
 			if writeErr != nil {
@@ -896,7 +899,7 @@ func (e *Engine) Summary(ctx context.Context) ([]domain.AccountSummary, time.Tim
 		item := domain.AccountSummary{
 			ID: account.ID, Account: masked(account.AccessKeyID), TrafficScope: trafficScopeKey(account.AccessKeyID, account.RegionID), Remark: account.Remark, Region: account.RegionID, RegionName: RegionName(account.RegionID),
 			FlowTotal: finiteTrafficValue(account.MaxTraffic), FlowUsed: roundTwoDecimals(account.TrafficUsed), Percentage: percentage, Threshold: config.TrafficThreshold,
-			OverThreshold: percentage >= float64(config.TrafficThreshold), InstanceStatus: account.InstanceStatus, PublicIP: account.PublicIP, PublicIPv6: account.PublicIPv6, LastUpdated: account.UpdatedAt,
+			OverThreshold: percentage >= float64(config.TrafficThreshold), InstanceStatus: account.InstanceStatus, PublicIP: account.PublicIP, PublicIPv6: account.PublicIPv6, OSName: account.OSName, OSDetected: account.OSDetected, LastUpdated: account.UpdatedAt,
 			Stale:     account.UpdatedAt.IsZero() || time.Since(account.UpdatedAt) > time.Duration(max(config.APIInterval*2, 180))*time.Second,
 			KeepAlive: account.KeepAlive, ShutdownMode: account.ShutdownMode, ScheduleEnabled: account.ScheduleEnabled, ScheduleMode: mode, StartTime: account.StartTime, StopTime: account.StopTime, DailyReport: account.DailyReport, DailyReportTime: account.DailyReportTime,
 		}

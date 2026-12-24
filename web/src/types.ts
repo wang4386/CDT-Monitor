@@ -76,6 +76,8 @@ export type AccountSummary = {
   instance_status: string
   public_ip?: string
   public_ipv6?: string
+  os_name?: string
+  os_detected?: string
   ip_updated_at?: string
   last_updated: string
   stale: boolean

@@ -51,6 +51,7 @@ type Server struct {
 	passkeys     map[string]passkeySession
 	backupTokens map[string]time.Time
 	extensions   *extensions.Manager
+	terminal     *extensions.TerminalExtension
 	restartFunc  func()
 	build        BuildInfo
 }
@@ -80,8 +81,10 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	if len(build) > 0 {
 		info = build[0]
 	}
-	extMgr := extensions.NewManager(st, logger, extensions.NewDDNSExtension(st, logger))
-	s := &Server{store: st, engine: eng, assets: assets, logger: logger, limits: make(map[string]*rateWindow), passkeys: make(map[string]passkeySession), backupTokens: make(map[string]time.Time), extensions: extMgr, build: info}
+	s := &Server{store: st, engine: eng, assets: assets, logger: logger, limits: make(map[string]*rateWindow), passkeys: make(map[string]passkeySession), backupTokens: make(map[string]time.Time), build: info}
+	termExt := extensions.NewTerminalExtension(st, logger, extensions.SessionGuard(s.requireSessionAdmin))
+	s.terminal = termExt
+	s.extensions = extensions.NewManager(st, logger, extensions.NewDDNSExtension(st, logger), termExt)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
@@ -93,6 +96,8 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	mux.Handle("POST /api/v1/backup/restart", s.require("admin", http.HandlerFunc(s.restartForImport)))
 	mux.Handle("POST /api/v1/backup/passkeys/begin", s.require("admin", http.HandlerFunc(s.beginBackupPasskey)))
 	mux.Handle("POST /api/v1/backup/passkeys/complete", s.require("admin", http.HandlerFunc(s.completeBackupPasskey)))
+	mux.Handle("POST /api/v1/extensions/terminal/verify/passkey/begin", s.requireSessionAdmin(http.HandlerFunc(s.beginTerminalPasskey)))
+	mux.Handle("POST /api/v1/extensions/terminal/verify/passkey/complete", s.requireSessionAdmin(http.HandlerFunc(s.completeTerminalPasskey)))
 	mux.Handle("POST /api/v1/backup/cloud/test", s.require("admin", http.HandlerFunc(s.cloudTest)))
 	mux.Handle("POST /api/v1/backup/cloud/upload", s.require("admin", http.HandlerFunc(s.cloudUpload)))
 	mux.Handle("GET /api/v1/backup/cloud/list", s.require("admin", http.HandlerFunc(s.cloudList)))
@@ -535,8 +540,35 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie("cdt_session"); err == nil {
 		_ = s.store.DeleteSession(r.Context(), cookie.Value)
 	}
+	if s.terminal != nil {
+		s.terminal.CloseAllSessions("logout")
+	}
 	clearAuthCookies(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
+// requireSessionAdmin guards routes that must only ever be reachable from
+// an authenticated admin browser session — API keys are rejected outright,
+// independent of their scopes (Plan 05 §11-2). It also enforces CSRF for
+// state-changing methods and exposes the raw session token to extensions
+// through the request context.
+func (s *Server) requireSessionAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, err := s.authenticate(r)
+		if err != nil || p.apiKey || !p.admin {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "需要管理员会话登录")
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !validCSRF(r) {
+			writeError(w, http.StatusForbidden, "csrf_failed", "CSRF 校验失败")
+			return
+		}
+		ctx := context.WithValue(r.Context(), principalKey, p)
+		if cookie, err := r.Cookie("cdt_session"); err == nil {
+			ctx = extensions.WithSessionToken(ctx, cookie.Value)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {

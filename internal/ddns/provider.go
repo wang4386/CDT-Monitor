@@ -67,6 +67,14 @@ var providerMetas = []ProviderMeta{
 		},
 	},
 	{
+		ID:   "tencent",
+		Name: "腾讯云 DNSPod",
+		Fields: []CredentialField{
+			{Key: "secret_id", Label: "SecretId", Required: true},
+			{Key: "secret_key", Label: "SecretKey", Required: true, Secret: true, Hint: "腾讯云 CAM 密钥，需具备 DNSPod 读写权限"},
+		},
+	},
+	{
 		ID:   "aliyun",
 		Name: "阿里云 DNS",
 		Fields: []CredentialField{
@@ -101,7 +109,7 @@ func ProviderMetaByID(id string) (ProviderMeta, bool) {
 
 // NewProviders builds the provider engines, honoring base URL overrides from
 // the environment (used by tests and private deployments):
-// CDT_DDNS_CLOUDFLARE_BASE_URL, CDT_DDNS_DNSPOD_BASE_URL,
+// CDT_DDNS_CLOUDFLARE_BASE_URL, CDT_DDNS_DNSPOD_BASE_URL, CDT_DDNS_TENCENT_BASE_URL,
 // CDT_DDNS_ALIYUN_BASE_URL, CDT_DDNS_HUAWEI_BASE_URL.
 func NewProviders() map[string]Provider {
 	cfOpts := []Option{}
@@ -111,6 +119,7 @@ func NewProviders() map[string]Provider {
 	return map[string]Provider{
 		"cloudflare": &cloudflareProvider{client: NewCloudflareClient(cfOpts...)},
 		"dnspod":     &dnspodProvider{baseURL: envOr("CDT_DDNS_DNSPOD_BASE_URL", "https://dnsapi.cn"), http: defaultHTTPClient()},
+		"tencent":    &tencentProvider{baseURL: envOr("CDT_DDNS_TENCENT_BASE_URL", "https://dnspod.tencentcloudapi.com"), http: defaultHTTPClient()},
 		"aliyun":     &aliyunProvider{baseURL: envOr("CDT_DDNS_ALIYUN_BASE_URL", "https://alidns.cn-hangzhou.aliyuncs.com"), http: defaultHTTPClient()},
 		"huawei":     &huaweiProvider{baseTemplate: envOr("CDT_DDNS_HUAWEI_BASE_URL", ""), http: defaultHTTPClient()},
 	}

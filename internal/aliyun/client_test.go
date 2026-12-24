@@ -158,14 +158,14 @@ func TestGetInstanceDetailsPrefersEIPAndParsesInstanceIDs(t *testing.T) {
 		}
 		return &http.Response{
 			StatusCode: http.StatusOK,
-			Body:       io.NopCloser(strings.NewReader(`{"Instances":{"Instance":[{"Status":"Running","EipAddress":{"IpAddress":"198.51.100.3"},"PublicIpAddress":{"IpAddress":["203.0.113.4"]},"Ipv6Address":{"Ipv6Address":["2001:db8::3"]}}]}}`)),
+			Body:       io.NopCloser(strings.NewReader(`{"Instances":{"Instance":[{"Status":"Running","OSName":"Debian 12.5 64位","EipAddress":{"IpAddress":"198.51.100.3"},"PublicIpAddress":{"IpAddress":["203.0.113.4"]},"Ipv6Address":{"Ipv6Address":["2001:db8::3"]}}]}}`)),
 			Header:     make(http.Header),
 			Request:    request,
 		}, nil
 	})
 
 	details, err := client.GetInstanceDetails(context.Background(), domain.Account{AccessKeyID: "LTAItest", RegionID: "cn-hongkong", InstanceID: "i-test"}, "secret")
-	if err != nil || details.Status != "Running" || details.PublicIP != "198.51.100.3" || details.PublicIPv6 != "2001:db8::3" {
+	if err != nil || details.Status != "Running" || details.PublicIP != "198.51.100.3" || details.PublicIPv6 != "2001:db8::3" || details.OSName != "Debian 12.5 64位" {
 		t.Fatalf("details=%#v err=%v", details, err)
 	}
 }
