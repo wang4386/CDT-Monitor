@@ -21,36 +21,8 @@ import (
 	"time"
 
 	"github.com/wang4386/CDT-Monitor/internal/domain"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 )
-
-type Provider interface {
-	GetTraffic(ctx context.Context, account domain.Account, secret string) (float64, error)
-	GetInstanceStatus(ctx context.Context, account domain.Account, secret string) (string, error)
-	GetInstanceDetails(ctx context.Context, account domain.Account, secret string) (InstanceDetails, error)
-	ControlInstance(ctx context.Context, account domain.Account, secret, action, shutdownMode string) error
-	GetAccountBalance(ctx context.Context, account domain.Account, secret string) (BillingBalance, error)
-	GetInstanceBill(ctx context.Context, account domain.Account, secret, cycle string) (BillingBill, error)
-}
-
-type InstanceDetails struct {
-	Status     string
-	PublicIP   string
-	PublicIPv6 string
-	// OSName is the image OS name from DescribeInstances (e.g.
-	// "Debian 12.5 64位"); generic for custom images ("Others Linux").
-	OSName string
-	// An optional ENI lookup failure must not discard the instance status or IPv4.
-	IPv6Error error
-}
-
-type BillingBalance struct {
-	Amount   float64 `json:"amount"`
-	Currency string  `json:"currency"`
-}
-
-type BillingBill struct {
-	TotalCost float64 `json:"total_cost"`
-}
 
 type Client struct {
 	httpClient *http.Client
@@ -65,7 +37,7 @@ type trafficCacheEntry struct {
 	createdAt time.Time
 }
 type balanceCacheEntry struct {
-	value     BillingBalance
+	value     domain.BillingBalance
 	createdAt time.Time
 }
 
@@ -140,11 +112,7 @@ func sameCDTBillingMonth(a, b time.Time) bool {
 
 // TrafficClass maps an ECS region ID to its shared CDT billing pool ("china" or "international").
 func TrafficClass(region string) string {
-	trimmed := strings.TrimSpace(region)
-	if strings.HasPrefix(trimmed, "cn-") && trimmed != "cn-hongkong" {
-		return "china"
-	}
-	return "international"
+	return provider.AliyunTrafficClass(region)
 }
 
 func (c *Client) GetInstanceStatus(ctx context.Context, account domain.Account, secret string) (string, error) {
@@ -171,13 +139,13 @@ func (c *Client) GetInstanceStatus(ctx context.Context, account domain.Account, 
 	return status, nil
 }
 
-func (c *Client) GetInstanceDetails(ctx context.Context, account domain.Account, secret string) (InstanceDetails, error) {
+func (c *Client) GetInstanceDetails(ctx context.Context, account domain.Account, secret string) (domain.InstanceDetails, error) {
 	if account.InstanceID == "" {
-		return InstanceDetails{}, errors.New("instance_id is required")
+		return domain.InstanceDetails{}, errors.New("instance_id is required")
 	}
 	instanceIDs, err := json.Marshal([]string{account.InstanceID})
 	if err != nil {
-		return InstanceDetails{}, err
+		return domain.InstanceDetails{}, err
 	}
 	params := map[string]string{
 		"RegionId": account.RegionID, "InstanceIds": string(instanceIDs),
@@ -185,7 +153,7 @@ func (c *Client) GetInstanceDetails(ctx context.Context, account domain.Account,
 	}
 	result, err := c.call(ctx, account.AccessKeyID, secret, account.RegionID, "ecs."+account.RegionID+".aliyuncs.com", "2014-05-26", "DescribeInstances", params)
 	if err != nil {
-		return InstanceDetails{}, err
+		return domain.InstanceDetails{}, err
 	}
 	instances := nestedSlice(result, "Instances", "Instance")
 	if len(instances) == 0 {
@@ -196,11 +164,11 @@ func (c *Client) GetInstanceDetails(ctx context.Context, account domain.Account,
 		}
 	}
 	if len(instances) == 0 {
-		return InstanceDetails{}, fmt.Errorf("aliyun DescribeInstances returned no instance %q", account.InstanceID)
+		return domain.InstanceDetails{}, fmt.Errorf("aliyun DescribeInstances returned no instance %q", account.InstanceID)
 	}
 	instance, ok := instances[0].(map[string]any)
 	if !ok {
-		return InstanceDetails{}, errors.New("aliyun DescribeInstances returned an invalid instance")
+		return domain.InstanceDetails{}, errors.New("aliyun DescribeInstances returned an invalid instance")
 	}
 	publicIP := firstAddress(instance["EipAddress"])
 	if publicIP == "" {
@@ -213,14 +181,14 @@ func (c *Client) GetInstanceDetails(ctx context.Context, account domain.Account,
 	if publicIPv6 == "" {
 		publicIPv6 = firstNetworkInterfaceIPv6(instance)
 	}
-	details := InstanceDetails{Status: stringValue(instance["Status"]), PublicIP: publicIP, PublicIPv6: publicIPv6, OSName: stringValue(instance["OSName"])}
+	details := domain.InstanceDetails{Status: stringValue(instance["Status"]), PublicIP: publicIP, PublicIPv6: publicIPv6, OSName: stringValue(instance["OSName"])}
 	if details.PublicIPv6 == "" {
 		// Bound the whole optional lookup, including retries and pagination.
 		lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		details.PublicIPv6, details.IPv6Error = c.getNetworkInterfaceIPv6(lookupCtx, account, secret)
 		if ctx.Err() != nil {
-			return InstanceDetails{}, ctx.Err()
+			return domain.InstanceDetails{}, ctx.Err()
 		}
 	}
 	return details, nil
@@ -286,7 +254,7 @@ func (c *Client) ControlInstance(ctx context.Context, account domain.Account, se
 	return err
 }
 
-func (c *Client) GetAccountBalance(ctx context.Context, account domain.Account, secret string) (BillingBalance, error) {
+func (c *Client) GetAccountBalance(ctx context.Context, account domain.Account, secret string) (domain.BillingBalance, error) {
 	key := account.AccessKeyID + ":" + account.SiteType
 	c.balanceMu.Lock()
 	if cached, ok := c.balance[key]; ok && time.Since(cached.createdAt) < 6*time.Hour {
@@ -297,10 +265,10 @@ func (c *Client) GetAccountBalance(ctx context.Context, account domain.Account, 
 	bss := bssEndpoint(account.SiteType)
 	result, err := c.call(ctx, account.AccessKeyID, secret, bss.region, bss.host, "2017-12-14", "QueryAccountBalance", nil)
 	if err != nil {
-		return BillingBalance{}, err
+		return domain.BillingBalance{}, err
 	}
 	data, _ := result["Data"].(map[string]any)
-	value := BillingBalance{Amount: number(data["AvailableAmount"]), Currency: stringValue(data["Currency"])}
+	value := domain.BillingBalance{Amount: number(data["AvailableAmount"]), Currency: stringValue(data["Currency"])}
 	if value.Currency == "" {
 		value.Currency = "CNY"
 	}
@@ -310,12 +278,12 @@ func (c *Client) GetAccountBalance(ctx context.Context, account domain.Account, 
 	return value, nil
 }
 
-func (c *Client) GetInstanceBill(ctx context.Context, account domain.Account, secret, cycle string) (BillingBill, error) {
+func (c *Client) GetInstanceBill(ctx context.Context, account domain.Account, secret, cycle string) (domain.BillingBill, error) {
 	bss := bssEndpoint(account.SiteType)
 	params := map[string]string{"BillingCycle": cycle, "InstanceID": account.InstanceID, "Granularity": "MONTHLY"}
 	result, err := c.call(ctx, account.AccessKeyID, secret, bss.region, bss.host, "2017-12-14", "DescribeInstanceBill", params)
 	if err != nil {
-		return BillingBill{}, err
+		return domain.BillingBill{}, err
 	}
 	data, _ := result["Data"].(map[string]any)
 	items := asSlice(data["Items"])
@@ -328,7 +296,7 @@ func (c *Client) GetInstanceBill(ctx context.Context, account domain.Account, se
 			total += number(obj["PretaxAmount"])
 		}
 	}
-	return BillingBill{TotalCost: math.Round(total*100) / 100}, nil
+	return domain.BillingBill{TotalCost: math.Round(total*100) / 100}, nil
 }
 
 type bssConfig struct{ region, host string }

@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL DEFAULT 'aliyun_cdt',
     access_key_id TEXT NOT NULL DEFAULT '',
     access_key_secret TEXT NOT NULL DEFAULT '',
     region_id TEXT NOT NULL DEFAULT '',
@@ -36,7 +37,12 @@ CREATE TABLE IF NOT EXISTS accounts (
     deleted_at INTEGER NOT NULL DEFAULT 0,
 	    daily_report_time TEXT NOT NULL DEFAULT '00:00',
 	    start_cron TEXT NOT NULL DEFAULT '',
-	    stop_cron TEXT NOT NULL DEFAULT ''
+	    stop_cron TEXT NOT NULL DEFAULT '',
+    static_ip INTEGER NOT NULL DEFAULT 0,
+    auto_quota REAL NOT NULL DEFAULT 0,
+    traffic_in REAL NOT NULL DEFAULT 0,
+    traffic_out REAL NOT NULL DEFAULT 0,
+    last_hourly_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -239,6 +245,14 @@ func (s *Store) Migrate(ctx context.Context) error {
 		{"start_cron", "TEXT NOT NULL DEFAULT ''"},
 		{"stop_cron", "TEXT NOT NULL DEFAULT ''"},
 		{"schedule_mode", "TEXT NOT NULL DEFAULT ''"},
+		{"provider", "TEXT NOT NULL DEFAULT 'aliyun_cdt'"},
+		{"static_ip", "INTEGER NOT NULL DEFAULT 0"},
+		{"auto_quota", "REAL NOT NULL DEFAULT 0"},
+		{"traffic_in", "REAL NOT NULL DEFAULT 0"},
+		{"traffic_out", "REAL NOT NULL DEFAULT 0"},
+		// 上次成功回填近 24 小时小时桶的时刻（UTC 秒）。
+		// 0 表示从未回填 —— 下一轮必须拉小时桶，避免图表长期空着。
+		{"last_hourly_at", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := s.ensureColumn(ctx, "accounts", col.name, col.definition); err != nil {
 			return err

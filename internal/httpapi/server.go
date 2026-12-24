@@ -25,6 +25,7 @@ import (
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/engine"
 	"github.com/wang4386/CDT-Monitor/internal/extensions"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/scheduler"
 	"github.com/wang4386/CDT-Monitor/internal/security"
 	"github.com/wang4386/CDT-Monitor/internal/store"
@@ -115,11 +116,14 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	mux.Handle("GET /api/v1/status", s.require("widget:read", http.HandlerFunc(s.status)))
 	mux.Handle("GET /api/v1/widget/summary", s.require("widget:read", http.HandlerFunc(s.widgetSummary)))
 	mux.Handle("GET /api/v1/config", s.require("admin", http.HandlerFunc(s.getConfig)))
+	// 厂商元数据不含任何密钥，且初始化向导（未登录）也需要它来渲染厂商选择。
+	mux.HandleFunc("GET /api/v1/providers", s.providersHandler)
 	mux.Handle("PUT /api/v1/config", s.require("admin", http.HandlerFunc(s.saveConfig)))
 	mux.Handle("GET /api/v1/accounts/{id}/history", s.require("widget:read", http.HandlerFunc(s.history)))
 	mux.Handle("POST /api/v1/accounts/refresh", s.require("instance:control", http.HandlerFunc(s.refreshAll)))
 	mux.Handle("POST /api/v1/accounts/{id}/refresh", s.require("instance:control", http.HandlerFunc(s.refresh)))
 	mux.Handle("POST /api/v1/accounts/{id}/actions/{action}", s.require("instance:control", http.HandlerFunc(s.control)))
+	mux.Handle("POST /api/v1/accounts/{id}/rotate-ip", s.require("instance:control", http.HandlerFunc(s.rotateIP)))
 	mux.Handle("PATCH /api/v1/accounts/{id}/settings", s.require("admin", http.HandlerFunc(s.updateAccountSettings)))
 	mux.Handle("POST /api/v1/schedules/preview", s.require("admin", http.HandlerFunc(s.previewSchedule)))
 	mux.Handle("POST /api/v1/notifications/daily-report", s.require("admin", http.HandlerFunc(s.triggerDailyReport)))
@@ -199,6 +203,10 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 	applyConfigDefaults(&config)
 	if err := validateAccountCrons(config.Accounts); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_cron", err.Error())
+		return
+	}
+	if err := validateAccounts(config.Accounts); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_account", err.Error())
 		return
 	}
 	if err := s.store.Setup(r.Context(), config); err != nil {
@@ -678,6 +686,65 @@ func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, config)
 }
 
+// providersHandler 下发厂商元数据与能力矩阵，供前端驱动渲染。
+//
+// 前端不得写 `provider === 'aws_lightsail'` 之类的分支，
+// 全部改为读取 capabilities / 本接口下发的字段。
+func (s *Server) providersHandler(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"providers": provider.Meta()})
+}
+
+// validateAccounts 按厂商校验账号配置（新增多厂商后统一入口）。
+func validateAccounts(accounts []domain.Account) error {
+	for index := range accounts {
+		account := &accounts[index]
+		account.Provider = provider.NormalizeProvider(account.Provider)
+		if !provider.KnownProvider(account.Provider) {
+			return fmt.Errorf("未知的云厂商：%s", account.Provider)
+		}
+		if err := provider.ValidateAccount(*account); err != nil {
+			name := account.Remark
+			if name == "" {
+				name = fmt.Sprintf("实例 %d", index+1)
+			}
+			return fmt.Errorf("%s：%w", name, err)
+		}
+	}
+	return nil
+}
+
+// rotateIP 提交换公网 IP 任务。
+func (s *Server) rotateIP(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathInt64(w, r, "id")
+	if !ok {
+		return
+	}
+	account, err := s.store.GetAccount(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "实例不存在")
+		return
+	}
+	// 能力闸门：不支持换 IP 的厂商（如阿里云）在发任何请求前拒绝。
+	if !provider.CapabilitiesForAccount(account).IPRotate {
+		writeError(w, http.StatusForbidden, "capability_unsupported", fmt.Sprintf("%s 不支持更换公网 IP", provider.DisplayName(account.Provider)))
+		return
+	}
+	if account.StaticIP {
+		writeError(w, http.StatusBadRequest, "static_ip", "实例已绑定静态 IP，不支持通过停机重启更换公网 IP")
+		return
+	}
+	if account.InstanceStatus != domain.StatusRunning {
+		writeError(w, http.StatusBadRequest, "invalid_state", "仅运行中的实例可更换公网 IP")
+		return
+	}
+	job, err := s.engine.Enqueue(r.Context(), engine.JobRotateIP, id, `{}`, engine.JobUniqueKey(engine.JobRotateIP, id, time.Now().UTC().Format("2006010215")))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "enqueue_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
 func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 	var config domain.Config
 	if err := decodeJSON(r, &config); err != nil {
@@ -689,8 +756,16 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_cron", err.Error())
 		return
 	}
+	if err := validateAccounts(config.Accounts); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_account", err.Error())
+		return
+	}
 	for index := range config.Accounts {
 		account := &config.Accounts[index]
+		if !provider.CapabilitiesForAccount(*account).ScheduledPower {
+			account.ScheduleEnabled = false
+			account.StartCron, account.StopCron = "", ""
+		}
 		if account.ScheduleMode != "simple" && account.ScheduleMode != "advanced" {
 			account.ScheduleMode = "simple"
 			if account.StartCron != "" || account.StopCron != "" {
@@ -1245,9 +1320,13 @@ func (s *Server) updateAccountSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		shutdownMode = mode
 	}
+	caps := provider.CapabilitiesForAccount(account)
 	scheduleEnabled := account.ScheduleEnabled
 	if input.ScheduleEnabled != nil {
 		scheduleEnabled = *input.ScheduleEnabled
+	}
+	if !caps.ScheduledPower {
+		scheduleEnabled = false
 	}
 	mode := account.ScheduleMode
 	if input.ScheduleMode != nil {
@@ -1301,9 +1380,21 @@ func (s *Server) updateAccountSettings(w http.ResponseWriter, r *http.Request) {
 	if input.StopCron != nil {
 		stopCron = strings.TrimSpace(*input.StopCron)
 	}
+	// 能力闸门：不支持的厂商不得把残余值写回去（否则下次保存配置时
+	// 又会被当成「用户要求」，且前端/DDNS 也可能误用）。
+	if !caps.ScheduledPower {
+		scheduleEnabled = false
+		startCron, stopCron = "", ""
+	}
 	if err := validateCronPair(startCron, stopCron); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_cron", err.Error())
 		return
+	}
+	if !caps.SpotKeepAlive {
+		keepAlive = nil
+	}
+	if !provider.SupportsShutdownMode(account.Provider) {
+		shutdownMode = ""
 	}
 	if err := s.store.UpdateAccountSettingsWithScheduleMode(r.Context(), id, keepAlive, shutdownMode, scheduleEnabled, mode, startTime, stopTime, dailyReport, dailyReportTime, startCron, stopCron, true); err != nil {
 		writeError(w, http.StatusInternalServerError, "update_failed", err.Error())

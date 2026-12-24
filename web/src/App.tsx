@@ -22,8 +22,9 @@ import { Presence } from './motion/Presence'
 import { useSpotlight } from './motion/useSpotlight'
 import {
   APIKeyRecord, Account, AccountSummary, Config, History, Job, LogEntry, PasskeyRecord,
-  StatusResponse, SystemInfo, defaultConfig, emptyAccount,
+  ProviderMeta, StatusResponse, SystemInfo, defaultConfig, emptyAccount,
 } from './types'
+import { anyAccountSupports, capabilitiesOf, defaultProviders, providerMetaOf, providerOptions, regionOptions } from './providers'
 
 type Phase = 'loading' | 'setup' | 'login' | 'dashboard' | 'fatal'
 type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string; leaving?: boolean }
@@ -32,14 +33,6 @@ type PasskeyCeremony = { session_id: string; public_key: { publicKey: Record<str
 const HistoryChart = lazy(() => import('./HistoryChart'))
 const DDNSExtension = lazy(() => import('./DDNSExtension'))
 const TerminalModal = lazy(() => import('./TerminalModal'))
-
-const regions: SelectOption[] = [
-  ['cn-hongkong', '中国香港'], ['cn-hangzhou', '华东 1（杭州）'], ['cn-shanghai', '华东 2（上海）'],
-  ['cn-qingdao', '华北 1（青岛）'], ['cn-beijing', '华北 2（北京）'], ['cn-zhangjiakou', '华北 3（张家口）'],
-  ['cn-huhehaote', '华北 5（呼和浩特）'], ['cn-wulanchabu', '华北 6（乌兰察布）'], ['cn-shenzhen', '华南 1（深圳）'],
-  ['cn-heyuan', '华南 2（河源）'], ['cn-guangzhou', '华南 3（广州）'], ['cn-chengdu', '西南 1（成都）'],
-  ['ap-southeast-1', '新加坡'], ['ap-northeast-1', '日本（东京）'], ['ap-northeast-2', '韩国（首尔）'], ['us-west-1', '美国（硅谷）'], ['us-east-1', '美国（弗吉尼亚）'],
-].map(([value, label]) => ({ value, label, meta: value }))
 
 const refreshIntervals: SelectOption[] = [
   { value: '60', label: '1 分钟' }, { value: '300', label: '5 分钟' }, { value: '600', label: '10 分钟' },
@@ -51,6 +44,7 @@ export default function App() {
   const [phase, setPhase] = useState<Phase>('loading')
   const [status, setStatus] = useState<StatusResponse>({ accounts: [], system_last_run: '' })
   const [config, setConfig] = useState<Config | null>(null)
+  const [providers, setProviders] = useState<ProviderMeta[]>(defaultProviders)
   const [fatal, setFatal] = useState('')
   const [toasts, setToasts] = useState<Toast[]>([])
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -68,12 +62,14 @@ export default function App() {
   }, [])
 
   const loadDashboard = useCallback(async () => {
-    const [nextStatus, nextConfig] = await Promise.all([
+    const [nextStatus, nextConfig, nextProviders] = await Promise.all([
       api<StatusResponse>('/api/v1/status'),
       api<Config>('/api/v1/config'),
+      api<{ providers: ProviderMeta[] }>('/api/v1/providers').catch(() => ({ providers: defaultProviders })),
     ])
     setStatus(nextStatus)
     setConfig(nextConfig)
+    if (Array.isArray(nextProviders?.providers) && nextProviders.providers.length > 0) setProviders(nextProviders.providers)
     setPhase('dashboard')
   }, [])
 
@@ -122,6 +118,7 @@ export default function App() {
       <Dashboard
         status={status}
         config={config!}
+        providers={providers}
         onRefresh={refreshStatus}
         onSettings={(tab) => { setSettingsTab(tab ?? 'general'); setSettingsOpen(true) }}
         onAdmin={() => setAdminOpen(true)}
@@ -135,6 +132,7 @@ export default function App() {
         <SettingsPanel
           initial={config}
           initialTab={settingsTab}
+          providers={providers}
           onClose={() => setSettingsOpen(false)}
           onSaved={(next) => { setConfig(next); setSettingsOpen(false); void refreshStatus(true) }}
           notify={notify}
@@ -178,6 +176,7 @@ function FatalScreen({ message }: { message: string }) {
 function SetupWizard({ onComplete, notify }: { onComplete: () => Promise<void>; notify: (message: string, tone?: Toast['tone']) => void }) {
   const [step, setStep] = useState(0)
   const [config, setConfig] = useState<Config>(() => ({ ...defaultConfig(), accounts: [emptyAccount()] }))
+  const [providers, setProviders] = useState<ProviderMeta[]>(defaultProviders)
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
   const [visible, setVisible] = useState(false)
@@ -185,6 +184,14 @@ function SetupWizard({ onComplete, notify }: { onComplete: () => Promise<void>; 
   const [error, setError] = useState('')
   const strength = Math.min(4, [password.length >= 10, /[A-Z]/.test(password), /[0-9]/.test(password), /[^A-Za-z0-9]/.test(password)].filter(Boolean).length)
   const setupIntervalPreset = refreshIntervals.map((option) => option.value).includes(String(config.api_interval))
+
+  useEffect(() => {
+    let cancelled = false
+    void api<{ providers: ProviderMeta[] }>('/api/v1/providers')
+      .then((res) => { if (!cancelled && Array.isArray(res?.providers) && res.providers.length > 0) setProviders(res.providers) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
 
   const next = () => {
     setError('')
@@ -237,7 +244,7 @@ function SetupWizard({ onComplete, notify }: { onComplete: () => Promise<void>; 
           </div>
         )}
         {step === 2 && (
-          <AccountFields account={config.accounts[0]} onChange={(account) => setConfig({ ...config, accounts: [account] })} compact />
+          <AccountFields account={config.accounts[0]} providers={providers} onChange={(account) => setConfig({ ...config, accounts: [account] })} compact />
         )}
 
         {error && <div className="inline-error"><AlertTriangle size={16} />{error}</div>}
@@ -279,7 +286,7 @@ function Login({ onComplete }: { onComplete: () => Promise<void> }) {
     <main className="login-shell">
       <div className="auth-appearance"><ThemeMenu /></div>
       <div className="login-card-stack">
-        <div className="login-brand"><div className="brand-lockup"><BrandMark /><div><b>CDT MONITOR</b><span>CONTROL PLANE</span></div></div><p>阿里云 CDT 流量与实例自动化控制台</p></div>
+        <div className="login-brand"><div className="brand-lockup"><BrandMark /><div><b>CDT MONITOR</b><span>CONTROL PLANE</span></div></div><p>多云流量与实例自动化控制台</p></div>
         <form className="glass-card auth-card" onSubmit={submit}>
           <div className="large-icon"><LockKeyhole /></div>
           <p className="eyebrow">ADMIN ACCESS</p><h1>欢迎回来</h1><p className="muted">使用管理员凭据进入控制台</p>
@@ -310,8 +317,8 @@ function sumUniqueTrafficUsed(accounts: AccountSummary[]): number {
   return Math.round(sum * 100) / 100
 }
 
-function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, onConfigChange, notify, onLogout }: {
-  status: StatusResponse; config: Config; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: (tab?: string) => void; onAdmin: () => void; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
+function Dashboard({ status, config, providers, onRefresh, onSettings, onAdmin, onHistory, onConfigChange, notify, onLogout }: {
+  status: StatusResponse; config: Config; providers: ProviderMeta[]; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: (tab?: string) => void; onAdmin: () => void; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
 }) {
   const [configuringAccount, setConfiguringAccount] = useState<Account | null>(null)
   const [ddnsMembership, setDDNSMembership] = useState<Record<string, { record_id: number; name: string; color: string }>>({})
@@ -364,6 +371,7 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
     } else {
       setConfiguringAccount({
         id: accountSummary.id,
+        provider: accountSummary.provider,
         access_key_id: '',
         secret_configured: true,
         region_id: accountSummary.region,
@@ -383,11 +391,21 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
     }
   }
 
-  const runAction = async (account: AccountSummary, action: 'start' | 'stop' | 'refresh') => {
+  const runAction = async (account: AccountSummary, action: 'start' | 'stop' | 'refresh' | 'rotate') => {
+    const caps = capabilitiesOf(providers, account.provider, account.capabilities)
     const effectiveKeepAlive = account.keep_alive != null ? account.keep_alive : config.keep_alive
-    if (action === 'stop' && effectiveKeepAlive) { notify('保活启用时不能手动关机', 'error'); return }
+    if (action === 'stop' && effectiveKeepAlive && caps.spot_keep_alive) { notify('保活启用时不能手动关机', 'error'); return }
     setBusy((value) => ({ ...value, [account.id]: action }))
     try {
+      if (action === 'rotate') {
+        // 换 IP 内部是停机 + 启动 + 两次状态轮询，最坏约 45 秒；
+        // 前端轮询窗口给到 120 秒，与后端任务超时对齐。
+        const job = await api<Job>(`/api/v1/accounts/${account.id}/rotate-ip`, { method: 'POST', body: '{}' })
+        await waitForJob(job.id, undefined, 120_000)
+        await onRefresh(true)
+        notify('公网 IP 已更换', 'success')
+        return
+      }
       const path = action === 'refresh' ? `/api/v1/accounts/${account.id}/refresh` : `/api/v1/accounts/${account.id}/actions/${action}`
       const job = await api<Job>(path, { method: 'POST', body: '{}' })
       await waitForJob(job.id)
@@ -455,14 +473,15 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
         <button className="empty-state" onClick={() => onSettings()}><Cloud /><h3>添加第一个云端实例</h3><p>进入设置完成 AccessKey 与实例信息配置</p><span>打开设置<ChevronRight size={16} /></span></button>
       ) : (
         <section className="account-grid">
-				          {status.accounts.map((account, index) => <AccountCard key={account.id} account={account} index={index} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} terminalEntry={terminalEnabled} onTerminal={() => setTerminalAccount(account)} />)}
+				          {status.accounts.map((account, index) => <AccountCard key={account.id} account={account} index={index} providers={providers} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} terminalEntry={terminalEnabled} onTerminal={() => setTerminalAccount(account)} />)}
         </section>
       )}
       <Presence show={Boolean(configuringAccount)}>
         {configuringAccount && (
         <InstanceSettingsModal
           account={configuringAccount}
-	          timezone={config.timezone}
+	          providers={providers}
+          timezone={config.timezone}
           onClose={() => setConfiguringAccount(null)}
           onSaved={(updated) => {
             const nextAccounts = config.accounts.map((a) => (a.id === updated.id ? { ...a, ...updated } : a))
@@ -475,7 +494,7 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
         )}
       </Presence>
       <Presence show={Boolean(ipSelection)}>
-        {ipSelection && <PublicIPModal account={ipSelection.account} anchor={ipSelection.anchor} instanceID={config.accounts.find((item) => item.id === ipSelection.account.id)?.instance_id || ''} onClose={() => setIPSelection(null)} />}
+        {ipSelection && <PublicIPModal account={ipSelection.account} anchor={ipSelection.anchor} instanceID={config.accounts.find((item) => item.id === ipSelection.account.id)?.instance_id || ''} instanceLabel={providerMetaOf(providers, ipSelection.account.provider).instance_label} onClose={() => setIPSelection(null)} />}
       </Presence>
       <Presence show={Boolean(terminalAccount)}>
         {terminalAccount && (
@@ -488,12 +507,20 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
   )
 }
 
-function AccountCard({ account, index, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS, terminalEntry, onTerminal }: { account: AccountSummary; index: number; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void; terminalEntry?: boolean; onTerminal?: () => void }) {
+function AccountCard({ account, index, providers, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS, terminalEntry, onTerminal }: { account: AccountSummary; index: number; providers: ProviderMeta[]; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh' | 'rotate') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void; terminalEntry?: boolean; onTerminal?: () => void }) {
+  const meta = providerMetaOf(providers, account.provider)
+  const caps = capabilitiesOf(providers, account.provider, account.capabilities)
   const statusTone = statusClass(account.instance_status)
   const osIcon = resolveOSIcon(account.os_detected, account.os_name)
   const currency = account.currency === 'USD' ? '$' : '¥'
   const hasBilling = account.monthly_cost !== undefined || account.balance !== undefined
+  const showBilling = billingEnabled && caps.balance_query
   const effectiveKeepAlive = account.keep_alive != null ? account.keep_alive : keepAlive
+  // 只有能力矩阵里支持抢占式保活的厂商，保活启用才阻止手动关机；
+  // 光帆（spot_keep_alive=false）不受此限制。
+  const stopBlocked = effectiveKeepAlive && caps.spot_keep_alive
+  const splitInOut = caps.usage_split_in_out && (account.traffic_in !== undefined || account.traffic_out !== undefined)
+  const trafficLabel = sharedTraffic ? '本月流量 · 账号共享' : `本月流量 · ${caps.period_label}`
   const spotlight = useSpotlight<HTMLElement>()
   const cardStyle = { '--i': index } as CSSProperties
   const progress = Number.isFinite(account.percentage) ? Math.max(0, Math.min(100, account.percentage)) / 100 : 0
@@ -506,13 +533,13 @@ function AccountCard({ account, index, sharedTraffic = false, busy, keepAlive, b
     <article ref={spotlight.ref} onPointerMove={spotlight.onPointerMove} onPointerLeave={spotlight.onPointerLeave} style={cardStyle} className={`glass-card account-card ${account.over_threshold ? 'account-card--alert' : ''}`}>
 	      <header className="account-card__header">
         {osIcon ? <div className="status-icon" style={{ color: osIcon.color, background: osIcon.tint }} title={account.os_detected || account.os_name}><OSIconGlyph def={osIcon} /></div> : <div className={`status-icon ${statusTone}`}><Server size={20} /></div>}
-	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><Waypoints size={13} />DDNS<i style={{ background: ddnsEntry.color || '#64748b' }} /></button>}</div></div>
+	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><span className="provider-chip" title={meta.name}>{meta.name}</span><span className="account-region"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span></span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{account.static_ip && <span className="static-ip-chip" title="已绑定静态 IP">静态 IP</span>}{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><Waypoints size={13} />DDNS<i style={{ background: ddnsEntry.color || '#64748b' }} /></button>}</div></div>
         <div className="account-card__side">
           <div className={`status-pill ${statusTone}`}><i />{statusLabel(account.instance_status)}</div>
-          {billingEnabled && <div className="account-billing" aria-label="账单与余额"><div><span>本月费用</span><b><AnimatedNumber value={account.monthly_cost} decimals={2} prefix={currency} placeholder="待同步" /></b></div><div><span>账户余额</span><b><AnimatedNumber value={account.balance} decimals={2} prefix={currency} placeholder="待同步" /></b></div><small className={account.billing_error ? 'billing-error' : ''}>{account.billing_error || (hasBilling ? '已同步' : busy === 'refresh' ? <span className="shiny">同步中</span> : '待同步')}</small></div>}
+          {showBilling && <div className="account-billing" aria-label="账单与余额"><div><span>本月费用</span><b><AnimatedNumber value={account.monthly_cost} decimals={2} prefix={currency} placeholder="待同步" /></b></div><div><span>账户余额</span><b><AnimatedNumber value={account.balance} decimals={2} prefix={currency} placeholder="待同步" /></b></div><small className={account.billing_error ? 'billing-error' : ''}>{account.billing_error || (hasBilling ? '已同步' : busy === 'refresh' ? <span className="shiny">同步中</span> : '待同步')}</small></div>}
         </div>
       </header>
-      <div className="traffic-value"><div><span>{sharedTraffic ? '本月 CDT 流量 · 账号共享' : '本月 CDT 流量'}</span><strong><AnimatedNumber value={account.flow_used} decimals={2} /></strong><small> / {account.flow_total.toFixed(0)} GB</small></div><button className="mini-icon" onClick={onHistory} aria-label="查看历史流量"><HistoryIcon size={17} /></button></div>
+      <div className="traffic-value"><div><span>{trafficLabel}</span><strong><AnimatedNumber value={account.flow_used} decimals={2} /></strong><small>{account.flow_total <= 0 && meta.quota_mode === 'auto' ? ' / 待识别' : ` / ${account.flow_total.toFixed(0)} ${caps.quota_unit}`}</small>{splitInOut && <small className="traffic-split">↓ 入 {Number(account.traffic_in ?? 0).toFixed(2)} · ↑ 出 {Number(account.traffic_out ?? 0).toFixed(2)} {caps.quota_unit}</small>}</div><button className="mini-icon" onClick={onHistory} aria-label="查看历史流量"><HistoryIcon size={17} /></button></div>
       <div className="progress-track"><i style={progressStyle} className={account.over_threshold ? 'danger' : account.percentage >= account.threshold * .8 ? 'warning' : ''} /></div>
       <div className="progress-meta"><span><AnimatedNumber value={account.percentage} decimals={2} suffix="%"/> 已使用</span><span>阈值 {account.threshold}%</span></div>
       <footer className="account-card__footer">
@@ -521,15 +548,17 @@ function AccountCard({ account, index, sharedTraffic = false, busy, keepAlive, b
           <IconButton label="实例设置" onClick={onConfigure}><Settings /></IconButton>
           {terminalEntry && <IconButton label="在线终端" onClick={() => onTerminal?.()}><SquareTerminal /></IconButton>}
           <IconButton label="刷新实例" disabled={!!busy} onClick={() => onAction('refresh')}>{busy === 'refresh' ? <LoaderCircle className="spin" /> : <RefreshCw />}</IconButton>
-          {account.instance_status === 'Stopped' && <IconButton label="开机" disabled={!!busy} tone="positive" onClick={() => onAction('start')}>{busy === 'start' ? <LoaderCircle className="spin" /> : <Play />}</IconButton>}
-          {account.instance_status === 'Running' && <IconButton label={effectiveKeepAlive ? '保活启用，不能关机' : '关机'} disabled={!!busy || effectiveKeepAlive} tone="danger" onClick={() => onAction('stop')}>{busy === 'stop' ? <LoaderCircle className="spin" /> : <Power />}</IconButton>}
+          {/* 换 IP：仅 ip_rotate 为真的厂商且非静态 IP、运行中时展示。 */}
+          {caps.ip_rotate && !account.static_ip && account.instance_status === 'Running' && <IconButton label="更换公网 IP" disabled={!!busy} onClick={() => onAction('rotate')}>{busy === 'rotate' ? <LoaderCircle className="spin" /> : <Zap />}</IconButton>}
+          {caps.instance_power && account.instance_status === 'Stopped' && <IconButton label="开机" disabled={!!busy} tone="positive" onClick={() => onAction('start')}>{busy === 'start' ? <LoaderCircle className="spin" /> : <Play />}</IconButton>}
+          {caps.instance_power && account.instance_status === 'Running' && <IconButton label={stopBlocked ? '保活启用，不能关机' : '关机'} disabled={!!busy || stopBlocked} tone="danger" onClick={() => onAction('stop')}>{busy === 'stop' ? <LoaderCircle className="spin" /> : <Power />}</IconButton>}
         </div>
       </footer>
     </article>
   )
 }
 
-function PublicIPModal({ account, anchor, instanceID, onClose }: { account: AccountSummary; anchor: HTMLElement; instanceID: string; onClose: () => void }) {
+function PublicIPModal({ account, anchor, instanceID, instanceLabel = '实例 ID', onClose }: { account: AccountSummary; anchor: HTMLElement; instanceID: string; instanceLabel?: string; onClose: () => void }) {
   const panelRef = useRef<HTMLElement>(null)
   const [position, setPosition] = useState({ left: 0, top: 0 })
   const addresses = [account.public_ip, account.public_ipv6].filter((value): value is string => Boolean(value))
@@ -566,7 +595,7 @@ function PublicIPModal({ account, anchor, instanceID, onClose }: { account: Acco
         <div className="public-ip-addresses">
           {addresses.length ? addresses.map((value) => { const version = value === account.public_ipv6 ? 'IPv6' : 'IPv4'; return <div className="public-ip-value" key={value}><div className="public-ip-value__copy"><span className="public-ip-value__type">{version}</span><strong>{value}</strong></div><IconButton className="public-ip-copy-button" label={`复制 ${version} 地址`} onClick={() => copyIP(value)}><Copy /></IconButton></div> }) : <div className="public-ip-empty"><Globe2 size={18} /><span>{account.ip_updated_at ? '未分配公网地址' : '等待首次同步'}</span></div>}
         </div>
-        {instanceID && <div className="public-ip-instance"><span>实例 ID</span><code>{instanceID}</code></div>}
+        {instanceID && <div className="public-ip-instance"><span>{instanceLabel}</span><code>{instanceID}</code></div>}
       </div>
     </section>
   </div>
@@ -574,17 +603,21 @@ function PublicIPModal({ account, anchor, instanceID, onClose }: { account: Acco
 
 function InstanceSettingsModal({
   account,
+  providers,
   timezone,
   onClose,
   onSaved,
   notify,
 }: {
   account: Account
+  providers: ProviderMeta[]
   timezone: string
   onClose: () => void
   onSaved: (account: Account) => void
   notify: (message: string, tone?: Toast['tone']) => void
 }) {
+  const meta = providerMetaOf(providers, account.provider)
+  const caps = meta.capabilities
   const [busy, setBusy] = useState(false)
   const [form, setForm] = useState<{
     keep_alive?: boolean | null
@@ -598,9 +631,11 @@ function InstanceSettingsModal({
     start_cron: string
     stop_cron: string
   }>({
-    keep_alive: account.keep_alive,
-    shutdown_mode: (account.shutdown_mode as '' | 'KeepCharging' | 'StopCharging') || '',
-    schedule_enabled: account.schedule_enabled,
+    // 能力矩阵不支持时强制关闭：老配置可能残留 schedule_enabled（如从阿里云改成光帆），
+    // 不归一化会在弹窗里呈现「已启用但看不到开关」的自相矛盾状态。
+    keep_alive: caps.spot_keep_alive ? account.keep_alive : null,
+    shutdown_mode: meta.shutdown_mode_enabled ? ((account.shutdown_mode as '' | 'KeepCharging' | 'StopCharging') || '') : '',
+    schedule_enabled: caps.scheduled_power && account.schedule_enabled,
 	    schedule_mode: account.schedule_mode || ((account.start_cron || account.stop_cron) ? 'advanced' : 'simple'),
     start_time: account.start_time || '08:00',
     stop_time: account.stop_time || '23:30',
@@ -614,10 +649,10 @@ function InstanceSettingsModal({
     setBusy(true)
     try {
       const payload = {
-        keep_alive: form.keep_alive,
-        shutdown_mode: form.shutdown_mode || 'default',
-        schedule_enabled: form.schedule_enabled,
-	        schedule_mode: form.schedule_mode,
+        keep_alive: caps.spot_keep_alive ? form.keep_alive : null,
+        shutdown_mode: meta.shutdown_mode_enabled ? (form.shutdown_mode || 'default') : '',
+        schedule_enabled: caps.scheduled_power ? form.schedule_enabled : false,
+        schedule_mode: form.schedule_mode,
         start_time: form.start_time,
         stop_time: form.stop_time,
         daily_report: form.daily_report,
@@ -650,11 +685,12 @@ function InstanceSettingsModal({
           <div>
             <p className="eyebrow">INSTANCE PREFERENCES</p>
             <h2>{account.remark || account.instance_id || '实例配置'}</h2>
+            <p className="public-ip-context">{meta.name}{caps.ip_rotate && <><span aria-hidden="true">·</span>{account.static_ip ? '静态 IP' : '动态 IP'}</>}</p>
           </div>
           <IconButton label="关闭" onClick={onClose}><X /></IconButton>
         </header>
         <div className="instance-settings-modal__body">
-          <div className="field">
+          {caps.spot_keep_alive ? <div className="field">
             <label>抢占式保活</label>
             <Segmented
               value={keepAliveVal}
@@ -665,8 +701,8 @@ function InstanceSettingsModal({
               ]}
               onChange={(val) => setForm({ ...form, keep_alive: val === 'default' ? null : val === 'enabled' })}
             />
-          </div>
-          <div className="field">
+          </div> : <div className="provider-note"><Info size={15} /><span>{meta.name} 不支持抢占式保活，已隐藏。</span></div>}
+          {meta.shutdown_mode_enabled && <div className="field">
             <label>默认停机方式</label>
             <Segmented
               value={shutdownVal}
@@ -677,8 +713,8 @@ function InstanceSettingsModal({
               ]}
               onChange={(val) => setForm({ ...form, shutdown_mode: val === 'default' ? '' : (val as '' | 'KeepCharging' | 'StopCharging') })}
             />
-          </div>
-	      <ScheduleOrchestrator enabled={form.schedule_enabled} mode={form.schedule_mode} startTime={form.start_time} stopTime={form.stop_time} startCron={form.start_cron} stopCron={form.stop_cron} timezone={timezone} onChange={(patch) => setForm((current) => ({ ...current, ...patch }))} />
+	      </div>}
+          {caps.scheduled_power ? <ScheduleOrchestrator enabled={form.schedule_enabled} mode={form.schedule_mode} startTime={form.start_time} stopTime={form.stop_time} startCron={form.start_cron} stopCron={form.stop_cron} timezone={timezone} onChange={(patch) => setForm((current) => ({ ...current, ...patch }))} /> : <div className="provider-note"><Info size={15} /><span>{meta.name} 不支持定时开关机（开关机会更换动态公网 IP），已隐藏。</span></div>}
           <div className="field">
             <label>参与日报推送</label>
             <Segmented
@@ -710,7 +746,7 @@ function InstanceSettingsModal({
   )
 }
 
-function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { initial: Config; initialTab?: string; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
+function SettingsPanel({ initial, initialTab, providers, onClose, onSaved, notify }: { initial: Config; initialTab?: string; providers: ProviderMeta[]; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
   const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'extensions' | 'ddns' | 'terminal' | 'logs' | 'about'>((initialTab as 'general' | undefined) || 'general')
   const [config, setConfig] = useState<Config>(() => structuredClone(initial))
   const [busy, setBusy] = useState(false)
@@ -770,8 +806,8 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
         <header><div><p className="eyebrow">SYSTEM PREFERENCES</p><h2>控制台设置</h2></div><IconButton label="关闭" onClick={onClose}><X /></IconButton></header>
         <nav className="settings-tabs">{tabs.map(([value, icon, label]) => <button key={value} className={tab === value ? 'active' : ''} onClick={() => setTab(value)}>{icon}{label}</button>)}</nav>
         <div className="settings-content" key={tab} data-motion-tab>
-          {tab === 'general' && <GeneralSettings config={config} onChange={setConfig} />}
-          {tab === 'accounts' && <AccountSettings config={config} onChange={setConfig} />}
+          {tab === 'general' && <GeneralSettings config={config} providers={providers} onChange={setConfig} />}
+          {tab === 'accounts' && <AccountSettings config={config} providers={providers} onChange={setConfig} />}
           {tab === 'notify' && <NotificationSettings config={config} onChange={setConfig} notify={notify} />}
           {tab === 'keys' && <APIKeySettings notify={notify} />}
           {tab === 'backup' && <BackupSettings config={config} onChange={setConfig} notify={notify} />}
@@ -797,9 +833,16 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
   )
 }
 
-function GeneralSettings({ config, onChange }: { config: Config; onChange: (config: Config) => void }) {
+function GeneralSettings({ config, providers, onChange }: { config: Config; providers: ProviderMeta[]; onChange: (config: Config) => void }) {
   const presetIntervals = refreshIntervals.map((option) => option.value)
   const intervalValue = presetIntervals.includes(String(config.api_interval)) ? String(config.api_interval) : 'custom'
+  // 全局开关按已配置账号的能力矩阵决定是否展示：
+  // 只要有一个账号支持就展示（应用内会按账号级能力再过滤）。
+  const anyKeepAlive = anyAccountSupports(providers, config.accounts, (caps) => caps.spot_keep_alive)
+  const anyScheduled = anyAccountSupports(providers, config.accounts, (caps) => caps.scheduled_power)
+  const anyBalance = anyAccountSupports(providers, config.accounts, (caps) => caps.balance_query)
+  const anyShutdownMode = config.accounts.some((account) => providerMetaOf(providers, account.provider).shutdown_mode_enabled)
+  const hasAccounts = config.accounts.length > 0
   const updateInterval = (value: string) => {
     onChange({ ...config, api_interval: value === 'custom' ? minCustomAPIInterval : Number(value) })
   }
@@ -810,18 +853,18 @@ function GeneralSettings({ config, onChange }: { config: Config; onChange: (conf
       {intervalValue === 'custom' && <Field label="自定义间隔"><input type="number" min={minCustomAPIInterval} max={86400} step={1} value={config.api_interval} onChange={(event) => onChange({ ...config, api_interval: Math.max(minCustomAPIInterval, Math.min(86400, Number(event.target.value) || minCustomAPIInterval)) })} /><span className="suffix">秒</span></Field>}
       <Field label="系统时区"><input value={config.timezone} onChange={(event) => onChange({ ...config, timezone: event.target.value })} /></Field>
       <div className="field"><label>阈值动作</label><Segmented value={config.threshold_action} options={[['stop_and_notify', '停机并通知'], ['notify_only', '仅通知']]} onChange={(value) => onChange({ ...config, threshold_action: value as Config['threshold_action'] })} /></div>
-      <div className="field field--wide"><label>停机模式</label><Segmented value={config.shutdown_mode} options={[['KeepCharging', '普通停机'], ['StopCharging', '节省停机']]} onChange={(value) => onChange({ ...config, shutdown_mode: value as Config['shutdown_mode'] })} /></div>
+      {(!hasAccounts || anyShutdownMode) && <div className="field field--wide"><label>停机模式</label><Segmented value={config.shutdown_mode} options={[['KeepCharging', '普通停机'], ['StopCharging', '节省停机']]} onChange={(value) => onChange({ ...config, shutdown_mode: value as Config['shutdown_mode'] })} /></div>}
     </div>
     <div className="toggle-list">
-      <ToggleRow title="抢占式实例保活" icon={<Activity />} checked={config.keep_alive} onChange={(checked) => onChange({ ...config, keep_alive: checked })} />
-      <ToggleRow title="定时任务通知" icon={<Bell />} checked={config.enable_schedule_notification} onChange={(checked) => onChange({ ...config, enable_schedule_notification: checked })} />
+      {(!hasAccounts || anyKeepAlive) && <ToggleRow title="抢占式实例保活" icon={<Activity />} checked={config.keep_alive} onChange={(checked) => onChange({ ...config, keep_alive: checked })} />}
+      {(!hasAccounts || anyScheduled) && <ToggleRow title="定时任务通知" icon={<Bell />} checked={config.enable_schedule_notification} onChange={(checked) => onChange({ ...config, enable_schedule_notification: checked })} />}
       <ToggleRow title="每日消费与流量日报" icon={<FileText />} checked={config.enable_daily_report} onChange={(checked) => onChange({ ...config, enable_daily_report: checked })} />
-      <ToggleRow title="账单与余额" icon={<CircleDollarSign />} checked={config.enable_billing} onChange={(checked) => onChange({ ...config, enable_billing: checked })} />
+      {(!hasAccounts || anyBalance) && <ToggleRow title="账单与余额" icon={<CircleDollarSign />} checked={config.enable_billing} onChange={(checked) => onChange({ ...config, enable_billing: checked })} />}
     </div>
   </div>
 }
 
-function AccountSettings({ config, onChange }: { config: Config; onChange: (config: Config) => void }) {
+function AccountSettings({ config, providers, onChange }: { config: Config; providers: ProviderMeta[]; onChange: (config: Config) => void }) {
   const update = (index: number, account: Account) => { const accounts = [...config.accounts]; accounts[index] = account; onChange({ ...config, accounts }) }
   const remove = (index: number) => onChange({ ...config, accounts: config.accounts.filter((_, current) => current !== index) })
   const clone = (index: number) => {
@@ -839,48 +882,110 @@ function AccountSettings({ config, onChange }: { config: Config; onChange: (conf
     accounts.splice(index + 1, 0, copy)
     onChange({ ...config, accounts })
   }
-  return <div className="settings-section"><div className="section-title-row"><SectionTitle icon={<Server />} title="云端实例" subtitle="ALIYUN ACCOUNTS" /><button className="button button--secondary button--small" onClick={() => onChange({ ...config, accounts: [...config.accounts, emptyAccount()] })}><Plus />添加实例</button></div>
-	    <div className="account-settings-list">{config.accounts.length === 0 && <div className="subtle-empty"><Database />尚未配置实例</div>}{config.accounts.map((account, index) => <div className="account-editor" key={account.id || `new-${index}`}><div className="account-editor__head"><span>{account.remark || `实例 ${index + 1}`}</span><div className="account-editor__actions"><IconButton label="复制" onClick={() => clone(index)}><Copy /></IconButton><IconButton label="删除" tone="danger" onClick={() => remove(index)}><Trash2 /></IconButton></div></div><AccountFields account={account} timezone={config.timezone} onChange={(next) => update(index, next)} /></div>)}</div>
+  return <div className="settings-section"><div className="section-title-row"><SectionTitle icon={<Server />} title="云端实例" subtitle="CLOUD INSTANCES" /><button className="button button--secondary button--small" onClick={() => onChange({ ...config, accounts: [...config.accounts, emptyAccount()] })}><Plus />添加实例</button></div>
+	    <div className="account-settings-list">{config.accounts.length === 0 && <div className="subtle-empty"><Database />尚未配置实例</div>}{config.accounts.map((account, index) => <div className="account-editor" key={account.id || `new-${index}`}><div className="account-editor__head"><span>{account.remark || `实例 ${index + 1}`}</span><div className="account-editor__actions"><IconButton label="复制" onClick={() => clone(index)}><Copy /></IconButton><IconButton label="删除" tone="danger" onClick={() => remove(index)}><Trash2 /></IconButton></div></div><AccountFields account={account} providers={providers} timezone={config.timezone} onChange={(next) => update(index, next)} /></div>)}</div>
   </div>
 }
 
-function AccountFields({ account, timezone = 'Asia/Shanghai', onChange, compact = false }: { account: Account; timezone?: string; onChange: (account: Account) => void; compact?: boolean }) {
-  return <div className={`form-grid account-fields ${compact ? 'compact' : ''}`}>
-    <Field label="AccessKey ID"><input autoComplete="off" value={account.access_key_id} onChange={(event) => onChange({ ...account, access_key_id: event.target.value })} placeholder="LTAI5t…" /></Field>
-    <Field label={`AccessKey Secret${account.secret_configured ? ' · 已配置' : ''}`}><input type="password" autoComplete="new-password" value={account.access_key_secret || ''} onChange={(event) => onChange({ ...account, access_key_secret: event.target.value })} placeholder={account.secret_configured ? '留空保持不变' : '输入 Secret'} /></Field>
-    <Field label="实例 ID"><input value={account.instance_id} onChange={(event) => onChange({ ...account, instance_id: event.target.value })} placeholder="i-bp…" /></Field>
-    <SelectField label="地域" value={account.region_id} options={regions} searchable searchPlaceholder="搜索地域名称或代码" onChange={(value) => onChange({ ...account, region_id: value })} />
-    <Field label="流量额度"><input type="number" min={1} value={account.max_traffic} onChange={(event) => onChange({ ...account, max_traffic: Number(event.target.value) })} /><span className="suffix">GB</span></Field>
-    <SelectField label="站点类型" value={account.site_type} options={[{ value: 'china', label: '中国站', meta: 'CNY' }, { value: 'international', label: '国际站', meta: 'USD' }]} onChange={(value) => onChange({ ...account, site_type: value as Account['site_type'] })} />
+function AccountFields({ account, timezone = 'Asia/Shanghai', onChange, compact = false, providers }: { account: Account; timezone?: string; onChange: (account: Account) => void; compact?: boolean; providers: ProviderMeta[] }) {
+  const meta = providerMetaOf(providers, account.provider)
+  const caps = meta.capabilities
+  const fields = meta.credentials
+  const regionOpts = regionOptions(meta)
+  const credentialField = (key: string): ReactElement => {
+    const spec = fields.find((item) => item.key === key)
+    const label = spec?.label || key
+    const placeholder = spec?.placeholder || ''
+    if (spec?.secret) {
+      return <Field key={key} label={`${label}${account.secret_configured ? ' · 已配置' : ''}`}><input type="password" autoComplete="new-password" value={account.access_key_secret || ''} onChange={(event) => onChange({ ...account, access_key_secret: event.target.value })} placeholder={account.secret_configured ? '留空保持不变' : placeholder || '输入 Secret'} /></Field>
+    }
+    return <Field key={key} label={label}><input autoComplete="off" value={account.access_key_id} onChange={(event) => onChange({ ...account, access_key_id: event.target.value })} placeholder={placeholder} /></Field>
+  }
+  const credentialKeys = fields.map((item) => item.key)
+  return <div className={`form-grid account-fields ${compact ? 'compact' : ''}`} data-provider={meta.id}>
+    <SelectField label="云厂商" value={meta.id} options={providerOptions(providers)} onChange={(value) => {
+      const next = providerMetaOf(providers, value)
+      // 切厂商时重置与旧厂商绑定的字段，避免带入无效地域 / 实例名。
+      onChange({
+        ...account,
+        provider: value,
+        region_id: next.regions[0]?.value || '',
+        instance_id: '',
+        max_traffic: next.quota_mode === 'auto' ? 0 : (account.max_traffic > 0 ? account.max_traffic : 200),
+        schedule_enabled: next.capabilities.scheduled_power ? account.schedule_enabled : false,
+        keep_alive: next.capabilities.spot_keep_alive ? account.keep_alive : null,
+        shutdown_mode: next.shutdown_mode_enabled ? account.shutdown_mode : '',
+        site_type: next.site_type_enabled ? account.site_type : 'international',
+      })
+    }} />
+    {credentialKeys.includes('access_key_id') && credentialField('access_key_id')}
+    {credentialKeys.includes('access_key_secret') && credentialField('access_key_secret')}    <Field label={meta.instance_label}><input value={account.instance_id} onChange={(event) => onChange({ ...account, instance_id: event.target.value })} placeholder={meta.instance_placeholder} /></Field>
+    <SelectField label="地域" value={account.region_id} options={regionOpts} searchable searchPlaceholder="搜索地域名称或代码" onChange={(value) => onChange({ ...account, region_id: value })} />
+    {meta.quota_mode === 'auto' ? (
+      <Field label={account.max_traffic > 0 ? '流量额度（手动覆盖）' : '流量额度（自动识别）'}>
+        {/* 0 表示「留空」：受控 number 输入框无法渲染空串，
+            直接展示 0 会让人以为额度真的为 0 而不是自动识别。 */}
+        <input
+          type="number"
+          min={0}
+          value={account.max_traffic > 0 ? account.max_traffic : ''}
+          onChange={(event) => onChange({ ...account, max_traffic: Number(event.target.value) || 0 })}
+          placeholder={caps.quota_scope === 'instance' ? '自动识别套餐额度' : ''}
+        />
+        <span className="suffix">{caps.quota_unit}</span>
+      </Field>
+    ) : (
+      <Field label="流量额度"><input type="number" min={1} value={account.max_traffic} onChange={(event) => onChange({ ...account, max_traffic: Number(event.target.value) })} /><span className="suffix">{caps.quota_unit}</span></Field>
+    )}
+    {meta.site_type_enabled && <SelectField label="站点类型" value={account.site_type} options={[{ value: 'china', label: '中国站', meta: 'CNY' }, { value: 'international', label: '国际站', meta: 'USD' }]} onChange={(value) => onChange({ ...account, site_type: value as Account['site_type'] })} />}
     <Field label="备注"><input value={account.remark} onChange={(event) => onChange({ ...account, remark: event.target.value })} placeholder="香港主节点" /></Field>
-	    {compact ? <>
-	      <ToggleRow title="每日定时开关机" icon={<Clock3 />} checked={account.schedule_enabled} onChange={(checked) => onChange({ ...account, schedule_enabled: checked })} />
-	      {account.schedule_enabled && <><TimePicker label="开机时间" value={account.start_time} onChange={(value) => onChange({ ...account, start_time: value })} /><TimePicker label="关机时间" value={account.stop_time} onChange={(value) => onChange({ ...account, stop_time: value })} /></>}
-	    </> : <div className="account-fields__full"><ScheduleOrchestrator enabled={account.schedule_enabled} mode={account.schedule_mode || ((account.start_cron || account.stop_cron) ? 'advanced' : 'simple')} startTime={account.start_time} stopTime={account.stop_time} startCron={account.start_cron || ''} stopCron={account.stop_cron || ''} timezone={timezone} onChange={(patch) => onChange({ ...account, ...patch })} />
-        <div className="field">
-          <label>参与日报推送</label>
-          <Segmented
-            value={account.daily_report == null ? 'default' : account.daily_report ? 'enabled' : 'disabled'}
-            options={[
-              ['default', '跟随全局'],
-              ['enabled', '单独开启'],
-              ['disabled', '单独关闭'],
-            ]}
-            onChange={(val) => onChange({
-              ...account,
-              daily_report: val === 'default' ? null : val === 'enabled',
-            })}
-          />
-          {account.schedule_enabled && account.schedule_mode !== 'advanced' && <ScheduleReportNote stopTime={account.stop_time} />}
-        </div>
-	        {(!account.schedule_enabled || account.schedule_mode === 'advanced') && (
-          <div>
-            <TimePicker label="日报推送时间" value={account.daily_report_time || '00:00'} onChange={(value) => onChange({ ...account, daily_report_time: value })} />
-            <DailyReportNote time={account.daily_report_time} />
-          </div>
-        )}
+    {!caps.scheduled_power && <div className="field field--wide provider-note"><Info size={15} /><span>{meta.name} 不支持定时开关机（开关机会更换动态公网 IP），已自动隐藏该选项。</span></div>}
+    {!caps.spot_keep_alive && <div className="field field--wide provider-note"><Info size={15} /><span>{meta.name} 不支持抢占式保活，已自动隐藏该选项。</span></div>}
+    {caps.scheduled_power && (compact ? <>
+      <ToggleRow title="每日定时开关机" icon={<Clock3 />} checked={account.schedule_enabled} onChange={(checked) => onChange({ ...account, schedule_enabled: checked })} />
+      {account.schedule_enabled && <><TimePicker label="开机时间" value={account.start_time} onChange={(value) => onChange({ ...account, start_time: value })} /><TimePicker label="关机时间" value={account.stop_time} onChange={(value) => onChange({ ...account, stop_time: value })} /></>}
+    </> : <div className="account-fields__full"><ScheduleOrchestrator enabled={account.schedule_enabled} mode={account.schedule_mode || ((account.start_cron || account.stop_cron) ? 'advanced' : 'simple')} startTime={account.start_time} stopTime={account.stop_time} startCron={account.start_cron || ''} stopCron={account.stop_cron || ''} timezone={timezone} onChange={(patch) => onChange({ ...account, ...patch })} />
+      <div className="field">
+        <label>参与日报推送</label>
+        <Segmented
+          value={account.daily_report == null ? 'default' : account.daily_report ? 'enabled' : 'disabled'}
+          options={[
+            ['default', '跟随全局'],
+            ['enabled', '单独开启'],
+            ['disabled', '单独关闭'],
+          ]}
+          onChange={(val) => onChange({
+            ...account,
+            daily_report: val === 'default' ? null : val === 'enabled',
+          })}
+        />
+        {account.schedule_enabled && account.schedule_mode !== 'advanced' && <ScheduleReportNote stopTime={account.stop_time} />}
       </div>
-	    }
+      {(!account.schedule_enabled || account.schedule_mode === 'advanced') && (
+        <div>
+          <TimePicker label="日报推送时间" value={account.daily_report_time || '00:00'} onChange={(value) => onChange({ ...account, daily_report_time: value })} />
+          <DailyReportNote time={account.daily_report_time} />
+        </div>
+      )}
+    </div>)}
+    {!caps.scheduled_power && !compact && <div className="account-fields__full"><div className="field">
+      <label>参与日报推送</label>
+      <Segmented
+        value={account.daily_report == null ? 'default' : account.daily_report ? 'enabled' : 'disabled'}
+        options={[
+          ['default', '跟随全局'],
+          ['enabled', '单独开启'],
+          ['disabled', '单独关闭'],
+        ]}
+        onChange={(val) => onChange({
+          ...account,
+          daily_report: val === 'default' ? null : val === 'enabled',
+        })}
+      />
+    </div>
+    <TimePicker label="日报推送时间" value={account.daily_report_time || '00:00'} onChange={(value) => onChange({ ...account, daily_report_time: value })} />
+    <DailyReportNote time={account.daily_report_time} />
+    </div>}
   </div>
 }
 

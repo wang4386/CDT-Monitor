@@ -1,10 +1,45 @@
+export type ProviderCapabilities = {
+  traffic_monitor: boolean
+  quota_scope: 'account' | 'instance'
+  balance_query: boolean
+  instance_power: boolean
+  scheduled_power: boolean
+  spot_keep_alive: boolean
+  threshold_stop: boolean
+  dns_linkage: boolean
+  usage_split_in_out: boolean
+  ip_rotate: boolean
+  period_label: string
+  quota_unit: string
+}
+
+export type ProviderRegion = { value: string; label: string }
+
+export type ProviderMeta = {
+  id: string
+  name: string
+  capabilities: ProviderCapabilities
+  credentials: { key: string; label: string; secret: boolean; placeholder?: string }[]
+  regions: ProviderRegion[]
+  instance_label: string
+  instance_placeholder: string
+  site_type_enabled: boolean
+  shutdown_mode_enabled: boolean
+  quota_mode: 'manual' | 'auto'
+}
+
 export type Account = {
   id: number
+  provider?: string
   access_key_id: string
   access_key_secret?: string
   secret_configured: boolean
   region_id: string
   instance_id: string
+  static_ip?: boolean
+  auto_quota?: number
+  traffic_in?: number
+  traffic_out?: number
   public_ip?: string
   public_ipv6?: string
   max_traffic: number
@@ -63,6 +98,8 @@ export type Config = {
 
 export type AccountSummary = {
   id: number
+  provider?: string
+  capabilities?: ProviderCapabilities
   account: string
   traffic_scope?: string
   remark: string
@@ -70,6 +107,9 @@ export type AccountSummary = {
   region_name: string
   flow_total: number
   flow_used: number
+  traffic_in?: number
+  traffic_out?: number
+  static_ip?: boolean
   percentage: number
   threshold: number
   over_threshold: boolean
@@ -105,6 +145,7 @@ export type SystemInfo = { version: string; commit: string; built_at: string; re
 
 export const emptyAccount = (): Account => ({
   id: 0,
+  provider: 'aliyun_cdt',
   access_key_id: '',
   access_key_secret: '',
   secret_configured: false,

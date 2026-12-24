@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wang4386/CDT-Monitor/internal/aliyun"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/security"
 )
 
@@ -321,18 +321,21 @@ func nullBoolInt(value *bool) any {
 }
 
 func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain.Account) error {
-	activeRows, err := tx.QueryContext(ctx, `SELECT id, access_key_id, region_id, instance_id, public_ip, public_ipv6, ip_updated_at, ipv6_verified, traffic_used, updated_at, access_key_secret, os_name, os_detected FROM accounts WHERE deleted_at=0`)
+	activeRows, err := tx.QueryContext(ctx, `SELECT id, provider, access_key_id, region_id, instance_id, public_ip, public_ipv6, ip_updated_at, ipv6_verified, traffic_used, updated_at, access_key_secret, os_name, os_detected, static_ip, auto_quota, traffic_in, traffic_out, last_hourly_at FROM accounts WHERE deleted_at=0`)
 	if err != nil {
 		return err
 	}
 	type existing struct {
-		id, key, region, instance, publicIP, publicIPv6 string
-		ipUpdatedAt                                     int64
-		ipv6Verified                                    int
-		trafficUsed                                     float64
-		updatedAt                                       int64
-		secret                                          string
-		osName, osDetected                              string
+		id, provider, key, region, instance, publicIP, publicIPv6 string
+		ipUpdatedAt                                               int64
+		ipv6Verified                                              int
+		trafficUsed                                               float64
+		updatedAt                                                 int64
+		secret                                                    string
+		osName, osDetected                                        string
+		staticIP                                                  int
+		autoQuota, trafficIn, trafficOut                          float64
+		lastHourlyAt                                              int64
 	}
 	byID := map[int64]existing{}
 	byComposite := map[string]existing{}
@@ -340,13 +343,13 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 	for activeRows.Next() {
 		var id int64
 		var row existing
-		if err = activeRows.Scan(&id, &row.key, &row.region, &row.instance, &row.publicIP, &row.publicIPv6, &row.ipUpdatedAt, &row.ipv6Verified, &row.trafficUsed, &row.updatedAt, &row.secret, &row.osName, &row.osDetected); err != nil {
+		if err = activeRows.Scan(&id, &row.provider, &row.key, &row.region, &row.instance, &row.publicIP, &row.publicIPv6, &row.ipUpdatedAt, &row.ipv6Verified, &row.trafficUsed, &row.updatedAt, &row.secret, &row.osName, &row.osDetected, &row.staticIP, &row.autoQuota, &row.trafficIn, &row.trafficOut, &row.lastHourlyAt); err != nil {
 			activeRows.Close()
 			return err
 		}
 		row.id = fmt.Sprint(id)
 		byID[id] = row
-		byComposite[row.key+"|"+row.region+"|"+row.instance] = row
+		byComposite[provider.NormalizeProvider(row.provider)+"|"+row.key+"|"+row.region+"|"+row.instance] = row
 		if row.secret != "" && byAKSecret[row.key] == "" {
 			byAKSecret[row.key] = row.secret
 		}
@@ -362,12 +365,31 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 
 	kept := make(map[int64]bool)
 	for _, account := range accounts {
+		account.Provider = provider.NormalizeProvider(account.Provider)
 		if strings.TrimSpace(account.AccessKeyID) == "" || strings.TrimSpace(account.RegionID) == "" {
 			return errors.New("account access_key_id and region_id are required")
 		}
+		// 实例级配额的厂商（如 AWS 光帆）无法离开实例标识：实例名必填。
+		if provider.RequiresInstanceName(account.Provider) && strings.TrimSpace(account.InstanceID) == "" {
+			return fmt.Errorf("%s必须填写实例名称", provider.DisplayName(account.Provider))
+		}
+		// 能力闸门：保存前把厂商不支持的能力字段清归零，避免残余值
+		// （例如从阿里云改成光帆后遗留的 schedule_enabled）在下次读取时
+		// 又被当成用户意图。
+		caps := provider.CapabilitiesForAccount(account)
+		if !caps.ScheduledPower {
+			account.ScheduleEnabled = false
+			account.StartCron, account.StopCron = "", ""
+		}
+		if !caps.SpotKeepAlive {
+			account.KeepAlive = nil
+		}
+		if !provider.SupportsShutdownMode(account.Provider) {
+			account.ShutdownMode = ""
+		}
 		row, found := byID[account.ID]
 		if !found && account.ID == 0 {
-			compRow, compFound := byComposite[account.AccessKeyID+"|"+account.RegionID+"|"+account.InstanceID]
+			compRow, compFound := byComposite[account.Provider+"|"+account.AccessKeyID+"|"+account.RegionID+"|"+account.InstanceID]
 			if compFound {
 				compID, _ := strconv.ParseInt(compRow.id, 10, 64)
 				if !kept[compID] {
@@ -411,23 +433,23 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 			id, _ := strconv.ParseInt(row.id, 10, 64)
 			publicIP, publicIPv6, ipUpdatedAt, ipv6Verified := row.publicIP, row.publicIPv6, row.ipUpdatedAt, row.ipv6Verified
 			osName, osDetected := row.osName, row.osDetected
-			if row.region != account.RegionID || row.instance != account.InstanceID {
+			staticIP, autoQuota, trafficIn, trafficOut, lastHourlyAt := row.staticIP, row.autoQuota, row.trafficIn, row.trafficOut, row.lastHourlyAt
+			providerChanged := provider.NormalizeProvider(row.provider) != account.Provider
+			identityChanged := providerChanged || strings.TrimSpace(row.key) != strings.TrimSpace(account.AccessKeyID) || row.region != account.RegionID || row.instance != account.InstanceID
+			if identityChanged {
 				publicIP, publicIPv6, ipUpdatedAt, ipv6Verified = "", "", 0, 0
-				osName = ""
-			}
-			// The probed OS belongs to the machine identity, like the
-			// terminal data purged below: a different AK/region/instance
-			// under the same row id must not inherit it.
-			if strings.TrimSpace(row.key) != strings.TrimSpace(account.AccessKeyID) || row.region != account.RegionID || row.instance != account.InstanceID {
-				osDetected = ""
+				osName, osDetected = "", ""
+				staticIP, autoQuota = 0, 0
 			}
 			trafficUsed, updatedAt := row.trafficUsed, row.updatedAt
-			scopeChanged := strings.TrimSpace(row.key) != strings.TrimSpace(account.AccessKeyID) || aliyun.TrafficClass(row.region) != aliyun.TrafficClass(account.RegionID)
+			scopeChanged := provider.TrafficScopeSignature(provider.NormalizeProvider(row.provider), row.key, row.region, row.instance) != provider.TrafficScopeSignature(account.Provider, account.AccessKeyID, account.RegionID, account.InstanceID)
 			if scopeChanged {
 				trafficUsed, updatedAt = 0, 0
+				trafficIn, trafficOut = 0, 0
+				lastHourlyAt = 0
 			}
-			_, err = tx.ExecContext(ctx, `UPDATE accounts SET access_key_id=?, access_key_secret=?, region_id=?, instance_id=?, public_ip=?, public_ipv6=?, ip_updated_at=?, ipv6_verified=?, traffic_used=?, updated_at=?, max_traffic=?, schedule_enabled=?, schedule_mode=?, start_time=?, stop_time=?, remark=?, site_type=?, keep_alive=?, shutdown_mode=?, daily_report=?, daily_report_time=?, start_cron=?, stop_cron=?, os_name=?, os_detected=?, deleted_at=0 WHERE id=?`,
-				account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, publicIP, publicIPv6, ipUpdatedAt, ipv6Verified, trafficUsed, updatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, osName, osDetected, id)
+			_, err = tx.ExecContext(ctx, `UPDATE accounts SET provider=?, access_key_id=?, access_key_secret=?, region_id=?, instance_id=?, public_ip=?, public_ipv6=?, ip_updated_at=?, ipv6_verified=?, traffic_used=?, updated_at=?, max_traffic=?, schedule_enabled=?, schedule_mode=?, start_time=?, stop_time=?, remark=?, site_type=?, keep_alive=?, shutdown_mode=?, daily_report=?, daily_report_time=?, start_cron=?, stop_cron=?, os_name=?, os_detected=?, static_ip=?, auto_quota=?, traffic_in=?, traffic_out=?, last_hourly_at=?, deleted_at=0 WHERE id=?`,
+				account.Provider, account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, publicIP, publicIPv6, ipUpdatedAt, ipv6Verified, trafficUsed, updatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, osName, osDetected, staticIP, autoQuota, trafficIn, trafficOut, lastHourlyAt, id)
 			if err != nil {
 				return err
 			}
@@ -438,10 +460,10 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 					}
 				}
 			}
-			// A different AK, region or instance under the same row id is a
+			// A different provider, AK, region or instance under the same row id is a
 			// different machine: saved terminal credentials and host trust
 			// must not carry over to it (Plan 05 §11-4).
-			if strings.TrimSpace(row.key) != strings.TrimSpace(account.AccessKeyID) || row.region != account.RegionID || row.instance != account.InstanceID {
+			if identityChanged {
 				if err = purgeTerminalDataTx(ctx, tx, id); err != nil {
 					return err
 				}
@@ -452,8 +474,8 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 			if !account.PublicIPUpdatedAt.IsZero() {
 				ipUpdatedAt = account.PublicIPUpdatedAt.Unix()
 			}
-			result, err := tx.ExecContext(ctx, `INSERT INTO accounts(access_key_id,access_key_secret,region_id,instance_id,public_ip,public_ipv6,ip_updated_at,max_traffic,schedule_enabled,schedule_mode,start_time,stop_time,remark,site_type,instance_status,keep_alive,shutdown_mode,daily_report,daily_report_time,start_cron,stop_cron,os_name,os_detected) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-				account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, account.PublicIP, account.PublicIPv6, ipUpdatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, domain.StatusUnknown, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, account.OSName, account.OSDetected)
+			result, err := tx.ExecContext(ctx, `INSERT INTO accounts(provider,access_key_id,access_key_secret,region_id,instance_id,public_ip,public_ipv6,ip_updated_at,max_traffic,schedule_enabled,schedule_mode,start_time,stop_time,remark,site_type,instance_status,keep_alive,shutdown_mode,daily_report,daily_report_time,start_cron,stop_cron,os_name,os_detected,static_ip,auto_quota,traffic_in,traffic_out) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				account.Provider, account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, account.PublicIP, account.PublicIPv6, ipUpdatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, domain.StatusUnknown, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, account.OSName, account.OSDetected, boolInt(account.StaticIP), account.AutoQuota, account.TrafficIn, account.TrafficOut)
 			if err != nil {
 				return err
 			}
@@ -505,7 +527,7 @@ func boolInt(value bool) int {
 }
 
 func (s *Store) ListAccounts(ctx context.Context) ([]domain.Account, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,access_key_id,access_key_secret,region_id,instance_id,public_ip,public_ipv6,ip_updated_at,max_traffic,schedule_enabled,schedule_mode,start_time,stop_time,traffic_used,instance_status,updated_at,last_keep_alive_at,remark,site_type,keep_alive,shutdown_mode,daily_report,daily_report_time,start_cron,stop_cron,os_name,os_detected FROM accounts WHERE deleted_at=0 ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,provider,access_key_id,access_key_secret,region_id,instance_id,public_ip,public_ipv6,ip_updated_at,max_traffic,schedule_enabled,schedule_mode,start_time,stop_time,traffic_used,instance_status,updated_at,last_keep_alive_at,remark,site_type,keep_alive,shutdown_mode,daily_report,daily_report_time,start_cron,stop_cron,os_name,os_detected,static_ip,auto_quota,traffic_in,traffic_out FROM accounts WHERE deleted_at=0 ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -517,9 +539,12 @@ func (s *Store) ListAccounts(ctx context.Context) ([]domain.Account, error) {
 		var schedule, updated, lastKeepAlive, ipUpdatedAt int64
 		var keepAliveCol, dailyReportCol sql.NullInt64
 		var shutdownModeCol, dailyReportTimeCol sql.NullString
-		if err = rows.Scan(&a.ID, &a.AccessKeyID, &secret, &a.RegionID, &a.InstanceID, &a.PublicIP, &a.PublicIPv6, &ipUpdatedAt, &a.MaxTraffic, &schedule, &a.ScheduleMode, &a.StartTime, &a.StopTime, &a.TrafficUsed, &a.InstanceStatus, &updated, &lastKeepAlive, &a.Remark, &a.SiteType, &keepAliveCol, &shutdownModeCol, &dailyReportCol, &dailyReportTimeCol, &a.StartCron, &a.StopCron, &a.OSName, &a.OSDetected); err != nil {
+		var staticIP int
+		if err = rows.Scan(&a.ID, &a.Provider, &a.AccessKeyID, &secret, &a.RegionID, &a.InstanceID, &a.PublicIP, &a.PublicIPv6, &ipUpdatedAt, &a.MaxTraffic, &schedule, &a.ScheduleMode, &a.StartTime, &a.StopTime, &a.TrafficUsed, &a.InstanceStatus, &updated, &lastKeepAlive, &a.Remark, &a.SiteType, &keepAliveCol, &shutdownModeCol, &dailyReportCol, &dailyReportTimeCol, &a.StartCron, &a.StopCron, &a.OSName, &a.OSDetected, &staticIP, &a.AutoQuota, &a.TrafficIn, &a.TrafficOut); err != nil {
 			return nil, err
 		}
+		a.Provider = provider.NormalizeProvider(a.Provider)
+		a.StaticIP = staticIP == 1
 		secret, err = s.Decrypt(secret)
 		if err != nil {
 			return nil, err
@@ -672,6 +697,13 @@ func (s *Store) UpdateTrafficForAccount(ctx context.Context, id int64, accessKey
 	}
 	affected, err := res.RowsAffected()
 	return err == nil && affected > 0, err
+}
+
+// UpdatePublicIP 仅更新公网 IPv4（换 IP 后写回）。
+// 不动 public_ipv6 / traffic / status，避免覆盖并发监控写入的新值。
+func (s *Store) UpdatePublicIP(ctx context.Context, id int64, publicIP string, ipUpdatedAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET public_ip=?, ip_updated_at=? WHERE id=? AND deleted_at=0`, publicIP, ipUpdatedAt.Unix(), id)
+	return err
 }
 
 func (s *Store) UpdateKeepAliveAt(ctx context.Context, id int64, at time.Time) error {
