@@ -39,7 +39,7 @@ test('login brand is positioned above the authentication card', async ({ page },
   await page.goto('/')
   const brand = page.locator('.login-brand')
   const card = page.locator('.auth-card')
-  await expect(page.getByText('多云流量与实例自动化控制台')).toBeVisible()
+  await expect(page.getByText('阿里云 CDT 流量与实例自动化控制台')).toBeVisible()
   await expect(brand.locator('.brand-mark')).toBeVisible()
   const brandBox = await brand.boundingBox()
   const cardBox = await card.boundingBox()

@@ -41,8 +41,16 @@ export const defaultProviders: ProviderMeta[] = [
   },
 ]
 
+export const LIGHTSAIL_PROVIDER_ID = 'aws_lightsail'
+
+/** 判断 AWS 光帆扩展是否开启（仅条目存在且 enabled === true 才算开启；缺失或 false 均视为关闭）。 */
+export function isLightsailEnabled(providers: ProviderMeta[]): boolean {
+  return providers.some((item) => item.id === LIGHTSAIL_PROVIDER_ID && item.enabled === true)
+}
+
 export function isProviderDisabled(providers: ProviderMeta[], id?: string): boolean {
   const wanted = (id || '').trim() || 'aliyun_cdt'
+  if (wanted === LIGHTSAIL_PROVIDER_ID) return !isLightsailEnabled(providers)
   const found = providers.find((item) => item.id === wanted)
   return found ? found.enabled === false : wanted !== 'aliyun_cdt'
 }
@@ -67,7 +75,9 @@ export function regionOptions(meta: ProviderMeta): SelectOption[] {
 
 /** 厂商下拉选项（过滤已停用扩展厂商）。 */
 export function providerOptions(providers: ProviderMeta[]): SelectOption[] {
-  return providers.filter((item) => item.enabled !== false).map((item) => ({ value: item.id, label: item.name, meta: item.id }))
+  return providers
+    .filter((item) => (item.id === LIGHTSAIL_PROVIDER_ID ? item.enabled === true : item.enabled !== false))
+    .map((item) => ({ value: item.id, label: item.name, meta: item.id }))
 }
 
 /** 是否任一已配置账号支持某能力（全局开关用）。 */

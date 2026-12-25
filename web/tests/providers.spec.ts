@@ -141,8 +141,10 @@ test('lightsail card hides billing, shows in/out split and rotate-ip action', as
   await expect(card.getByText('↓ 入 80.00 · ↑ 出 40.00 GB')).toBeVisible()
   // 换 IP：ip_rotate 为真且运行中。
   await expect(page.getByRole('button', { name: '更换公网 IP' })).toBeVisible()
-  // 厂商标识 + 时间口径标签。
-  await expect(card.getByText('AWS 光帆')).toBeVisible()
+  // 厂商标识 + 时间口径标签，且 AWS 光帆徽章位于 区域 → IP 按钮 之后。
+  await expect(card.locator('.provider-chip')).toHaveText('AWS 光帆')
+  const metaClasses = await card.locator('.account-title__meta > *').evaluateAll((els) => els.map((el) => el.className))
+  expect(metaClasses).toEqual(['account-region', 'account-ip-button', 'provider-chip'])
   await expect(card.getByText('本月流量 · UTC 自然月')).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('lightsail-card.png'), fullPage: true })
 
@@ -267,6 +269,12 @@ test('provider capability gates hold in setup wizard, general settings, and aliy
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { providers: allEnabledProviders } }))
 
   await page.goto('/')
+  // 阿里云卡片一律不显示厂商徽章（即使光帆扩展已开启）。
+  const aliCard = page.locator('.account-card', { hasText: '香港测试节点' })
+  await expect(aliCard.locator('.provider-chip')).toHaveCount(0)
+  const aliMetaClasses = await aliCard.locator('.account-title__meta > *').evaluateAll((els) => els.map((el) => el.className))
+  expect(aliMetaClasses).toEqual(['account-region', 'account-ip-button'])
+
   await page.getByRole('button', { name: '实例设置' }).click()
   const modal = page.locator('.instance-settings-modal')
   await expect(modal.locator('.public-ip-context')).toHaveText('阿里云 CDT')
@@ -276,37 +284,67 @@ test('provider capability gates hold in setup wizard, general settings, and aliy
   await expect(page.getByText('停机模式', { exact: true })).toHaveCount(0)
 })
 
-test('fresh install wizard shows only aliyun including providers API failure fallback', async ({ page }) => {
+test('fresh install wizard hides provider select when lightsail is absent, disabled, or providers API fails', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 })
 
-  // A) 正常全新安装：providers 接口仅返回阿里云。
+  const assertWizardHidesProviderSelect = async () => {
+    await page.goto('/')
+    await page.locator('input[type="password"]').nth(0).fill('Visual-Test-Password-42!')
+    await page.locator('input[type="password"]').nth(1).fill('Visual-Test-Password-42!')
+    await page.getByRole('button', { name: '继续' }).click()
+    await page.getByRole('button', { name: '继续' }).click()
+    const fields = page.locator('.account-fields')
+    await expect(fields).toHaveAttribute('data-provider', 'aliyun_cdt')
+    await expect(fields.getByText('云厂商', { exact: true })).toHaveCount(0)
+    await expect(fields.getByRole('option', { name: /AWS 光帆/ })).toHaveCount(0)
+  }
+
+  // A) 正常全新安装：providers 接口仅返回阿里云（光帆条目缺失）。
   await page.route('**/api/v1/system/init-status', (route) => route.fulfill({ json: { initialized: false } }))
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { providers: aliyunOnlyProviders } }))
-  await page.goto('/')
-  await page.locator('input[type="password"]').nth(0).fill('Visual-Test-Password-42!')
-  await page.locator('input[type="password"]').nth(1).fill('Visual-Test-Password-42!')
-  await page.getByRole('button', { name: '继续' }).click()
-  await page.getByRole('button', { name: '继续' }).click()
-  await page.locator('.account-fields [role="combobox"]').first().click()
-  await expect(page.getByRole('option', { name: /阿里云 CDT/ })).toBeVisible()
-  await expect(page.getByRole('option', { name: /AWS 光帆/ })).toHaveCount(0)
+  await assertWizardHidesProviderSelect()
 
-  // B) providers 接口失败兜底：defaultProviders 不得泄漏 AWS 光帆。
+  // B) providers 接口返回光帆 enabled: false。
+  await page.unrouteAll()
+  await page.route('**/api/v1/system/init-status', (route) => route.fulfill({ json: { initialized: false } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { providers: providersWithDisabledLightsail } }))
+  await assertWizardHidesProviderSelect()
+
+  // C) providers 接口失败兜底：defaultProviders 不得泄漏 AWS 光帆，且隐藏云厂商选择框。
+  let submittedSetup: { accounts?: Array<{ provider?: string }> } | null = null
   await page.unrouteAll()
   await page.route('**/api/v1/system/init-status', (route) => route.fulfill({ json: { initialized: false } }))
   await page.route('**/api/v1/providers', (route) => route.fulfill({ status: 500, json: { error: { code: 'err', message: 'boom' } } }))
-  await page.goto('/')
-  await page.locator('input[type="password"]').nth(0).fill('Visual-Test-Password-42!')
-  await page.locator('input[type="password"]').nth(1).fill('Visual-Test-Password-42!')
-  await page.getByRole('button', { name: '继续' }).click()
-  await page.getByRole('button', { name: '继续' }).click()
-  await page.locator('.account-fields [role="combobox"]').first().click()
-  await expect(page.getByRole('option', { name: /阿里云 CDT/ })).toBeVisible()
-  await expect(page.getByRole('option', { name: /AWS 光帆/ })).toHaveCount(0)
+  await page.route('**/api/v1/setup', (route) => {
+    submittedSetup = route.request().postDataJSON() as { accounts?: Array<{ provider?: string }> }
+    return route.fulfill({ json: { ok: true } })
+  })
+  await assertWizardHidesProviderSelect()
+  // 校验提交时默认保持阿里云。
+  await page.locator('.account-fields input').nth(0).fill('LTAI5test')
+  await page.locator('.account-fields input[type="password"]').fill('test-secret')
+  await page.locator('.account-fields input').nth(2).fill('i-test')
+  await page.getByRole('button', { name: '完成安装' }).click()
+  await expect.poll(() => submittedSetup).not.toBeNull()
+  expect(submittedSetup?.accounts?.[0]?.provider).toBe('aliyun_cdt')
 })
 
-test('lightsail extension defaults off, hides dead settings button, and toggles provider options live', async ({ page }) => {
+test('login subtitle stays aliyun CDT copy regardless of lightsail extension state', async ({ page }) => {
+  for (const providers of [aliyunOnlyProviders, providersWithDisabledLightsail, allEnabledProviders]) {
+    await page.unrouteAll()
+    await page.route('**/api/v1/system/init-status', (route) => route.fulfill({ json: { initialized: true } }))
+    await page.route('**/api/v1/status', (route) => route.fulfill({ status: 401, json: { error: { code: 'unauthorized', message: '需要登录' } } }))
+    await page.route('**/api/v1/config', (route) => route.fulfill({ status: 401, json: { error: { code: 'unauthorized', message: '需要登录' } } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { providers } }))
+    await page.goto('/')
+    await expect(page.getByText('阿里云 CDT 流量与实例自动化控制台')).toBeVisible()
+    await expect(page.getByText('多云流量与实例自动化控制台')).toHaveCount(0)
+  }
+})
+
+test('lightsail extension defaults off, hides dead settings button, and toggles provider select live', async ({ page }) => {
   let lightsailEnabled = false
+  let savedConfig: { accounts?: Array<{ provider?: string }> } | null = null
   const makeExtensions = () => ([
     { id: 'ddns', name: 'DDNS', description: '动态域名与实例编排', version: '1.0.0', category: 'network', enabled: false },
     { id: 'terminal', name: '在线终端', description: 'Web SSH 终端', version: '1.0.0', category: 'ops', enabled: false },
@@ -315,8 +353,14 @@ test('lightsail extension defaults off, hides dead settings button, and toggles 
 
   await page.route('**/api/v1/system/init-status', (route) => route.fulfill({ json: { initialized: true } }))
   await page.route('**/api/v1/status', (route) => route.fulfill({ json: { accounts: [], system_last_run: new Date().toISOString() } }))
-  await page.route('**/api/v1/config', (route) => route.fulfill({ json: { ...config, accounts: [] } }))
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { providers: lightsailEnabled ? allEnabledProviders : aliyunOnlyProviders } }))
+  await page.route('**/api/v1/config', (route) => {
+    if (route.request().method() === 'PUT') {
+      savedConfig = route.request().postDataJSON() as { accounts?: Array<{ provider?: string }> }
+      return route.fulfill({ json: { ok: true } })
+    }
+    return route.fulfill({ json: { ...config, accounts: [] } })
+  })
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { providers: lightsailEnabled ? allEnabledProviders : providersWithDisabledLightsail } }))
   await page.route('**/api/v1/extensions', (route) => route.fulfill({ json: { extensions: makeExtensions() } }))
   await page.route('**/api/v1/extensions/aws_lightsail/enable', (route) => {
     lightsailEnabled = true
@@ -338,33 +382,43 @@ test('lightsail extension defaults off, hides dead settings button, and toggles 
   await expect(lsCard.getByText('未启用')).toBeVisible()
   await expect(lsCard.getByRole('button', { name: '配置' })).toHaveCount(0)
 
-  // 实例页初始仅阿里云选项。
+  // 实例页初始（关闭态）：添加表单隐藏整个「云厂商」表单项，提交默认阿里云。
+  await page.getByRole('button', { name: '实例', exact: true }).click()
+  await expect(page.getByText('CLOUD INSTANCES')).toBeVisible()
+  await page.getByRole('button', { name: '添加实例' }).click()
+  let editor = page.locator('.account-editor').first()
+  await expect(editor.locator('.account-fields')).toHaveAttribute('data-provider', 'aliyun_cdt')
+  await expect(editor.getByText('云厂商', { exact: true })).toHaveCount(0)
+  await editor.getByPlaceholder('LTAI5t…').fill('LTAI5new')
+  await editor.locator('input[type="password"]').fill('new-secret')
+  await editor.getByPlaceholder('i-bp…').fill('i-new')
+  await page.getByRole('button', { name: '保存更改' }).click()
+  await expect.poll(() => savedConfig).not.toBeNull()
+  expect(savedConfig?.accounts?.[0]?.provider).toBe('aliyun_cdt')
+
+  // 重新打开设置（保存会关闭面板），进入扩展页启用光帆。
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('button', { name: '扩展', exact: true }).click()
+  const lsCardAfter = page.locator('.ext-card', { hasText: 'AWS 光帆' })
+  await lsCardAfter.getByRole('button', { name: '启用' }).click()
+  await expect(lsCardAfter.getByText('已启用')).toBeVisible()
+  await expect(lsCardAfter.getByRole('button', { name: '配置' })).toHaveCount(0)
+
   await page.getByRole('button', { name: '实例', exact: true }).click()
   await page.getByRole('button', { name: '添加实例' }).click()
-  await page.locator('.account-editor [role="combobox"]').first().click()
-  await expect(page.getByRole('option', { name: /阿里云 CDT/ })).toBeVisible()
-  await expect(page.getByRole('option', { name: /AWS 光帆/ })).toHaveCount(0)
-  await page.keyboard.press('Escape')
-
-  // 启用光帆：不出现「配置」死按钮；无需整页刷新，切回实例页即可见光帆选项。
-  await page.getByRole('button', { name: '扩展', exact: true }).click()
-  await lsCard.getByRole('button', { name: '启用' }).click()
-  await expect(lsCard.getByText('已启用')).toBeVisible()
-  await expect(lsCard.getByRole('button', { name: '配置' })).toHaveCount(0)
-
-  await page.getByRole('button', { name: '实例', exact: true }).click()
-  await page.locator('.account-editor [role="combobox"]').first().click()
+  editor = page.locator('.account-editor').first()
+  await expect(editor.getByText('云厂商', { exact: true })).toBeVisible()
+  await editor.locator('[role="combobox"]').first().click()
   await expect(page.getByRole('option', { name: /AWS 光帆/ })).toBeVisible()
   await page.keyboard.press('Escape')
 
-  // 停用光帆：无需整页刷新，光帆选项立即消失。
+  // 停用光帆：无需整页刷新，整个「云厂商」表单项立即隐藏。
   await page.getByRole('button', { name: '扩展', exact: true }).click()
-  await lsCard.getByRole('button', { name: '停用' }).click()
-  await expect(lsCard.getByText('未启用')).toBeVisible()
+  await lsCardAfter.getByRole('button', { name: '停用' }).click()
+  await expect(lsCardAfter.getByText('未启用')).toBeVisible()
 
   await page.getByRole('button', { name: '实例', exact: true }).click()
-  await page.locator('.account-editor [role="combobox"]').first().click()
-  await expect(page.getByRole('option', { name: /AWS 光帆/ })).toHaveCount(0)
+  await expect(editor.getByText('云厂商', { exact: true })).toHaveCount(0)
 })
 
 test('disabled lightsail account preserves identity, disables actions/copy, locks provider select, and excludes metrics', async ({ page }, testInfo) => {
@@ -464,9 +518,11 @@ test('disabled lightsail account preserves identity, disables actions/copy, lock
   await expect(page.locator('.metric', { hasText: '阈值告警' }).locator('strong')).toContainText('1')
   await expect(page.locator('.section-heading')).toContainText('2 个配置 · 1 个已停用')
 
-  // 已停用光帆卡片：仍显示 AWS 光帆（非阿里云），待识别额度不显示 0 GB。
+  // 已停用光帆卡片：仍显示 AWS 光帆（非阿里云），且位于 区域 → IP 之后、扩展已停用 之前；待识别额度不显示 0 GB。
   const lsCard = page.locator('.account-card', { hasText: '光帆东京节点' })
   await expect(lsCard.locator('.provider-chip')).toHaveText('AWS 光帆')
+  const lsMetaClasses = await lsCard.locator('.account-title__meta > *').evaluateAll((els) => els.map((el) => el.className))
+  expect(lsMetaClasses).toEqual(['account-region', 'account-ip-button', 'provider-chip', 'ext-disabled-chip', 'ext-disabled-popover'])
   await expect(lsCard).not.toContainText('阿里云 CDT')
   await expect(lsCard).toContainText('/ 待识别')
   await expect(lsCard).not.toContainText('/ 0 GB')
@@ -491,8 +547,9 @@ test('disabled lightsail account preserves identity, disables actions/copy, lock
   await expect(lsCard.getByRole('button', { name: '在线终端' })).toBeDisabled()
   await expect(lsCard.getByRole('button', { name: '实例设置' })).toBeEnabled()
 
-  // 阿里云卡片动作仍正常启用。
+  // 阿里云卡片一律不显示厂商徽章，动作仍正常启用。
   const aliCard = page.locator('.account-card', { hasText: '香港测试节点' })
+  await expect(aliCard.locator('.provider-chip')).toHaveCount(0)
   await expect(aliCard.getByRole('button', { name: '刷新实例' })).toBeEnabled()
   await expect(aliCard.getByRole('button', { name: '关机' })).toBeEnabled()
   await expect(aliCard.getByRole('button', { name: '在线终端' })).toBeEnabled()
@@ -502,10 +559,12 @@ test('disabled lightsail account preserves identity, disables actions/copy, lock
   await page.screenshot({ path: testInfo.outputPath('disabled-lightsail-mobile.png'), fullPage: true })
   await page.setViewportSize({ width: 1440, height: 1000 })
 
-  // 编辑页：光帆厂商下拉只读保留当前值（非空白、非阿里云），复制禁用、删除可用。
+  // 编辑页：光帆厂商下拉只读保留当前值（非空白、非阿里云），复制禁用、删除可用；
+  // 阿里云编辑表单与新增表单隐藏整个「云厂商」表单项。
   await page.getByRole('button', { name: '设置', exact: true }).click()
   await page.getByRole('button', { name: '实例', exact: true }).click()
   const lsEditor = page.locator('.account-editor', { hasText: '光帆东京节点' })
+  await expect(lsEditor.getByText('云厂商', { exact: true })).toBeVisible()
   const providerSelect = lsEditor.locator('[role="combobox"]').first()
   await expect(providerSelect).toBeDisabled()
   await expect(providerSelect).toContainText('AWS 光帆（扩展已停用）')
@@ -513,6 +572,8 @@ test('disabled lightsail account preserves identity, disables actions/copy, lock
   await expect(lsEditor.getByRole('button', { name: '删除' })).toBeEnabled()
 
   const aliEditor = page.locator('.account-editor', { hasText: '香港测试节点' })
+  await expect(aliEditor.locator('.account-fields')).toHaveAttribute('data-provider', 'aliyun_cdt')
+  await expect(aliEditor.getByText('云厂商', { exact: true })).toHaveCount(0)
   await expect(aliEditor.getByRole('button', { name: '复制' })).toBeEnabled()
 
   // 开启全局账单并保存：仅刷新支持账单且未停用的阿里云账号，跳过已停用光帆。
@@ -520,4 +581,78 @@ test('disabled lightsail account preserves identity, disables actions/copy, lock
   await page.locator('.toggle-row', { hasText: '账单与余额' }).click()
   await page.getByRole('button', { name: '保存更改' }).click()
   await expect.poll(() => refreshedIDs).toEqual([1])
+})
+
+test('meta badge ordering places lightsail chip after DDNS and before static IP and disabled chips', async ({ page }, testInfo) => {
+  await page.route('**/api/v1/system/init-status', (route) => route.fulfill({ json: { initialized: true } }))
+  await page.route('**/api/v1/config', (route) => route.fulfill({ json: { ...config, enable_billing: false } }))
+  await page.route('**/api/v1/extensions', (route) => route.fulfill({
+    json: {
+      extensions: [
+        { id: 'ddns', name: 'DDNS', description: 'DDNS', version: '1.0.0', category: 'network', enabled: true },
+        { id: 'aws_lightsail', name: 'AWS 光帆', description: 'AWS Lightsail', version: '1.0.0', category: 'provider', has_settings: false, enabled: false },
+      ],
+    },
+  }))
+  await page.route('**/api/v1/extensions/ddns/membership', (route) => route.fulfill({
+    json: {
+      membership: {
+        '1': { record_id: 1, name: 'hk.example.com', color: '#3b82f6' },
+        '2': { record_id: 2, name: 'tokyo.example.com', color: '#10b981' },
+      },
+    },
+  }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { providers: providersWithDisabledLightsail } }))
+  await page.route('**/api/v1/status', (route) => route.fulfill({
+    json: {
+      system_last_run: new Date().toISOString(),
+      accounts: [
+        {
+          id: 1,
+          provider: 'aliyun_cdt',
+          account: 'LTAI5t***',
+          remark: '香港测试节点',
+          region: 'cn-hongkong',
+          region_name: '中国香港',
+          flow_total: 200,
+          flow_used: 10,
+          percentage: 5,
+          threshold: 95,
+          over_threshold: false,
+          instance_status: 'Running',
+          last_updated: new Date().toISOString(),
+          stale: false,
+          schedule_enabled: false,
+        },
+        {
+          ...lightsailSummary,
+          static_ip: true,
+          extension_disabled: true,
+        },
+      ],
+    },
+  }))
+
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await page.goto('/')
+
+  const aliCard = page.locator('.account-card', { hasText: '香港测试节点' })
+  const lsCard = page.locator('.account-card', { hasText: '光帆东京节点' })
+  await expect(aliCard.locator('.account-ddns-button')).toBeVisible()
+  await expect(lsCard.locator('.account-ddns-button')).toBeVisible()
+
+  const aliMeta = await aliCard.locator('.account-title__meta > *').evaluateAll((els) => els.map((el) => el.className))
+  expect(aliMeta).toEqual(['account-region', 'account-ip-button', 'account-ddns-button'])
+
+  const lsMeta = await lsCard.locator('.account-title__meta > *').evaluateAll((els) => els.map((el) => el.className))
+  expect(lsMeta).toEqual([
+    'account-region',
+    'account-ip-button',
+    'account-ddns-button',
+    'provider-chip',
+    'static-ip-chip',
+    'ext-disabled-chip',
+    'ext-disabled-popover',
+  ])
+  await page.screenshot({ path: testInfo.outputPath('meta-badge-order.png'), fullPage: true })
 })

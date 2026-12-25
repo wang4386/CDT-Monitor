@@ -24,7 +24,10 @@ import {
   APIKeyRecord, Account, AccountSummary, Config, History, Job, LogEntry, PasskeyRecord,
   ProviderMeta, StatusResponse, SystemInfo, defaultConfig, emptyAccount,
 } from './types'
-import { anyAccountSupports, capabilitiesOf, defaultProviders, isProviderDisabled, providerMetaOf, providerOptions, regionOptions } from './providers'
+import {
+  LIGHTSAIL_PROVIDER_ID, anyAccountSupports, capabilitiesOf, defaultProviders,
+  isLightsailEnabled, isProviderDisabled, providerMetaOf, providerOptions, regionOptions,
+} from './providers'
 
 type Phase = 'loading' | 'setup' | 'login' | 'dashboard' | 'fatal'
 type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string; leaving?: boolean }
@@ -304,7 +307,7 @@ function Login({ onComplete }: { onComplete: () => Promise<void> }) {
     <main className="login-shell">
       <div className="auth-appearance"><ThemeMenu /></div>
       <div className="login-card-stack">
-        <div className="login-brand"><div className="brand-lockup"><BrandMark /><div><b>CDT MONITOR</b><span>CONTROL PLANE</span></div></div><p>多云流量与实例自动化控制台</p></div>
+        <div className="login-brand"><div className="brand-lockup"><BrandMark /><div><b>CDT MONITOR</b><span>CONTROL PLANE</span></div></div><p>阿里云 CDT 流量与实例自动化控制台</p></div>
         <form className="glass-card auth-card" onSubmit={submit}>
           <div className="large-icon"><LockKeyhole /></div>
           <p className="eyebrow">ADMIN ACCESS</p><h1>欢迎回来</h1><p className="muted">使用管理员凭据进入控制台</p>
@@ -535,13 +538,17 @@ function Dashboard({ status, config, providers, extensionsRev = 0, onRefresh, on
 }
 
 function AccountCard({ account, index, providers, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS, terminalEntry, onTerminal }: { account: AccountSummary; index: number; providers: ProviderMeta[]; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh' | 'rotate') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void; terminalEntry?: boolean; onTerminal?: () => void }) {
+  const wantedProvider = (account.provider || '').trim() || 'aliyun_cdt'
+  const isLightsail = wantedProvider === LIGHTSAIL_PROVIDER_ID
+  const matchedProvider = providers.find((item) => item.id === wantedProvider)
   const meta = providerMetaOf(providers, account.provider)
+  const providerLabel = isLightsail ? (matchedProvider?.name || 'AWS 光帆') : meta.name
   const caps = capabilitiesOf(providers, account.provider, account.capabilities)
   const extDisabled = Boolean(account.extension_disabled)
   const extTipId = useId()
   const extTipRef = useRef<HTMLDivElement>(null)
   const [extTipOpen, setExtTipOpen] = useState(false)
-  const disabledWarning = `${meta.name} 扩展已停用：后台轮询与超限自动停机保护已停止，超额流量计费将无人拦截。请在「设置 → 扩展」中重新启用。`
+  const disabledWarning = `${providerLabel} 扩展已停用：后台轮询与超限自动停机保护已停止，超额流量计费将无人拦截。请在「设置 → 扩展」中重新启用。`
   useEffect(() => {
     const tip = extTipRef.current
     if (!tip) return
@@ -574,7 +581,7 @@ function AccountCard({ account, index, providers, sharedTraffic = false, busy, k
     <article ref={spotlight.ref} onPointerMove={spotlight.onPointerMove} onPointerLeave={spotlight.onPointerLeave} style={cardStyle} className={`glass-card account-card ${account.over_threshold && !extDisabled ? 'account-card--alert' : ''}`}>
 	      <header className="account-card__header">
         {osIcon ? <div className="status-icon" style={{ color: osIcon.color, background: osIcon.tint }} title={account.os_detected || account.os_name}><OSIconGlyph def={osIcon} /></div> : <div className={`status-icon ${statusTone}`}><Server size={20} /></div>}
-	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><span className="provider-chip" title={meta.name}>{meta.name}</span>{extDisabled && (<><button type="button" className="ext-disabled-chip" title={disabledWarning} aria-expanded={extTipOpen} aria-controls={extTipId} {...({ popovertarget: extTipId, popovertargetaction: 'toggle' } as Record<string, string>)}><AlertTriangle size={10} aria-hidden="true" />扩展已停用</button><div ref={extTipRef} id={extTipId} role="tooltip" className="ext-disabled-popover" {...({ popover: 'auto' } as Record<string, string>)}><div className="ext-disabled-popover__head"><AlertTriangle size={14} aria-hidden="true" /><strong>{meta.name} 扩展已停用</strong></div><p>后台轮询与超限自动停机保护已停止，超额流量计费将无人拦截。请在「设置 → 扩展」中重新启用。</p></div></>)}<span className="account-region"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span></span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{account.static_ip && <span className="static-ip-chip" title="已绑定静态 IP">静态 IP</span>}{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><Waypoints size={13} />DDNS<i style={{ background: ddnsEntry.color || '#64748b' }} /></button>}</div></div>
+	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><span className="account-region"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span></span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><Waypoints size={13} />DDNS<i style={{ background: ddnsEntry.color || '#64748b' }} /></button>}{isLightsail && <span className="provider-chip" title={providerLabel}>{providerLabel}</span>}{account.static_ip && <span className="static-ip-chip" title="已绑定静态 IP">静态 IP</span>}{extDisabled && (<><button type="button" className="ext-disabled-chip" title={disabledWarning} aria-expanded={extTipOpen} aria-controls={extTipId} {...({ popovertarget: extTipId, popovertargetaction: 'toggle' } as Record<string, string>)}><AlertTriangle size={10} aria-hidden="true" />扩展已停用</button><div ref={extTipRef} id={extTipId} role="tooltip" className="ext-disabled-popover" {...({ popover: 'auto' } as Record<string, string>)}><div className="ext-disabled-popover__head"><AlertTriangle size={14} aria-hidden="true" /><strong>{providerLabel} 扩展已停用</strong></div><p>后台轮询与超限自动停机保护已停止，超额流量计费将无人拦截。请在「设置 → 扩展」中重新启用。</p></div></>)}</div></div>
         <div className="account-card__side">
           <div className={`status-pill ${statusTone}`}><i />{statusLabel(account.instance_status)}</div>
           {showBilling && <div className="account-billing" aria-label="账单与余额"><div><span>本月费用</span><b><AnimatedNumber value={account.monthly_cost} decimals={2} prefix={currency} placeholder="待同步" /></b></div><div><span>账户余额</span><b><AnimatedNumber value={account.balance} decimals={2} prefix={currency} placeholder="待同步" /></b></div><small className={account.billing_error ? 'billing-error' : ''}>{account.billing_error || (hasBilling ? '已同步' : busy === 'refresh' ? <span className="shiny">同步中</span> : '待同步')}</small></div>}
@@ -945,14 +952,17 @@ function AccountSettings({ config, providers, onChange }: { config: Config; prov
 
 function AccountFields({ account, timezone = 'Asia/Shanghai', onChange, compact = false, providers }: { account: Account; timezone?: string; onChange: (account: Account) => void; compact?: boolean; providers: ProviderMeta[] }) {
   const wantedProvider = (account.provider || '').trim() || 'aliyun_cdt'
+  const isLightsail = wantedProvider === LIGHTSAIL_PROVIDER_ID
   const matchedProvider = providers.find((item) => item.id === wantedProvider)
   const providerDisabled = isProviderDisabled(providers, account.provider)
+  const showProviderSelect = isLightsailEnabled(providers) || (!compact && isLightsail)
   const meta = providerMetaOf(providers, account.provider)
   const caps = meta.capabilities
   const fields = meta.credentials
   const regionOpts = regionOptions(meta)
+  const disabledProviderName = matchedProvider ? matchedProvider.name : (isLightsail ? 'AWS 光帆' : wantedProvider)
   const providerSelectOptions = providerDisabled
-    ? [{ value: wantedProvider, label: `${matchedProvider ? matchedProvider.name : wantedProvider}（扩展已停用）`, meta: wantedProvider }]
+    ? [{ value: wantedProvider, label: `${disabledProviderName}（扩展已停用）`, meta: wantedProvider }]
     : providerOptions(providers)
   const credentialField = (key: string): ReactElement => {
     const spec = fields.find((item) => item.key === key)
@@ -965,7 +975,7 @@ function AccountFields({ account, timezone = 'Asia/Shanghai', onChange, compact 
   }
   const credentialKeys = fields.map((item) => item.key)
   return <div className={`form-grid account-fields ${compact ? 'compact' : ''}`} data-provider={providerDisabled ? wantedProvider : meta.id}>
-    <SelectField label="云厂商" value={providerDisabled ? wantedProvider : meta.id} options={providerSelectOptions} disabled={providerDisabled} onChange={(value) => {
+    {showProviderSelect && <SelectField label="云厂商" value={providerDisabled ? wantedProvider : meta.id} options={providerSelectOptions} disabled={providerDisabled} onChange={(value) => {
       if (value === meta.id) return
       const next = providerMetaOf(providers, value)
       // 切厂商时重置与旧厂商绑定的字段与已存凭据状态，避免跨厂商沿用 Secret 或带入无效地域 / 实例名。
@@ -982,7 +992,7 @@ function AccountFields({ account, timezone = 'Asia/Shanghai', onChange, compact 
         shutdown_mode: next.shutdown_mode_enabled ? account.shutdown_mode : '',
         site_type: next.site_type_enabled ? account.site_type : 'international',
       })
-    }} />
+    }} />}
     {credentialKeys.includes('access_key_id') && credentialField('access_key_id')}
     {credentialKeys.includes('access_key_secret') && credentialField('access_key_secret')}    <Field label={meta.instance_label}><input value={account.instance_id} onChange={(event) => onChange({ ...account, instance_id: event.target.value })} placeholder={meta.instance_placeholder} /></Field>
     <SelectField label="地域" value={account.region_id} options={regionOpts} searchable searchPlaceholder="搜索地域名称或代码" onChange={(value) => onChange({ ...account, region_id: value })} />
