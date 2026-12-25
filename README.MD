@@ -8,7 +8,7 @@ CDT Monitor 是一个用于多云流量监控（阿里云 CDT、AWS 光帆）、
 ## 功能
 
 - 多阿里云账号、地域和 ECS 实例集中管理。
-- 支持 AWS 光帆（Lightsail）实例：手写 SigV4 直连 JSON 1.1 端点，无需 aws-sdk；流量取 NetworkIn + NetworkOut，额度优先取 `gbPerMonthAllocated`，未知套餐回退 bundle 表（含半额度区域），按 UTC 自然月统计，并自动回填天/小时累计曲线。
+- 支持 AWS 光帆（Lightsail）实例（作为默认关闭的可选内置扩展，在「设置 → 扩展」中启用）：手写 SigV4 直连 JSON 1.1 端点，无需 aws-sdk；流量取 NetworkIn + NetworkOut，额度优先取 `gbPerMonthAllocated`，未知套餐回退 bundle 表（含半额度区域），按 UTC 自然月统计，并自动回填天/小时累计曲线。
 - 厂商能力矩阵（`/api/v1/providers`）：前端权限、开关、提示全部由能力位驱动——光帆开关机会换动态公网 IPv4，因此该厂商不开放定时开关机与抢占式保活（已自动隐藏），也不查余额 / 账单；其余能力（开机 / 停机、超限停机、入 / 出向拆分、换公网 IP）正常提供。
 - 光帆支持一键更换动态公网 IPv4（停机 → 启动 → 轮询新地址）；静态 IP 实例会被拒绝。
 - CDT 国内/海外流量分类聚合与用量历史图表。
@@ -152,6 +152,14 @@ Windows：
 
 > `data/master.key` 是解密凭据的必要文件，必须与 SQLite 一起备份。丢失该文件后无法恢复已加密 Secret。
 
+## 可选扩展：AWS 光帆
+
+AWS 光帆（Lightsail）作为默认关闭的内置扩展在「设置 → 扩展」中按需启用，无独立设置页，入口为添加 / 编辑实例时的厂商选项：
+
+- 关闭时：新建实例不展示光帆选项，停止轮询、**停止超限自动停机保护**、停止日报与 DDNS 联动，手动刷新 / 启停 / 换 IP / 指定该实例日报返回 403 `extension_disabled`，但已有实例配置与历史数据会保留（仍可修改备注/日报/手动额度等偏好或删除实例）。
+- 启用后：即时生效，无需重启；恢复监控、阈值停机、动态 IP 更换与 DDNS 联动。在途的换 IP 操作不会被停用开关中途取消，避免实例停留在停机状态。
+- 备份导入会忠实恢复备份内的扩展开关状态；若备份中曾启用 AWS 光帆，重启后将立即恢复轮询与超限停机保护。
+
 ## 可选扩展：DDNS
 
 扩展在「设置 → 扩展」中按需启用，默认关闭；关闭时核心功能与界面不受任何影响。
@@ -180,7 +188,7 @@ Windows：
 | Scope | 能力 |
 | --- | --- |
 | `widget:read` | 读取小组件摘要、状态与历史 |
-| `instance:control` | 手动刷新、开机和关机 |
+| `instance:control` | 手动刷新、开机、关机和更换公网 IP |
 | `cron:run` | 调用兼容 URL Cron |
 
 请求示例：
@@ -205,6 +213,7 @@ GET  /api/v1/accounts/{id}/history
 POST /api/v1/accounts/{id}/refresh
 POST /api/v1/accounts/{id}/actions/start
 POST /api/v1/accounts/{id}/actions/stop
+POST /api/v1/accounts/{id}/rotate-ip
 GET  /api/v1/jobs/{job_id}
 GET  /healthz
 GET  /readyz
@@ -270,7 +279,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o cdt-monitor ./cmd/cdt-monit
 
 - 公网部署必须在反向代理或网关层启用 HTTPS。
 - 阿里云 RAM 用户只授予 CDT 查询、ECS 查询/启停和可选 BSS 查询所需的最小权限。
-- AWS 光帆的 IAM 用户至少需要 `lightsail:GetInstance`、`lightsail:GetInstanceMetricData`、`lightsail:StartInstance`、`lightsail:StopInstance` 四个动作。建议限制到具体区域与实例资源，不要用根账号密钥。
+- AWS 光帆的 IAM 用户至少需要 `lightsail:GetInstance`、`lightsail:GetInstanceMetricData`、`lightsail:StartInstance`、`lightsail:StopInstance` 四个动作。其中 `GetInstance` 与 `GetInstanceMetricData` 需要 `Resource: "*"`（可配合 `aws:RequestedRegion` 条件键限制区域），仅 `StartInstance` 与 `StopInstance` 可限制到具体实例 ARN；不要用根账号密钥。停用 AWS 光帆扩展后将停止轮询与超限自动停机保护，AWS 会对超额流量继续计费。
 - IPv6 采集会先请求 `DescribeInstances` 的主网卡扩展字段；未返回地址时，按实例 ID 调用 `DescribeNetworkInterfaces` 查询主、副网卡。旧 RAM 策略需补充 `ecs:DescribeNetworkInterfaces` 读取权限，并授权对应 ENI 资源（[官方授权说明](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-describenetworkinterfaces)）。补查及分页最多等待 3 秒；权限不足或超时会记录警告，保留上次 IPv6，仍正常更新实例状态和 IPv4。成功查询确认无地址时才清除旧 IPv6。
 - 小组件只使用 `widget:read` Key；不要把 `instance:control` Key 放入公开脚本。
 - 定期撤销不再使用的 Key，并备份整个数据目录。

@@ -22,6 +22,7 @@ type Metadata struct {
 	Version     string   `json:"version"`
 	Category    string   `json:"category"`
 	Permissions []string `json:"permissions,omitempty"`
+	HasSettings *bool    `json:"has_settings,omitempty"`
 }
 
 type Status struct {
@@ -120,15 +121,23 @@ func (m *Manager) wrapExtensionContext(parent context.Context, id string) (conte
 	return ctx, cancel
 }
 
-func (m *Manager) IsEnabled(ctx context.Context, id string) bool {
+func (m *Manager) IsEnabledErr(ctx context.Context, id string) (bool, error) {
 	if m.store == nil || m.byID[id] == nil {
-		return false
+		return false, nil
 	}
 	val, ok, err := m.store.GetSetting(ctx, m.settingKey(id))
-	if err != nil || !ok {
-		return false
+	if err != nil {
+		return false, err
 	}
-	return val == "1" || strings.EqualFold(val, "true")
+	if !ok {
+		return false, nil
+	}
+	return val == "1" || strings.EqualFold(val, "true"), nil
+}
+
+func (m *Manager) IsEnabled(ctx context.Context, id string) bool {
+	enabled, err := m.IsEnabledErr(ctx, id)
+	return err == nil && enabled
 }
 
 func (m *Manager) SetEnabled(ctx context.Context, id string, enabled bool) error {

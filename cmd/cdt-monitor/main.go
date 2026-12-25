@@ -78,7 +78,7 @@ func main() {
 		return
 	}
 
-	registry := provider.NewRegistry(aliyun.NewClient(), lightsail.NewClient())
+	registry := provider.NewRegistry(aliyun.NewClient(), lightsail.NewClient()).WithEnabledCheck(st.IsProviderEnabled)
 	notifier := notify.New()
 	eng := engine.New(st, registry, notifier, logger, *workers)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

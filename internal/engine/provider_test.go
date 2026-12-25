@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -75,6 +76,15 @@ func (s *stubProvider) RotateIP(context.Context, domain.Account, string) (domain
 	return s.rotated, nil
 }
 
+func enableLightsailEngine(t *testing.T, st *store.Store, clients ...provider.Client) *Engine {
+	t.Helper()
+	if err := st.SetSetting(t.Context(), provider.ExtensionSettingKey(domain.ProviderAWSLightsail), "true"); err != nil {
+		t.Fatal(err)
+	}
+	reg := provider.NewRegistry(clients...).WithEnabledCheck(st.IsProviderEnabled)
+	return New(st, reg, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+}
+
 func openEngineStore(t *testing.T, cfg domain.Config) (*store.Store, []domain.Account) {
 	t.Helper()
 	st, err := store.Open(t.TempDir())
@@ -82,6 +92,9 @@ func openEngineStore(t *testing.T, cfg domain.Config) (*store.Store, []domain.Ac
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
+	if err := st.SetSetting(t.Context(), provider.ExtensionSettingKey(domain.ProviderAWSLightsail), "true"); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.Setup(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +120,7 @@ func TestScheduledPowerBlockedForLightsail(t *testing.T) {
 		}},
 	})
 	client := &stubProvider{id: domain.ProviderAWSLightsail, status: domain.StatusRunning, details: domain.InstanceDetails{Status: domain.StatusRunning}}
-	eng := New(st, provider.NewRegistry(client), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := enableLightsailEngine(t, st, client)
 	eng.now = func() time.Time { return now }
 
 	if _, err := eng.processAccount(t.Context(), accounts[0].ID, false); err != nil {
@@ -131,7 +144,7 @@ func TestKeepAliveBlockedForLightsail(t *testing.T) {
 		}},
 	})
 	client := &stubProvider{id: domain.ProviderAWSLightsail, status: domain.StatusStopped, details: domain.InstanceDetails{Status: domain.StatusStopped}}
-	eng := New(st, provider.NewRegistry(client), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := enableLightsailEngine(t, st, client)
 	eng.now = func() time.Time { return now }
 
 	if _, err := eng.processAccount(t.Context(), accounts[0].ID, false); err != nil {
@@ -155,7 +168,7 @@ func TestBillingSkippedForLightsail(t *testing.T) {
 		}},
 	})
 	client := &stubProvider{id: domain.ProviderAWSLightsail, status: domain.StatusRunning, details: domain.InstanceDetails{Status: domain.StatusRunning}, usage: domain.UsageReading{UsedGB: 12.5}}
-	eng := New(st, provider.NewRegistry(client), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := enableLightsailEngine(t, st, client)
 
 	if _, err := eng.processAccount(t.Context(), accounts[0].ID, true); err != nil {
 		t.Fatal(err)
@@ -196,7 +209,7 @@ func TestAutoQuotaFillsMissingMaxTraffic(t *testing.T) {
 		usage:   domain.UsageReading{UsedGB: 100, InGB: 60, OutGB: 40},
 		details: domain.InstanceDetails{Status: domain.StatusRunning, QuotaGB: &quota, StaticIP: true},
 	}
-	eng := New(st, provider.NewRegistry(client), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := enableLightsailEngine(t, st, client)
 
 	if _, err := eng.processAccount(t.Context(), accounts[0].ID, true); err != nil {
 		t.Fatal(err)
@@ -258,7 +271,7 @@ func TestRotateIPCapabilityGate(t *testing.T) {
 	}
 	aws := &stubProvider{id: domain.ProviderAWSLightsail, status: domain.StatusRunning, rotated: domain.RotatedIP{OldIP: "203.0.113.7", NewIP: "198.51.100.9"}}
 	aliyunClient := &stubProvider{id: domain.ProviderAliyunCDT, status: domain.StatusRunning, rotateErr: provider.ErrUnsupported}
-	eng := New(st, provider.NewRegistry(aws, aliyunClient), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := enableLightsailEngine(t, st, aws, aliyunClient)
 
 	if _, err := eng.rotateIP(t.Context(), accounts[0].ID); err != nil {
 		t.Fatal(err)
@@ -297,7 +310,7 @@ func TestRotateIPFailureLeavesAddressUntouched(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &stubProvider{id: domain.ProviderAWSLightsail, rotateErr: errors.New("api error")}
-	eng := New(st, provider.NewRegistry(client), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := enableLightsailEngine(t, st, client)
 
 	if _, err := eng.rotateIP(t.Context(), accounts[0].ID); err == nil {
 		t.Fatal("expected rotate failure to surface")
@@ -325,11 +338,11 @@ func TestRotateIPRejectedForStaticIP(t *testing.T) {
 	if err := st.UpdateRuntime(t.Context(), accounts[0].ID, 0, domain.StatusRunning, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpdateAccountRuntimeDerived(t.Context(), accounts[0].ID, 0, true, 0, 0); err != nil {
+	if _, err := st.UpdateAccountRuntimeDerived(t.Context(), accounts[0].ID, domain.ProviderAWSLightsail, "AKIALIGHTSAIL", "us-east-1", "web-1", 0, true, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	client := &stubProvider{id: domain.ProviderAWSLightsail, status: domain.StatusRunning}
-	eng := New(st, provider.NewRegistry(client), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := enableLightsailEngine(t, st, client)
 
 	if _, err := eng.rotateIP(t.Context(), accounts[0].ID); err == nil {
 		t.Fatal("static IP instance must reject rotate-ip")
@@ -401,7 +414,7 @@ func TestMissingLedgerDayIsRejected(t *testing.T) {
 		},
 		details: domain.InstanceDetails{Status: domain.StatusRunning},
 	}
-	eng := New(st, provider.NewRegistry(client), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := enableLightsailEngine(t, st, client)
 	if _, err := eng.processAccount(t.Context(), accounts[0].ID, true); err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +478,7 @@ func TestHourlyBackfillOnlyWhenStale(t *testing.T) {
 		},
 		onUsage: func(opts provider.UsageOptions) { saw = append(saw, opts.IncludeHourly) },
 	}
-	eng := New(st, provider.NewRegistry(recorder), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := enableLightsailEngine(t, st, recorder)
 
 	// 首次：从未回填 → 必须拉小时桶（并记录回填时刻）。
 	if _, err := eng.processAccount(t.Context(), accounts[0].ID, true); err != nil {
@@ -613,7 +626,7 @@ func TestControlSyncsTerminalStateForPowerResultClient(t *testing.T) {
 			QuotaGB:  &quota,
 		},
 	}
-	eng := New(st, provider.NewRegistry(client), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := enableLightsailEngine(t, st, client)
 	if _, err := eng.control(t.Context(), accounts[0].ID, "start", "手动"); err != nil {
 		t.Fatal(err)
 	}
@@ -656,12 +669,12 @@ func TestMultiAccountDailyReportSkipsLightsailBillingAndUsesAutoQuota(t *testing
 	if err := st.UpdateRuntime(t.Context(), accounts[1].ID, 120, domain.StatusRunning, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpdateAccountRuntimeDerived(t.Context(), accounts[1].ID, 953.674, false, 80, 40); err != nil {
+	if _, err := st.UpdateAccountRuntimeDerived(t.Context(), accounts[1].ID, domain.ProviderAWSLightsail, "AKIA-B", "ap-northeast-1", "tokyo-1", 953.674, false, 80, 40); err != nil {
 		t.Fatal(err)
 	}
 	aliyunClient := &stubProvider{id: domain.ProviderAliyunCDT, usage: domain.UsageReading{UsedGB: 50, At: now}}
 	awsClient := &stubProvider{id: domain.ProviderAWSLightsail, usage: domain.UsageReading{UsedGB: 120, At: now}}
-	eng := New(st, provider.NewRegistry(aliyunClient, awsClient), nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	eng := enableLightsailEngine(t, st, aliyunClient, awsClient)
 
 	if _, err := eng.generateAndSendDailyReportSelected(t.Context(), false, 0, nil, "", ""); err != nil {
 		t.Fatal(err)
@@ -705,4 +718,295 @@ func countOccurrences(haystack, needle string) int {
 		}
 	}
 	return count
+}
+
+type hookProvider struct {
+	*stubProvider
+	onUsage  func()
+	onRotate func()
+	onStop   func()
+}
+
+func (h *hookProvider) GetUsage(ctx context.Context, a domain.Account, s string, opts provider.UsageOptions) (domain.UsageReading, error) {
+	if h.onUsage != nil {
+		h.onUsage()
+	}
+	return h.stubProvider.GetUsage(ctx, a, s, opts)
+}
+
+func (h *hookProvider) RotateIP(ctx context.Context, a domain.Account, s string) (domain.RotatedIP, error) {
+	if h.onRotate != nil {
+		h.onRotate()
+	}
+	return h.stubProvider.RotateIP(ctx, a, s)
+}
+
+func (h *hookProvider) ControlInstance(ctx context.Context, a domain.Account, s, action, mode string) error {
+	if action == "stop" && h.onStop != nil {
+		h.onStop()
+	}
+	return h.stubProvider.ControlInstance(ctx, a, s, action, mode)
+}
+
+func TestDisabledLightsailSkipsMonitorRefreshAndFailsQueuedJobsOnce(t *testing.T) {
+	st, accounts := openEngineStore(t, domain.Config{
+		AdminPassword: "Strong-Password-42!", TrafficThreshold: 95,
+		ShutdownMode: "KeepCharging", ThresholdAction: "stop_and_notify",
+		APIInterval: 600, Timezone: "UTC",
+		Accounts: []domain.Account{
+			{Provider: domain.ProviderAliyunCDT, AccessKeyID: "LTAI-A", AccessKeySecret: "s", RegionID: "cn-hongkong", InstanceID: "i-hk", MaxTraffic: 200},
+			{Provider: domain.ProviderAWSLightsail, AccessKeyID: "AKIA-B", AccessKeySecret: "s", RegionID: "us-east-1", InstanceID: "web-1", MaxTraffic: 500},
+		},
+	})
+	aliyunID, awsID := accounts[0].ID, accounts[1].ID
+	_ = st.UpdateRuntime(t.Context(), aliyunID, 10, domain.StatusRunning, time.Now().UTC())
+	_ = st.UpdateRuntime(t.Context(), awsID, 120, domain.StatusRunning, time.Now().UTC())
+
+	// 停用光帆。
+	if err := st.SetSetting(t.Context(), provider.ExtensionSettingKey(domain.ProviderAWSLightsail), "false"); err != nil {
+		t.Fatal(err)
+	}
+	awsClient := &stubProvider{id: domain.ProviderAWSLightsail, status: domain.StatusRunning, usage: domain.UsageReading{UsedGB: 499}}
+	aliyunClient := &stubProvider{id: domain.ProviderAliyunCDT, status: domain.StatusRunning, usage: domain.UsageReading{UsedGB: 10}}
+	reg := provider.NewRegistry(aliyunClient, awsClient).WithEnabledCheck(st.IsProviderEnabled)
+	eng := New(st, reg, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+
+	// 1) enqueueMonitorCycle 与 EnqueueRefreshAll 仅入队阿里云。
+	if err := eng.enqueueMonitorCycle(t.Context(), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := eng.EnqueueRefreshAll(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 || jobs[0].AccountID != aliyunID {
+		t.Fatalf("EnqueueRefreshAll = %+v, want only aliyun (%d)", jobs, aliyunID)
+	}
+	var awsMonitorCount int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM jobs WHERE type='monitor_account' AND account_id=?`, awsID).Scan(&awsMonitorCount); err != nil || awsMonitorCount != 0 {
+		t.Fatalf("disabled lightsail monitor job count = %d, err = %v", awsMonitorCount, err)
+	}
+
+	// 2) processAccount 早退：零网络、零停机、心跳节流。
+	if _, err := eng.processAccount(t.Context(), awsID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.processAccount(t.Context(), awsID, false); err != nil {
+		t.Fatal(err)
+	}
+	if awsClient.usageCall != 0 || len(awsClient.controls) != 0 || awsClient.rotateCall != 0 {
+		t.Fatalf("disabled processAccount called client: usage=%d controls=%v rotate=%d", awsClient.usageCall, awsClient.controls, awsClient.rotateCall)
+	}
+	var hbCount int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM logs WHERE type='heartbeat' AND message LIKE '%已停用%'`).Scan(&hbCount); err != nil || hbCount != 1 {
+		t.Fatalf("throttled disabled heartbeat count = %d, want 1 (err=%v)", hbCount, err)
+	}
+
+	// 3) 预存控制/换 IP/刷新任务在停用后被 worker 领取 -> 一次即 failed 且 unique_key=NULL。
+	ctrlJob, err := eng.Enqueue(t.Context(), JobControlInstance, awsID, ParseControlPayload("stop", "test"), "ctrl:disabled")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotateJob, err := eng.Enqueue(t.Context(), JobRotateIP, awsID, `{}`, "rotate_ip:disabled:active")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshJob, err := eng.Enqueue(t.Context(), JobRefreshAccount, awsID, `{}`, "refresh:disabled")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	go eng.worker(ctx, 0)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		j1, _ := st.GetJob(t.Context(), ctrlJob.ID)
+		j2, _ := st.GetJob(t.Context(), rotateJob.ID)
+		j3, _ := st.GetJob(t.Context(), refreshJob.ID)
+		if j1.Status == "failed" && j2.Status == "failed" && j3.Status == "failed" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	for _, id := range []string{ctrlJob.ID, rotateJob.ID, refreshJob.ID} {
+		var status string
+		var attempts int
+		var key *string
+		if err := st.DB().QueryRow(`SELECT status, attempts, unique_key FROM jobs WHERE id=?`, id).Scan(&status, &attempts, &key); err != nil {
+			t.Fatal(err)
+		}
+		if status != "failed" || attempts != 1 || key != nil {
+			t.Fatalf("job %s = status=%s attempts=%d key=%v, want failed/1/NULL", id, status, attempts, key)
+		}
+	}
+	if len(awsClient.controls) != 0 || awsClient.rotateCall != 0 || awsClient.usageCall != 0 {
+		t.Fatalf("worker called disabled client: controls=%v rotate=%d usage=%d", awsClient.controls, awsClient.rotateCall, awsClient.usageCall)
+	}
+
+	// 4) Summary 与 AggregateTrafficAt 剔除已停用光帆并标 stale + extension_disabled。
+	summaries, _, err := eng.Summary(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range summaries {
+		if s.ID == awsID && (!s.ExtensionDisabled || !s.Stale) {
+			t.Fatalf("disabled lightsail summary must set extension_disabled & stale: %+v", s)
+		}
+	}
+	used, total := AggregateTrafficAt(summaries, time.Now().UTC().Add(time.Minute))
+	if used != 10 || total != 200 {
+		t.Fatalf("AggregateTrafficAt = (%v, %v), want (10, 200) excluding disabled lightsail", used, total)
+	}
+}
+
+func TestThresholdStopRechecksEnabledAndInFlightRotateContinues(t *testing.T) {
+	st, accounts := openEngineStore(t, domain.Config{
+		AdminPassword: "Strong-Password-42!", TrafficThreshold: 80,
+		ShutdownMode: "KeepCharging", ThresholdAction: "stop_and_notify",
+		APIInterval: 600, Timezone: "UTC",
+		Accounts: []domain.Account{
+			{Provider: domain.ProviderAWSLightsail, AccessKeyID: "AKIA-RACE", AccessKeySecret: "s", RegionID: "us-east-1", InstanceID: "web-1", MaxTraffic: 100},
+		},
+	})
+	awsID := accounts[0].ID
+	_ = st.UpdateRuntime(t.Context(), awsID, 10, domain.StatusRunning, time.Now().UTC().Add(-2*time.Hour))
+
+	// 1) GetUsage 返回超限（99%）期间被停用 -> 阈值停机前二次确认拦截 StopInstance。
+	hook := &hookProvider{
+		stubProvider: &stubProvider{
+			id:      domain.ProviderAWSLightsail,
+			status:  domain.StatusRunning,
+			usage:   domain.UsageReading{UsedGB: 99},
+			details: domain.InstanceDetails{Status: domain.StatusRunning},
+			rotated: domain.RotatedIP{OldIP: "198.51.100.1", NewIP: "198.51.100.2"},
+		},
+		onUsage: func() {
+			_ = st.SetSetting(t.Context(), provider.ExtensionSettingKey(domain.ProviderAWSLightsail), "false")
+		},
+	}
+	reg := provider.NewRegistry(hook).WithEnabledCheck(st.IsProviderEnabled)
+	eng := New(st, reg, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	if _, err := eng.processAccount(t.Context(), awsID, true); err != nil {
+		t.Fatalf("expected graceful skip on threshold disable race, got %v", err)
+	}
+	if len(hook.controls) != 0 {
+		t.Fatalf("StopInstance must NOT be called after disabling during GetUsage, got %v", hook.controls)
+	}
+
+	// 2) 在途 rotateIP 执行期间停用 -> 不被取消，继续完成并写回新 IP。
+	_ = st.SetSetting(t.Context(), provider.ExtensionSettingKey(domain.ProviderAWSLightsail), "true")
+	hook.onUsage = nil
+	hook.onRotate = func() {
+		_ = st.SetSetting(t.Context(), provider.ExtensionSettingKey(domain.ProviderAWSLightsail), "false")
+	}
+	if _, err := eng.rotateIP(t.Context(), awsID); err != nil {
+		t.Fatalf("in-flight rotateIP should finish even when disabled mid-flight, got %v", err)
+	}
+	loaded, _ := st.GetAccount(t.Context(), awsID)
+	if loaded.PublicIP != "198.51.100.2" {
+		t.Fatalf("public_ip = %q, want 198.51.100.2", loaded.PublicIP)
+	}
+}
+
+func TestDailyReportSkipsDisabledAndValidatesLedger(t *testing.T) {
+	base := time.Now().UTC()
+	day1 := time.Date(base.Year(), base.Month(), 1, 0, 0, 0, 0, time.UTC)
+	day2 := day1.AddDate(0, 0, 1)
+	if day2.After(base) {
+		t.Skip("当前 UTC 日期是 1 日，无法构造两天账本")
+	}
+
+	st, accounts := openEngineStore(t, domain.Config{
+		AdminPassword: "Strong-Password-42!", TrafficThreshold: 95,
+		ShutdownMode: "KeepCharging", ThresholdAction: "stop_and_notify",
+		APIInterval: 600, Timezone: "UTC", EnableDailyReport: true,
+		Notifications: domain.NotificationConfig{
+			Webhook: domain.WebhookConfig{Enabled: true, URL: "https://example.invalid/hook", Method: "POST", Type: "JSON"},
+		},
+		Accounts: []domain.Account{
+			{Provider: domain.ProviderAliyunCDT, AccessKeyID: "LTAI-A", AccessKeySecret: "s", RegionID: "cn-hongkong", InstanceID: "i-hk", MaxTraffic: 200, Remark: "阿里香港", DailyReportTime: base.Format("15:04")},
+			{Provider: domain.ProviderAWSLightsail, AccessKeyID: "AKIA-B", AccessKeySecret: "s", RegionID: "us-east-1", InstanceID: "web-1", MaxTraffic: 500, Remark: "光帆美东", DailyReportTime: base.Format("15:04")},
+		},
+	})
+	aliyunID, awsID := accounts[0].ID, accounts[1].ID
+	_ = st.UpdateRuntime(t.Context(), aliyunID, 25, domain.StatusRunning, base)
+	_ = st.UpdateRuntime(t.Context(), awsID, 120, domain.StatusRunning, base)
+	if _, err := st.ReplaceHistoryForAccount(t.Context(), awsID, domain.ProviderAWSLightsail, "AKIA-B", "us-east-1", "web-1", []domain.TrafficPoint{{At: day1, Traffic: 50}, {At: day2, Traffic: 120}}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) 启用态下，refreshTrafficForReport 复用 validateDailyLedger：丢天读数必须报错且不落库。
+	awsMissingDay := &stubProvider{
+		id:    domain.ProviderAWSLightsail,
+		usage: domain.UsageReading{UsedGB: 50, At: base, Daily: []domain.TrafficPoint{{At: day1, Traffic: 50}}},
+	}
+	aliyunClient := &stubProvider{id: domain.ProviderAliyunCDT, usage: domain.UsageReading{UsedGB: 25, At: base}}
+	eng := enableLightsailEngine(t, st, aliyunClient, awsMissingDay)
+	loadedAWS, _ := st.GetAccount(t.Context(), awsID)
+	if _, err := eng.refreshTrafficForReport(t.Context(), loadedAWS, base, 0); err == nil {
+		t.Fatal("refreshTrafficForReport must reject missing ledger day")
+	}
+	afterAWS, _ := st.GetAccount(t.Context(), awsID)
+	if afterAWS.TrafficUsed != 120 {
+		t.Fatalf("refreshTrafficForReport regressed traffic to %v, want 120", afterAWS.TrafficUsed)
+	}
+
+	// 2) 停用光帆后：
+	if err := st.SetSetting(t.Context(), provider.ExtensionSettingKey(domain.ProviderAWSLightsail), "false"); err != nil {
+		t.Fatal(err)
+	}
+	// refreshTrafficForReport 即使缓存新鲜也必须返回 ErrDisabled，不得返回旧 (account, nil)。
+	if _, err := eng.refreshTrafficForReport(t.Context(), loadedAWS, base, time.Hour); !errors.Is(err, provider.ErrDisabled) {
+		t.Fatalf("disabled refreshTrafficForReport err = %v, want ErrDisabled", err)
+	}
+	// 指定已停用光帆生成单账号日报必须报错。
+	if _, err := eng.generateAndSendDailyReportSelected(t.Context(), true, awsID, nil, "", ""); !errors.Is(err, provider.ErrDisabled) {
+		t.Fatalf("single disabled daily report err = %v, want ErrDisabled", err)
+	}
+	// 多账号日报跳过已停用光帆，不混入旧数据。
+	if _, err := eng.generateAndSendDailyReportSelected(t.Context(), true, 0, nil, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	outbox, err := st.ClaimOutbox(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsAll(outbox.Payload, "光帆美东") || !containsAll(outbox.Payload, "阿里香港") {
+		t.Fatalf("multi-account report should exclude disabled lightsail: %s", outbox.Payload)
+	}
+	// checkDailyReport 不入队已停用光帆（既不作为单账号也不混入 group account_ids）。
+	eng.checkDailyReport(t.Context(), base)
+	rows, err := st.DB().Query(`SELECT account_id, payload FROM jobs WHERE type='daily_report'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var accID int64
+		var raw string
+		if err := rows.Scan(&accID, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if accID == awsID {
+			t.Fatalf("checkDailyReport queued disabled lightsail account_id=%d: %s", accID, raw)
+		}
+		var payload struct {
+			AccountID  int64   `json:"account_id"`
+			AccountIDs []int64 `json:"account_ids"`
+		}
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.AccountID == awsID {
+			t.Fatalf("checkDailyReport payload targeted disabled lightsail: %s", raw)
+		}
+		for _, id := range payload.AccountIDs {
+			if id == awsID {
+				t.Fatalf("checkDailyReport group payload included disabled lightsail: %s", raw)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 }

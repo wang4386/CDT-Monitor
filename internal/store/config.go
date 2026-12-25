@@ -320,6 +320,52 @@ func nullBoolInt(value *bool) any {
 	return 0
 }
 
+type settingQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func queryProviderEnabled(ctx context.Context, q settingQuerier, providerID string) (bool, error) {
+	id := provider.NormalizeProvider(providerID)
+	if !provider.KnownProvider(id) {
+		return false, fmt.Errorf("%w: %s", provider.ErrUnknownProvider, id)
+	}
+	if id == domain.ProviderAliyunCDT {
+		return true, nil
+	}
+	var value string
+	err := q.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, provider.ExtensionSettingKey(id)).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return value == "1" || strings.EqualFold(value, "true"), nil
+}
+
+// IsProviderEnabled 直读 SQLite settings 表判断厂商扩展是否启用；出错向上返回。
+func (s *Store) IsProviderEnabled(ctx context.Context, providerID string) (bool, error) {
+	return queryProviderEnabled(ctx, s.db, providerID)
+}
+
+// HasProviderAccount 判断库内是否存在未删除的指定厂商账号（不解密 Secret）。
+func (s *Store) HasProviderAccount(ctx context.Context, providerID string) (bool, error) {
+	id := provider.NormalizeProvider(providerID)
+	var marker int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM accounts WHERE deleted_at=0 AND (CASE WHEN TRIM(provider)='' THEN 'aliyun_cdt' ELSE TRIM(provider) END)=? LIMIT 1`, id).Scan(&marker)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func providerAKKey(providerID, accessKeyID string) string {
+	return provider.NormalizeProvider(providerID) + "\x00" + strings.TrimSpace(accessKeyID)
+}
+
 func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain.Account) error {
 	activeRows, err := tx.QueryContext(ctx, `SELECT id, provider, access_key_id, region_id, instance_id, public_ip, public_ipv6, ip_updated_at, ipv6_verified, traffic_used, updated_at, access_key_secret, os_name, os_detected, static_ip, auto_quota, traffic_in, traffic_out, last_hourly_at FROM accounts WHERE deleted_at=0`)
 	if err != nil {
@@ -350,22 +396,41 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 		row.id = fmt.Sprint(id)
 		byID[id] = row
 		byComposite[provider.NormalizeProvider(row.provider)+"|"+row.key+"|"+row.region+"|"+row.instance] = row
-		if row.secret != "" && byAKSecret[row.key] == "" {
-			byAKSecret[row.key] = row.secret
+		akKey := providerAKKey(row.provider, row.key)
+		if row.secret != "" && byAKSecret[akKey] == "" {
+			byAKSecret[akKey] = row.secret
 		}
 	}
 	activeRows.Close()
 
 	plainAKSecret := map[string]string{}
 	for _, acc := range accounts {
-		if strings.TrimSpace(acc.AccessKeySecret) != "" && plainAKSecret[acc.AccessKeyID] == "" {
-			plainAKSecret[acc.AccessKeyID] = strings.TrimSpace(acc.AccessKeySecret)
+		trimmedSecret := strings.TrimSpace(acc.AccessKeySecret)
+		akKey := providerAKKey(acc.Provider, acc.AccessKeyID)
+		if trimmedSecret != "" && plainAKSecret[akKey] == "" {
+			plainAKSecret[akKey] = trimmedSecret
 		}
 	}
 
+	enabledByProvider := map[string]bool{}
 	kept := make(map[int64]bool)
 	for _, account := range accounts {
 		account.Provider = provider.NormalizeProvider(account.Provider)
+		if !provider.KnownProvider(account.Provider) {
+			return fmt.Errorf("%w: %s", provider.ErrUnknownProvider, account.Provider)
+		}
+		enabled, cached := enabledByProvider[account.Provider]
+		if !cached {
+			enabled, err = queryProviderEnabled(ctx, tx, account.Provider)
+			if err != nil {
+				return err
+			}
+			enabledByProvider[account.Provider] = enabled
+		}
+		// 事务内守卫：在 id=0 复合匹配之前拦截未启用厂商的新增与覆盖。
+		if !enabled && account.ID == 0 {
+			return fmt.Errorf("%w: %s 扩展已停用，不允许新增该厂商实例", provider.ErrDisabled, provider.DisplayName(account.Provider))
+		}
 		if strings.TrimSpace(account.AccessKeyID) == "" || strings.TrimSpace(account.RegionID) == "" {
 			return errors.New("account access_key_id and region_id are required")
 		}
@@ -398,16 +463,36 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 				}
 			}
 		}
-		secret := account.AccessKeySecret
+		if !enabled && !found {
+			return fmt.Errorf("%w: %s 扩展已停用，不允许新增该厂商实例", provider.ErrDisabled, provider.DisplayName(account.Provider))
+		}
+		providerChanged := found && provider.NormalizeProvider(row.provider) != account.Provider
+		identityChanged := found && (providerChanged || strings.TrimSpace(row.key) != strings.TrimSpace(account.AccessKeyID) || row.region != account.RegionID || row.instance != account.InstanceID)
+		if !enabled {
+			if providerChanged {
+				return fmt.Errorf("%w: %s 扩展已停用，不允许从其他厂商切入", provider.ErrDisabled, provider.DisplayName(account.Provider))
+			}
+			if identityChanged {
+				return fmt.Errorf("%w: %s 扩展已停用，不允许修改实例身份信息", provider.ErrDisabled, provider.DisplayName(account.Provider))
+			}
+			if strings.TrimSpace(account.AccessKeySecret) != "" {
+				return fmt.Errorf("%w: %s 扩展已停用，不允许修改密钥", provider.ErrDisabled, provider.DisplayName(account.Provider))
+			}
+		}
+		if found && providerChanged && strings.TrimSpace(account.AccessKeySecret) == "" {
+			return fmt.Errorf("切换云厂商必须重新填写 %s 的 Secret", provider.DisplayName(account.Provider))
+		}
+		akKey := providerAKKey(account.Provider, account.AccessKeyID)
+		secret := strings.TrimSpace(account.AccessKeySecret)
 		if secret == "" {
-			if plain, ok := plainAKSecret[account.AccessKeyID]; ok && plain != "" {
+			if plain, ok := plainAKSecret[akKey]; ok && plain != "" {
 				secret = plain
 			} else if found && row.secret != "" {
 				secret, err = s.Decrypt(row.secret)
 				if err != nil {
 					return err
 				}
-			} else if enc, ok := byAKSecret[account.AccessKeyID]; ok && enc != "" {
+			} else if enc, ok := byAKSecret[akKey]; ok && enc != "" {
 				secret, err = s.Decrypt(enc)
 				if err != nil {
 					return err
@@ -434,8 +519,6 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 			publicIP, publicIPv6, ipUpdatedAt, ipv6Verified := row.publicIP, row.publicIPv6, row.ipUpdatedAt, row.ipv6Verified
 			osName, osDetected := row.osName, row.osDetected
 			staticIP, autoQuota, trafficIn, trafficOut, lastHourlyAt := row.staticIP, row.autoQuota, row.trafficIn, row.trafficOut, row.lastHourlyAt
-			providerChanged := provider.NormalizeProvider(row.provider) != account.Provider
-			identityChanged := providerChanged || strings.TrimSpace(row.key) != strings.TrimSpace(account.AccessKeyID) || row.region != account.RegionID || row.instance != account.InstanceID
 			if identityChanged {
 				publicIP, publicIPv6, ipUpdatedAt, ipv6Verified = "", "", 0, 0
 				osName, osDetected = "", ""
@@ -699,11 +782,16 @@ func (s *Store) UpdateTrafficForAccount(ctx context.Context, id int64, accessKey
 	return err == nil && affected > 0, err
 }
 
-// UpdatePublicIP 仅更新公网 IPv4（换 IP 后写回）。
+// UpdatePublicIP 仅在账号身份未变时更新公网 IPv4（换 IP 后写回）。
 // 不动 public_ipv6 / traffic / status，避免覆盖并发监控写入的新值。
-func (s *Store) UpdatePublicIP(ctx context.Context, id int64, publicIP string, ipUpdatedAt time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET public_ip=?, ip_updated_at=? WHERE id=? AND deleted_at=0`, publicIP, ipUpdatedAt.Unix(), id)
-	return err
+func (s *Store) UpdatePublicIP(ctx context.Context, id int64, providerID, accessKeyID, regionID, instanceID, publicIP string, ipUpdatedAt time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE accounts SET public_ip=?, ip_updated_at=? WHERE id=? AND deleted_at=0 AND (CASE WHEN TRIM(provider)='' THEN 'aliyun_cdt' ELSE TRIM(provider) END)=? AND access_key_id=? AND region_id=? AND instance_id=?`,
+		publicIP, ipUpdatedAt.Unix(), id, provider.NormalizeProvider(providerID), accessKeyID, regionID, instanceID)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	return err == nil && affected > 0, err
 }
 
 func (s *Store) UpdateKeepAliveAt(ctx context.Context, id int64, at time.Time) error {

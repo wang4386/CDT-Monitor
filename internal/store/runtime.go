@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/wang4386/CDT-Monitor/internal/domain"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/security"
 )
 
@@ -292,24 +293,38 @@ func (s *Store) AddTrafficHourlyForAccount(ctx context.Context, accountID int64,
 	return written, err
 }
 
-// UpdateAccountRuntimeDerived 持久化由 Provider API 推导的运行期字段：
+// UpdateAccountRuntimeDerived 仅在账号身份未变时持久化由 Provider API 推导的运行期字段：
 // auto_quota（套餐额度 GB，用于 max_traffic 为空时兜底）、static_ip、
 // traffic_in / traffic_out（仅 usage_split_in_out 为真的厂商写入）。
-func (s *Store) UpdateAccountRuntimeDerived(ctx context.Context, accountID int64, autoQuota float64, staticIP bool, trafficIn, trafficOut float64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET auto_quota=?, static_ip=?, traffic_in=?, traffic_out=? WHERE id=? AND deleted_at=0`, autoQuota, boolInt(staticIP), trafficIn, trafficOut, accountID)
-	return err
+func (s *Store) UpdateAccountRuntimeDerived(ctx context.Context, accountID int64, providerID, accessKeyID, regionID, instanceID string, autoQuota float64, staticIP bool, trafficIn, trafficOut float64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE accounts SET auto_quota=?, static_ip=?, traffic_in=?, traffic_out=? WHERE id=? AND deleted_at=0 AND (CASE WHEN TRIM(provider)='' THEN 'aliyun_cdt' ELSE TRIM(provider) END)=? AND access_key_id=? AND region_id=? AND instance_id=?`,
+		autoQuota, boolInt(staticIP), trafficIn, trafficOut, accountID, provider.NormalizeProvider(providerID), accessKeyID, regionID, instanceID)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	return err == nil && affected > 0, err
 }
 
-// ReplaceHistoryForAccount 用 Provider 返回的账期累计序列回写历史图表。
+// ReplaceHistoryForAccount 在账号身份未变时用 Provider 返回的账期累计序列回写历史图表。
 //
 // 仅实例级配额厂商（AWS 光帆）调用：它的用量按天账本给出累计值，
 // 与阿里云「单点采样」不同，写历史时直接按 (account_id, recorded_at)
 // 覆盖当月数据点。只写调用方传入的点，不清理上个月的历史。
-func (s *Store) ReplaceHistoryForAccount(ctx context.Context, accountID int64, daily, hourly []domain.TrafficPoint) error {
+func (s *Store) ReplaceHistoryForAccount(ctx context.Context, accountID int64, providerID, accessKeyID, regionID, instanceID string, daily, hourly []domain.TrafficPoint) (bool, error) {
 	if len(daily) == 0 && len(hourly) == 0 {
-		return nil
+		return false, nil
 	}
-	return s.WithTx(ctx, func(tx *sql.Tx) error {
+	var written bool
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		var marker int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM accounts WHERE id=? AND deleted_at=0 AND (CASE WHEN TRIM(provider)='' THEN 'aliyun_cdt' ELSE TRIM(provider) END)=? AND access_key_id=? AND region_id=? AND instance_id=?`,
+			accountID, provider.NormalizeProvider(providerID), accessKeyID, regionID, instanceID).Scan(&marker); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
 		writePoints := func(table string, points []domain.TrafficPoint) error {
 			if len(points) == 0 {
 				return nil
@@ -331,8 +346,10 @@ func (s *Store) ReplaceHistoryForAccount(ctx context.Context, accountID int64, d
 		if err := writePoints("traffic_hourly", hourly); err != nil {
 			return err
 		}
+		written = true
 		return nil
 	})
+	return written, err
 }
 
 // DailyDayKeys 返回某时间区间内已落账的日桶键（UTC 秒，升序）。
@@ -377,11 +394,16 @@ func (s *Store) ShouldBackfillHourly(ctx context.Context, accountID int64, now t
 	return currentHour-last > 3600, nil
 }
 
-// MarkHourlyBackfilled 记录小时桶的成功回填时刻（UTC 当前整点）。
-func (s *Store) MarkHourlyBackfilled(ctx context.Context, accountID int64, now time.Time) error {
+// MarkHourlyBackfilled 仅在账号身份未变时记录小时桶的成功回填时刻（UTC 当前整点）。
+func (s *Store) MarkHourlyBackfilled(ctx context.Context, accountID int64, providerID, accessKeyID, regionID, instanceID string, now time.Time) (bool, error) {
 	currentHour := now.UTC().Truncate(time.Hour).Unix()
-	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET last_hourly_at=? WHERE id=? AND deleted_at=0`, currentHour, accountID)
-	return err
+	res, err := s.db.ExecContext(ctx, `UPDATE accounts SET last_hourly_at=? WHERE id=? AND deleted_at=0 AND (CASE WHEN TRIM(provider)='' THEN 'aliyun_cdt' ELSE TRIM(provider) END)=? AND access_key_id=? AND region_id=? AND instance_id=?`,
+		currentHour, accountID, provider.NormalizeProvider(providerID), accessKeyID, regionID, instanceID)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	return err == nil && affected > 0, err
 }
 
 func (s *Store) History(ctx context.Context, accountID int64) (domain.History, error) {
@@ -503,6 +525,16 @@ func (s *Store) FailJob(ctx context.Context, job domain.Job, jobErr error) error
 		available = available.Add(delay)
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET status=?,error=?,available_at=?,unique_key=CASE WHEN ?='failed' THEN NULL ELSE unique_key END,updated_at=unixepoch() WHERE id=?`, status, jobErr.Error(), available.Unix(), status, job.ID)
+	return err
+}
+
+// FailJobTerminal 直接将任务置为终态 failed 并清空 unique_key，不再按 max_attempts 重试。
+func (s *Store) FailJobTerminal(ctx context.Context, id string, jobErr error) error {
+	errMsg := ""
+	if jobErr != nil {
+		errMsg = jobErr.Error()
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET status='failed', error=?, available_at=unixepoch(), unique_key=NULL, updated_at=unixepoch() WHERE id=?`, errMsg, id)
 	return err
 }
 

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -140,7 +141,7 @@ func TestTrafficScopeSignatureDistinguishesProviders(t *testing.T) {
 	}
 }
 
-// 注册表：按厂商路由，未知厂商回退阿里云客户端；未注册时返回 nil。
+// 注册表：按厂商路由，未知或未注册厂商 fail-closed 返回 nil。
 func TestRegistryRouting(t *testing.T) {
 	aliyunClient := &fakeClient{id: domain.ProviderAliyunCDT}
 	awsClient := &fakeClient{id: domain.ProviderAWSLightsail}
@@ -156,13 +157,92 @@ func TestRegistryRouting(t *testing.T) {
 	if got := registry.For(domain.Account{}); got != aliyunClient {
 		t.Fatalf("empty provider routed to %v", got)
 	}
-	// 未实现的厂商必须回退阿里云，而不是 nil（否则引擎会报「未配置客户端」）。
-	if got := registry.For(domain.Account{Provider: "unknown_provider"}); got != aliyunClient {
-		t.Fatalf("unknown provider routed to %v, expected aliyun fallback", got)
+	// 未知厂商必须 fail-closed 返回 nil，不得回退到阿里云。
+	if got := registry.For(domain.Account{Provider: "unknown_provider"}); got != nil {
+		t.Fatalf("unknown provider routed to %v, expected nil", got)
 	}
 	empty := NewRegistry()
 	if got := empty.For(domain.Account{Provider: domain.ProviderAWSLightsail}); got != nil {
 		t.Fatalf("empty registry must return nil, got %v", got)
+	}
+	if got := empty.For(domain.Account{Provider: domain.ProviderAliyunCDT}); got != nil {
+		t.Fatalf("empty registry must return nil for aliyun, got %v", got)
+	}
+}
+
+func TestRegistryLookupAndEnabledCheck(t *testing.T) {
+	ctx := context.Background()
+	aliyunClient := &fakeClient{id: domain.ProviderAliyunCDT}
+	awsClient := &fakeClient{id: domain.ProviderAWSLightsail}
+	reg := NewRegistry(aliyunClient, awsClient)
+
+	// 未注入谓词时阿里云默认启用，光帆默认关闭（fail-closed）。
+	if got, err := reg.Lookup(ctx, domain.Account{}); err != nil || got != aliyunClient {
+		t.Fatalf("aliyun lookup = %v, %v", got, err)
+	}
+	if _, err := reg.Lookup(ctx, domain.Account{Provider: domain.ProviderAWSLightsail}); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("default lightsail lookup err = %v, want ErrDisabled", err)
+	}
+	if _, err := reg.Lookup(ctx, domain.Account{Provider: "unknown_cloud"}); !errors.Is(err, ErrUnknownProvider) {
+		t.Fatalf("unknown lookup err = %v, want ErrUnknownProvider", err)
+	}
+
+	// 注入错误谓词必须向上透传，不得吞错当关闭。
+	boom := errors.New("sqlite read error")
+	reg.WithEnabledCheck(func(context.Context, string) (bool, error) { return false, boom })
+	if _, err := reg.IsEnabled(ctx, domain.ProviderAWSLightsail); !errors.Is(err, boom) {
+		t.Fatalf("IsEnabled swallowed error: %v", err)
+	}
+	if _, err := reg.Lookup(ctx, domain.Account{Provider: domain.ProviderAWSLightsail}); !errors.Is(err, boom) {
+		t.Fatalf("Lookup swallowed error: %v", err)
+	}
+
+	// 启用后正常路由。
+	reg.WithEnabledCheck(func(_ context.Context, id string) (bool, error) {
+		return id == domain.ProviderAWSLightsail, nil
+	})
+	if got, err := reg.Lookup(ctx, domain.Account{Provider: domain.ProviderAWSLightsail}); err != nil || got != awsClient {
+		t.Fatalf("enabled lightsail lookup = %v, %v", got, err)
+	}
+	if got := ExtensionSettingKey(domain.ProviderAWSLightsail); got != "ext_enabled_aws_lightsail" {
+		t.Fatalf("ExtensionSettingKey = %q", got)
+	}
+}
+
+func TestUnknownProviderDefaultsFailClosed(t *testing.T) {
+	if caps := CapabilitiesFor("unknown_cloud"); caps != (domain.Capabilities{}) {
+		t.Fatalf("unknown provider capabilities must be zero value, got %+v", caps)
+	}
+	if caps := CapabilitiesFor(""); !caps.ScheduledPower || !caps.BalanceQuery {
+		t.Fatalf("empty provider must remain aliyun capabilities, got %+v", caps)
+	}
+	if regions := Regions("unknown_cloud"); len(regions) != 0 {
+		t.Fatalf("unknown provider regions must be empty, got %+v", regions)
+	}
+	if got := DisplayName("unknown_cloud"); got != "unknown_cloud" {
+		t.Fatalf("unknown provider DisplayName = %q, want raw id", got)
+	}
+	if SupportsShutdownMode("unknown_cloud") {
+		t.Fatal("unknown provider must not support shutdown mode")
+	}
+	if RequiresInstanceName("unknown_cloud") {
+		t.Fatal("unknown provider must not require instance name")
+	}
+	if got := BillingLocation("unknown_cloud"); got != time.UTC {
+		t.Fatalf("unknown provider BillingLocation = %v, want UTC", got)
+	}
+	if err := ValidateAccount(domain.Account{Provider: "unknown_cloud", AccessKeyID: "AK", RegionID: "us-east-1"}); !errors.Is(err, ErrUnknownProvider) {
+		t.Fatalf("ValidateAccount unknown err = %v, want ErrUnknownProvider", err)
+	}
+	unknownScope := TrafficScopeKey(domain.Account{ID: 3, Provider: "unknown_cloud", AccessKeyID: "LTAI", RegionID: "cn-hongkong"})
+	aliyunScope := TrafficScopeKey(domain.Account{ID: 3, Provider: domain.ProviderAliyunCDT, AccessKeyID: "LTAI", RegionID: "cn-hongkong"})
+	if unknownScope == aliyunScope {
+		t.Fatal("unknown provider scope key must not collide with aliyun")
+	}
+	unknownSig := TrafficScopeSignature("unknown_cloud", "LTAI", "cn-hongkong", "i-1")
+	aliyunSig := TrafficScopeSignature(domain.ProviderAliyunCDT, "LTAI", "cn-hongkong", "i-1")
+	if unknownSig == aliyunSig {
+		t.Fatal("unknown provider scope signature must not collide with aliyun")
 	}
 }
 

@@ -232,9 +232,10 @@ type AccountSummary struct {
 	OSName          string       `json:"os_name,omitempty"`
 	OSDetected      string       `json:"os_detected,omitempty"`
 	IPUpdatedAt     *time.Time   `json:"ip_updated_at,omitempty"`
-	LastUpdated     time.Time    `json:"last_updated"`
-	Stale           bool         `json:"stale"`
-	MonthlyCost     *float64     `json:"monthly_cost,omitempty"`
+	LastUpdated       time.Time    `json:"last_updated"`
+	Stale             bool         `json:"stale"`
+	ExtensionDisabled bool         `json:"extension_disabled,omitempty"`
+	MonthlyCost       *float64     `json:"monthly_cost,omitempty"`
 	Balance         *float64     `json:"balance,omitempty"`
 	Currency        string       `json:"currency,omitempty"`
 	BillingError    string       `json:"billing_error,omitempty"`

@@ -24,8 +24,17 @@ import (
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 )
 
-// ErrUnsupported 表示当前厂商不支持该能力。调用方必须在发起任何网络请求前返回它。
-var ErrUnsupported = errors.New("capability unsupported")
+// 哨兵错误：调用方必须用 errors.Is 区分能力不支持、扩展已停用和未知厂商。
+var (
+	ErrUnsupported     = errors.New("capability unsupported")
+	ErrDisabled        = errors.New("provider extension disabled")
+	ErrUnknownProvider = errors.New("unknown provider")
+)
+
+// ExtensionSettingKey 返回厂商扩展启用状态在 settings 表中的键名。
+func ExtensionSettingKey(providerID string) string {
+	return "ext_enabled_" + NormalizeProvider(providerID)
+}
 
 // UsageOptions 控制用量查询的附加数据。
 type UsageOptions struct {
@@ -60,12 +69,13 @@ type PowerResultClient interface {
 	ControlInstanceWithDetails(ctx context.Context, account domain.Account, secret, action, shutdownMode string) (domain.InstanceDetails, error)
 }
 
-// Registry 按厂商标识路由客户端。
+// Registry 按厂商标识路由客户端，并可选执行扩展启用状态检查。
 type Registry struct {
 	clients map[string]Client
+	enabled func(context.Context, string) (bool, error)
 }
 
-// NewRegistry 构造注册表。未注册的厂商路由到默认的阿里云客户端。
+// NewRegistry 构造注册表。未注册厂商 fail-closed 返回 nil。
 func NewRegistry(clients ...Client) *Registry {
 	reg := &Registry{clients: make(map[string]Client, len(clients))}
 	for _, client := range clients {
@@ -76,20 +86,60 @@ func NewRegistry(clients ...Client) *Registry {
 	return reg
 }
 
+// WithEnabledCheck 注入厂商启用状态谓词（如直读 SQLite settings 表）。
+// 读设置出错时谓词必须向上返回 error，不得吞错当关闭。
+func (r *Registry) WithEnabledCheck(fn func(context.Context, string) (bool, error)) *Registry {
+	if r == nil {
+		r = NewRegistry()
+	}
+	r.enabled = fn
+	return r
+}
+
+// IsEnabled 判断厂商是否启用。空标识按阿里云处理；未知非空厂商返回 ErrUnknownProvider。
+// 未注入启用谓词时 fail-closed：仅阿里云默认启用。
+func (r *Registry) IsEnabled(ctx context.Context, providerID string) (bool, error) {
+	id := NormalizeProvider(providerID)
+	if !KnownProvider(id) {
+		return false, fmt.Errorf("%w: %s", ErrUnknownProvider, id)
+	}
+	if id == domain.ProviderAliyunCDT {
+		return true, nil
+	}
+	if r == nil || r.enabled == nil {
+		return false, nil
+	}
+	return r.enabled(ctx, id)
+}
+
+// Lookup 校验厂商合法性、启用状态并返回已注册客户端。
+func (r *Registry) Lookup(ctx context.Context, account domain.Account) (Client, error) {
+	id := NormalizeProvider(account.Provider)
+	if !KnownProvider(id) {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownProvider, id)
+	}
+	enabled, err := r.IsEnabled(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !enabled {
+		return nil, fmt.Errorf("%w: %s", ErrDisabled, DisplayName(id))
+	}
+	client := r.For(account)
+	if client == nil {
+		return nil, fmt.Errorf("未配置云厂商客户端: %s", id)
+	}
+	return client, nil
+}
+
 // For 返回 account 对应厂商的客户端。空 provider 视为阿里云（兼容老库升级）。
+// 未注册的厂商返回 nil（fail-closed，不得回退到阿里云）。
 func (r *Registry) For(account domain.Account) Client {
 	id := NormalizeProvider(account.Provider)
-	if r != nil {
-		if client, ok := r.clients[id]; ok {
-			return client
-		}
-		if id != domain.ProviderAliyunCDT {
-			if client, ok := r.clients[domain.ProviderAliyunCDT]; ok {
-				return client
-			}
-		}
+	if r == nil {
+		return nil
 	}
-	return nil
+	return r.clients[id]
 }
 
 // NormalizeProvider 归一化厂商标识；空值按阿里云处理（老库升级）。
@@ -140,7 +190,7 @@ func CapabilitiesFor(providerID string) domain.Capabilities {
 			PeriodLabel:     "UTC 自然月",
 			QuotaUnit:       "GB",
 		}
-	default:
+	case domain.ProviderAliyunCDT:
 		// 阿里云 CDT：账号级共享配额，全功能（监控 / 余额 / 启停 / 定时 / 保活）。
 		return domain.Capabilities{
 			TrafficMonitor:  true,
@@ -156,6 +206,9 @@ func CapabilitiesFor(providerID string) domain.Capabilities {
 			PeriodLabel:     "北京时间账期",
 			QuotaUnit:       "GB",
 		}
+	default:
+		// 未知非空厂商返回零值能力（fail-closed）。空值已在 NormalizeProvider 中归一化为阿里云。
+		return domain.Capabilities{}
 	}
 }
 
@@ -169,10 +222,14 @@ func CapabilitiesForAccount(account domain.Account) domain.Capabilities {
 // 阿里云 CDT 按北京时间自然月计费；AWS 光帆按 UTC 自然月计费。
 // 天桶切分与「样本是否属于本月」的判定都必须跟随厂商口径。
 func BillingLocation(providerID string) *time.Location {
-	if NormalizeProvider(providerID) == domain.ProviderAWSLightsail {
+	switch NormalizeProvider(providerID) {
+	case domain.ProviderAWSLightsail:
+		return time.UTC
+	case domain.ProviderAliyunCDT:
+		return time.FixedZone("CST", 8*3600)
+	default:
 		return time.UTC
 	}
-	return time.FixedZone("CST", 8*3600)
 }
 
 // SameBillingMonth 判断两个时刻是否属于同一账期月。
@@ -194,13 +251,18 @@ func BillingMonthStart(providerID string, at time.Time) time.Time {
 // 阿里云只看 AK + CDT 流量池（同 AK 同池的不同地域共享额度，改地域不清历史）；
 // AWS 光帆是实例级额度：AK、区域或实例名任一变化都意味着换了实例，必须清历史。
 func TrafficScopeSignature(providerID, accessKeyID, region, instance string) string {
+	id := NormalizeProvider(providerID)
 	ak := strings.TrimSpace(accessKeyID)
 	region = strings.TrimSpace(region)
 	instance = strings.TrimSpace(instance)
-	if NormalizeProvider(providerID) == domain.ProviderAWSLightsail {
+	switch id {
+	case domain.ProviderAWSLightsail:
 		return "lightsail\x00" + ak + "\x00" + region + "\x00" + instance
+	case domain.ProviderAliyunCDT:
+		return "aliyun\x00" + ak + "\x00" + AliyunTrafficClass(region)
+	default:
+		return "unknown:" + id + "\x00" + ak + "\x00" + region + "\x00" + instance
 	}
-	return "aliyun\x00" + ak + "\x00" + AliyunTrafficClass(region)
 }
 
 // TrafficScopeKey 返回用于跨账号行去重的流量池键。
@@ -209,20 +271,27 @@ func TrafficScopeSignature(providerID, accessKeyID, region, instance string) str
 // AWS 光帆是实例级套餐配额：每台实例（即每行账号配置）都必须独立，绝不能被去重。
 func TrafficScopeKey(account domain.Account) string {
 	providerID := NormalizeProvider(account.Provider)
-	if providerID == domain.ProviderAWSLightsail {
+	switch providerID {
+	case domain.ProviderAWSLightsail:
 		// 实例级主体：使用稳定账号行主键，避免两台同 AK 实例被合并。
 		if account.ID > 0 {
 			return fmt.Sprintf("instance:%d", account.ID)
 		}
 		return "instance:" + strings.TrimSpace(account.RegionID) + ":" + strings.TrimSpace(account.InstanceID)
+	case domain.ProviderAliyunCDT:
+		ak := strings.TrimSpace(account.AccessKeyID)
+		if ak == "" {
+			return ""
+		}
+		class := AliyunTrafficClass(strings.TrimSpace(account.RegionID))
+		sum := sha256.Sum256([]byte(ak + "\x00" + class))
+		return fmt.Sprintf("%s:%x", class, sum[:8])
+	default:
+		if account.ID > 0 {
+			return fmt.Sprintf("unknown:%s:%d", providerID, account.ID)
+		}
+		return fmt.Sprintf("unknown:%s:%s:%s", providerID, strings.TrimSpace(account.RegionID), strings.TrimSpace(account.InstanceID))
 	}
-	ak := strings.TrimSpace(account.AccessKeyID)
-	if ak == "" {
-		return ""
-	}
-	class := AliyunTrafficClass(strings.TrimSpace(account.RegionID))
-	sum := sha256.Sum256([]byte(ak + "\x00" + class))
-	return fmt.Sprintf("%s:%x", class, sum[:8])
 }
 
 // AliyunTrafficClass 把 ECS 地域 ID 映射到共享 CDT 流量池（"china" 或 "international"）。
@@ -285,12 +354,16 @@ var lightsailRegions = []RegionOption{
 	{Value: "sa-east-1", Label: "南美 · 圣保罗 · 半额度 (sa-east-1)"},
 }
 
-// Regions 返回厂商可选地域。
+// Regions 返回厂商可选地域。未知厂商返回 nil。
 func Regions(providerID string) []RegionOption {
-	if NormalizeProvider(providerID) == domain.ProviderAWSLightsail {
+	switch NormalizeProvider(providerID) {
+	case domain.ProviderAWSLightsail:
 		return lightsailRegions
+	case domain.ProviderAliyunCDT:
+		return aliyunRegions
+	default:
+		return nil
 	}
-	return aliyunRegions
 }
 
 // RegionName 返回地域的中文显示名；未知地域原样返回。
@@ -308,6 +381,7 @@ func RegionName(providerID, region string) string {
 type ProviderMeta struct {
 	ID                  string              `json:"id"`
 	Name                string              `json:"name"`
+	Enabled             bool                `json:"enabled"`
 	Capabilities        domain.Capabilities `json:"capabilities"`
 	Credentials         []CredentialField   `json:"credentials"`
 	Regions             []RegionOption      `json:"regions"`
@@ -340,6 +414,9 @@ func RequiresInstanceName(providerID string) bool {
 // 未构造客户端实例（如初始化向导、配置保存）时也能用同一套规则。
 func ValidateAccount(account domain.Account) error {
 	providerID := NormalizeProvider(account.Provider)
+	if !KnownProvider(providerID) {
+		return fmt.Errorf("%w: %s", ErrUnknownProvider, providerID)
+	}
 	if strings.TrimSpace(account.AccessKeyID) == "" {
 		return fmt.Errorf("请填写 AccessKey ID")
 	}
@@ -379,12 +456,16 @@ func SupportsShutdownMode(providerID string) bool {
 	return NormalizeProvider(providerID) == domain.ProviderAliyunCDT
 }
 
-// DisplayName 厂商标识 → 面板展示名。
+// DisplayName 厂商标识 → 面板展示名。未知厂商原样返回归一化 ID。
 func DisplayName(providerID string) string {
-	if NormalizeProvider(providerID) == domain.ProviderAWSLightsail {
+	switch NormalizeProvider(providerID) {
+	case domain.ProviderAWSLightsail:
 		return "AWS 光帆"
+	case domain.ProviderAliyunCDT:
+		return "阿里云 CDT"
+	default:
+		return NormalizeProvider(providerID)
 	}
-	return "阿里云 CDT"
 }
 
 // Meta 返回全部厂商的配置描述。
@@ -393,6 +474,7 @@ func Meta() []ProviderMeta {
 		{
 			ID:           domain.ProviderAliyunCDT,
 			Name:         DisplayName(domain.ProviderAliyunCDT),
+			Enabled:      true,
 			Capabilities: CapabilitiesFor(domain.ProviderAliyunCDT),
 			Credentials: []CredentialField{
 				{Key: "access_key_id", Label: "AccessKey ID", Placeholder: "LTAI5t…"},
@@ -408,6 +490,7 @@ func Meta() []ProviderMeta {
 		{
 			ID:           domain.ProviderAWSLightsail,
 			Name:         DisplayName(domain.ProviderAWSLightsail),
+			Enabled:      false,
 			Capabilities: CapabilitiesFor(domain.ProviderAWSLightsail),
 			Credentials: []CredentialField{
 				{Key: "access_key_id", Label: "Access Key ID", Placeholder: "AKIA…"},
