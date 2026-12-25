@@ -165,7 +165,7 @@ func TestProviderOrInstanceChangeClearsTrafficHistory(t *testing.T) {
 			if err = st.UpdateRuntimeWithIPs(ctx, id, 42.5, domain.StatusRunning, "203.0.113.1", "2001:db8::1", time.Now().UTC(), time.Now().UTC()); err != nil {
 				t.Fatal(err)
 			}
-			if _, err = st.UpdateAccountRuntimeDerived(ctx, id, domain.ProviderAWSLightsail, "AKIA", "us-east-1", "web-1", 953.674, true, 20, 22.5); err != nil {
+			if _, err = st.UpdateAccountRuntimeDerived(ctx, id, domain.ProviderAWSLightsail, "AKIA", "us-east-1", "web-1", 953.674, true, 20, 22.5, "nano_3_0"); err != nil {
 				t.Fatal(err)
 			}
 			if _, err = st.SetAccountOSDetected(ctx, id, "debian"); err != nil {
@@ -188,7 +188,7 @@ func TestProviderOrInstanceChangeClearsTrafficHistory(t *testing.T) {
 			if loaded.TrafficUsed != 0 || !loaded.UpdatedAt.IsZero() {
 				t.Fatalf("traffic must reset when quota scope changes: used=%v updated=%v", loaded.TrafficUsed, loaded.UpdatedAt)
 			}
-			if loaded.PublicIP != "" || loaded.PublicIPv6 != "" || loaded.StaticIP || loaded.AutoQuota != 0 || loaded.OSDetected != "" {
+			if loaded.PublicIP != "" || loaded.PublicIPv6 != "" || loaded.StaticIP || loaded.AutoQuota != 0 || loaded.BundleID != "" || loaded.OSDetected != "" {
 				t.Fatalf("machine identity fields must reset when scope changes: %+v", loaded)
 			}
 			if need, err := st.ShouldBackfillHourly(ctx, id, time.Now().UTC()); err != nil || !need {
@@ -317,14 +317,14 @@ func TestUpdateAccountRuntimeDerivedPersists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if wrote, err := st.UpdateAccountRuntimeDerived(ctx, accounts[0].ID, domain.ProviderAWSLightsail, "AKIA", "us-east-1", "web-1", 953.674, true, 60, 40); err != nil || !wrote {
+	if wrote, err := st.UpdateAccountRuntimeDerived(ctx, accounts[0].ID, domain.ProviderAWSLightsail, "AKIA", "us-east-1", "web-1", 953.674, true, 60, 40, "nano_3_0"); err != nil || !wrote {
 		t.Fatalf("UpdateAccountRuntimeDerived wrote=%v err=%v", wrote, err)
 	}
 	loaded, err := st.GetAccount(ctx, accounts[0].ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.AutoQuota != 953.674 || !loaded.StaticIP || loaded.TrafficIn != 60 || loaded.TrafficOut != 40 {
+	if loaded.AutoQuota != 953.674 || !loaded.StaticIP || loaded.TrafficIn != 60 || loaded.TrafficOut != 40 || loaded.BundleID != "nano_3_0" {
 		t.Fatalf("derived fields not persisted: %+v", loaded)
 	}
 }
@@ -629,7 +629,7 @@ func TestIdentityGuardsAndProviderDBErrorPropagation(t *testing.T) {
 	if ok, err := st.UpdatePublicIP(ctx, id, domain.ProviderAWSLightsail, "AKIA-1", "us-east-1", "web-1", "198.51.100.99", time.Now().UTC()); err != nil || ok {
 		t.Fatalf("UpdatePublicIP stale guard = (%v, %v), want (false, nil)", ok, err)
 	}
-	if ok, err := st.UpdateAccountRuntimeDerived(ctx, id, domain.ProviderAWSLightsail, "AKIA-1", "us-east-1", "web-1", 999, true, 10, 20); err != nil || ok {
+	if ok, err := st.UpdateAccountRuntimeDerived(ctx, id, domain.ProviderAWSLightsail, "AKIA-1", "us-east-1", "web-1", 999, true, 10, 20, "micro_3_0"); err != nil || ok {
 		t.Fatalf("UpdateAccountRuntimeDerived stale guard = (%v, %v), want (false, nil)", ok, err)
 	}
 	daily := []domain.TrafficPoint{{At: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), Traffic: 77}}
@@ -640,7 +640,7 @@ func TestIdentityGuardsAndProviderDBErrorPropagation(t *testing.T) {
 		t.Fatalf("MarkHourlyBackfilled stale guard = (%v, %v), want (false, nil)", ok, err)
 	}
 	loaded, _ := st.GetAccount(ctx, id)
-	if loaded.PublicIP != "" || loaded.AutoQuota != 0 || loaded.StaticIP || loaded.TrafficIn != 0 || loaded.TrafficOut != 0 {
+	if loaded.PublicIP != "" || loaded.AutoQuota != 0 || loaded.BundleID != "" || loaded.StaticIP || loaded.TrafficIn != 0 || loaded.TrafficOut != 0 {
 		t.Fatalf("stale writes mutated account: %+v", loaded)
 	}
 	hist, _ := st.History(ctx, id)

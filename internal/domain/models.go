@@ -48,6 +48,8 @@ type InstanceDetails struct {
 	IPv6Error error
 	// StaticIP 公网 IPv4 是否为静态 IP（仅 AWS 光帆有意义：只有静态 IP 停机再开机后不变）。
 	StaticIP bool
+	// BundleID 实例套餐规格标识（仅 AWS 光帆有意义，如 nano_3_0 / nano_ipv6_3_0）。
+	BundleID string
 	// QuotaGB 由 Provider 推导的月度套餐额度（GiB），nil 表示未识别套餐。
 	QuotaGB *float64
 }
@@ -123,6 +125,7 @@ type Account struct {
 	// 以下为运行期测量/派生字段，由引擎写入，不参与用户配置。
 	StaticIP   bool    `json:"static_ip,omitempty"`
 	AutoQuota  float64 `json:"auto_quota,omitempty"`
+	BundleID   string  `json:"bundle_id,omitempty"`
 	TrafficIn  float64 `json:"traffic_in,omitempty"`
 	TrafficOut float64 `json:"traffic_out,omitempty"`
 }
@@ -223,6 +226,7 @@ type AccountSummary struct {
 	TrafficIn       float64      `json:"traffic_in,omitempty"`
 	TrafficOut      float64      `json:"traffic_out,omitempty"`
 	StaticIP        bool         `json:"static_ip,omitempty"`
+	MonitoredPool   string       `json:"monitored_pool,omitempty"`
 	Percentage      float64      `json:"percentage"`
 	Threshold       int          `json:"threshold"`
 	OverThreshold   bool         `json:"over_threshold"`

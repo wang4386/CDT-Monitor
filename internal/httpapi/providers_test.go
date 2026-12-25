@@ -259,7 +259,7 @@ func TestRotateIPRouteCapabilityGate(t *testing.T) {
 	if err = st.UpdateRuntime(t.Context(), lightsailAccount.ID, 0, domain.StatusRunning, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = st.UpdateAccountRuntimeDerived(t.Context(), lightsailAccount.ID, domain.ProviderAWSLightsail, "AKIA-B", "us-east-1", "web-1", 0, true, 0, 0); err != nil {
+	if _, err = st.UpdateAccountRuntimeDerived(t.Context(), lightsailAccount.ID, domain.ProviderAWSLightsail, "AKIA-B", "us-east-1", "web-1", 0, true, 0, 0, ""); err != nil {
 		t.Fatal(err)
 	}
 	request = httptest.NewRequest(http.MethodPost, "http://monitor.example.com/api/v1/accounts/"+strconv.FormatInt(lightsailAccount.ID, 10)+"/rotate-ip", strings.NewReader(`{}`))
@@ -271,7 +271,7 @@ func TestRotateIPRouteCapabilityGate(t *testing.T) {
 	}
 
 	// 4) 可更换动态 IP 时，去重键使用常量 "active"。
-	if _, err = st.UpdateAccountRuntimeDerived(t.Context(), lightsailAccount.ID, domain.ProviderAWSLightsail, "AKIA-B", "us-east-1", "web-1", 0, false, 0, 0); err != nil {
+	if _, err = st.UpdateAccountRuntimeDerived(t.Context(), lightsailAccount.ID, domain.ProviderAWSLightsail, "AKIA-B", "us-east-1", "web-1", 0, false, 0, 0, ""); err != nil {
 		t.Fatal(err)
 	}
 	request = httptest.NewRequest(http.MethodPost, "http://monitor.example.com/api/v1/accounts/"+strconv.FormatInt(lightsailAccount.ID, 10)+"/rotate-ip", strings.NewReader(`{}`))

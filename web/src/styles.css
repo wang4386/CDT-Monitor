@@ -367,6 +367,7 @@ h3 { letter-spacing: 0; }
 .traffic-value strong { font-size: 30px; letter-spacing: 0; font-variant-numeric: tabular-nums; }
 .traffic-value small { color: var(--muted-soft); font-weight: 700; font-variant-numeric: tabular-nums; }
 .traffic-value small.traffic-split { display: block; margin-top: 4px; color: var(--muted); font-size: 10px; }
+.traffic-value small.monitored-pool-note { line-height: 1.4; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 /* 厂商标识芯片：区分同一列表里的阿里云 CDT 与 AWS 光帆。 */
 .provider-chip { flex: 0 0 auto; padding: 1px 6px; border-radius: 99px; background: rgba(120, 130, 145, .16); color: var(--muted); font-size: 9px; font-weight: 800; letter-spacing: .02em; }
 .static-ip-chip { flex: 0 0 auto; padding: 1px 6px; border-radius: 99px; background: rgba(247, 173, 61, .16); color: var(--amber); font-size: 9px; font-weight: 800; }

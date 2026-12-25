@@ -464,6 +464,7 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 	var trafficIn, trafficOut float64 = account.TrafficIn, account.TrafficOut
 	quota := effectiveQuota(account)
 	var autoQuota, staticIP = account.AutoQuota, account.StaticIP
+	bundleID := account.BundleID
 	var client provider.Client
 	fetchTraffic := func(c provider.Client) (domain.UsageReading, error) {
 		if c == nil {
@@ -550,6 +551,9 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 		}
 		if detailsErr == nil {
 			staticIP = details.StaticIP
+			if details.BundleID != "" {
+				bundleID = details.BundleID
+			}
 			if details.QuotaGB != nil && *details.QuotaGB > 0 {
 				autoQuota = *details.QuotaGB
 				if account.MaxTraffic <= 0 {
@@ -602,8 +606,8 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 				return "account scope changed; skipped stale write", nil
 			}
 		}
-		// 持久化由 API 推导的运行期字段（额度、静态 IP、入/出向），供 Summary 使用。
-		_, _ = e.store.UpdateAccountRuntimeDerived(ctx, account.ID, account.Provider, account.AccessKeyID, account.RegionID, account.InstanceID, autoQuota, staticIP, trafficIn, trafficOut)
+		// 持久化由 API 推导的运行期字段（额度、静态 IP、入/出向、套餐规格），供 Summary 使用。
+		_, _ = e.store.UpdateAccountRuntimeDerived(ctx, account.ID, account.Provider, account.AccessKeyID, account.RegionID, account.InstanceID, autoQuota, staticIP, trafficIn, trafficOut, bundleID)
 		if trafficErr == nil {
 			// 实例级配额（AWS 光帆）的日桶来自 UTC 日账本，这里只补小时桶；
 			// 否则会与账本的 UTC 日键混出同一天两条记录。
@@ -878,7 +882,11 @@ func (e *Engine) control(ctx context.Context, accountID int64, action, source st
 		if syncedDetails.QuotaGB != nil && *syncedDetails.QuotaGB > 0 {
 			autoQuota = *syncedDetails.QuotaGB
 		}
-		_, _ = e.store.UpdateAccountRuntimeDerived(ctx, account.ID, account.Provider, account.AccessKeyID, account.RegionID, account.InstanceID, autoQuota, syncedDetails.StaticIP, account.TrafficIn, account.TrafficOut)
+		bundleID := account.BundleID
+		if syncedDetails.BundleID != "" {
+			bundleID = syncedDetails.BundleID
+		}
+		_, _ = e.store.UpdateAccountRuntimeDerived(ctx, account.ID, account.Provider, account.AccessKeyID, account.RegionID, account.InstanceID, autoQuota, syncedDetails.StaticIP, account.TrafficIn, account.TrafficOut, bundleID)
 	} else if updated, writeErr := e.store.UpdateRuntimeForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, account.TrafficUsed, status, account.UpdatedAt); writeErr != nil {
 		return "", writeErr
 	} else if !updated {
@@ -1242,7 +1250,92 @@ func (e *Engine) Summary(ctx context.Context) ([]domain.AccountSummary, time.Tim
 		}
 		result = append(result, item)
 	}
+	annotateMonitoredPools(config.Accounts, result)
 	return result, lastRun, nil
+}
+
+func normalizePoolBundle(bundleID string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(bundleID)), "_ipv6_", "_")
+}
+
+func formatPoolTraffic(gb float64) string {
+	gb = finiteTrafficValue(gb)
+	if gb < 0 {
+		gb = 0
+	}
+	if gb >= 1024 {
+		return fmt.Sprintf("%.2f TB", gb/1024)
+	}
+	return fmt.Sprintf("%.2f GB", gb)
+}
+
+// annotateMonitoredPools 为已接入的同区同套餐 AWS 光帆实例填充合计展示标签。
+// 分组键仅在内存中使用真实 (AccessKeyID, RegionID, 归一化 BundleID)，真实 AK 不得出现在输出中。
+func annotateMonitoredPools(accounts []domain.Account, summaries []domain.AccountSummary) {
+	if len(accounts) != len(summaries) {
+		return
+	}
+	type poolKey struct {
+		accessKeyID string
+		regionID    string
+		bundle      string
+	}
+	type poolMember struct {
+		flowUsed  float64
+		flowTotal float64
+		updatedAt time.Time
+	}
+	type poolGroup struct {
+		indices    []int
+		byInstance map[string]poolMember
+	}
+	groups := make(map[poolKey]*poolGroup)
+	for i, account := range accounts {
+		summary := summaries[i]
+		if provider.NormalizeProvider(account.Provider) != domain.ProviderAWSLightsail {
+			continue
+		}
+		if summary.ExtensionDisabled || summary.Stale {
+			continue
+		}
+		bundle := normalizePoolBundle(account.BundleID)
+		ak := strings.TrimSpace(account.AccessKeyID)
+		region := strings.ToLower(strings.TrimSpace(account.RegionID))
+		instanceID := strings.TrimSpace(account.InstanceID)
+		if bundle == "" || ak == "" || region == "" || instanceID == "" {
+			continue
+		}
+		key := poolKey{accessKeyID: ak, regionID: region, bundle: bundle}
+		group := groups[key]
+		if group == nil {
+			group = &poolGroup{byInstance: make(map[string]poolMember)}
+			groups[key] = group
+		}
+		group.indices = append(group.indices, i)
+		candidate := poolMember{
+			flowUsed:  finiteTrafficValue(summary.FlowUsed),
+			flowTotal: finiteTrafficValue(summary.FlowTotal),
+			updatedAt: summary.LastUpdated,
+		}
+		prev, exists := group.byInstance[instanceID]
+		if !exists || candidate.updatedAt.After(prev.updatedAt) || (candidate.updatedAt.Equal(prev.updatedAt) && candidate.flowUsed > prev.flowUsed) {
+			group.byInstance[instanceID] = candidate
+		}
+	}
+	for _, group := range groups {
+		if len(group.byInstance) < 2 {
+			continue
+		}
+		var totalUsed, totalQuota float64
+		for _, member := range group.byInstance {
+			totalUsed = safeAddTraffic(totalUsed, member.flowUsed)
+			totalQuota = safeAddTraffic(totalQuota, member.flowTotal)
+		}
+		label := fmt.Sprintf("同区同套餐 · 已接入 %d 台合计 %s / %s", len(group.byInstance), formatPoolTraffic(totalUsed), formatPoolTraffic(totalQuota))
+		for _, idx := range group.indices {
+			summaries[idx].MonitoredPool = label
+		}
+	}
 }
 
 func finiteTrafficValue(v float64) float64 {

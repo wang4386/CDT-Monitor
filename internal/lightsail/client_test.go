@@ -1,7 +1,13 @@
 package lightsail
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -327,6 +333,9 @@ func TestParseInstanceFields(t *testing.T) {
 	if details.OSName != "debian_12" {
 		t.Fatalf("os = %q", details.OSName)
 	}
+	if details.BundleID != "nano_1_0" {
+		t.Fatalf("bundle_id = %q, want nano_1_0", details.BundleID)
+	}
 	if details.QuotaGB == nil || *details.QuotaGB < 953.67 || *details.QuotaGB > 953.68 {
 		t.Fatalf("quota = %v, want ~953.674 GiB from bundle table", details.QuotaGB)
 	}
@@ -334,6 +343,9 @@ func TestParseInstanceFields(t *testing.T) {
 	stopped := parseInstance(map[string]any{"state": map[string]any{"name": "stopped"}}, "us-east-1")
 	if stopped.Status != domain.StatusStopped {
 		t.Fatalf("stopped status = %q", stopped.Status)
+	}
+	if stopped.BundleID != "" {
+		t.Fatalf("stopped bundle_id = %q, want empty", stopped.BundleID)
 	}
 }
 
@@ -418,5 +430,292 @@ func TestOperationStateIsStrict(t *testing.T) {
 		if !pending {
 			t.Errorf("%v: must be treated as pending", op)
 		}
+	}
+}
+
+type mockRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f mockRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func mockJSONResponse(status int, payload any) *http.Response {
+	raw, _ := json.Marshal(payload)
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/x-amz-json-1.1"}},
+		Body:       io.NopCloser(bytes.NewReader(raw)),
+	}
+}
+
+func newMockRotateClient(t *testing.T, handler func(action, body string) *http.Response) (*Client, *[]time.Duration) {
+	t.Helper()
+	var slept []time.Duration
+	c := &Client{
+		httpClient: &http.Client{
+			Transport: mockRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				target := req.Header.Get("X-Amz-Target")
+				action := strings.TrimPrefix(target, targetPrefix+".")
+				bodyBytes, _ := io.ReadAll(req.Body)
+				return handler(action, string(bodyBytes)), nil
+			}),
+		},
+		sleep: func(_ context.Context, d time.Duration) error {
+			slept = append(slept, d)
+			return nil
+		},
+		pollDelays:      []time.Duration{time.Millisecond, time.Millisecond},
+		startPollDelays: []time.Duration{time.Millisecond, time.Millisecond},
+	}
+	return c, &slept
+}
+
+func rotateBackoffs(slept []time.Duration) []time.Duration {
+	var out []time.Duration
+	for _, d := range slept {
+		if d >= time.Second {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func TestRotateIPRetriesStartAfterTransientFailure(t *testing.T) {
+	account := domain.Account{Provider: domain.ProviderAWSLightsail, AccessKeyID: "AKIA-TEST", RegionID: "us-east-1", InstanceID: "web-1"}
+	var actions []string
+	var startCalls, stopCalls int
+	client, slept := newMockRotateClient(t, func(action, body string) *http.Response {
+		actions = append(actions, action)
+		switch action {
+		case "GetInstance":
+			switch startCalls {
+			case 0:
+				if stopCalls == 0 {
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "running"}, "publicIpAddress": "203.0.113.1"}})
+				}
+				return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "stopped"}}})
+			case 1:
+				return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "stopped"}}})
+			default:
+				return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "running"}, "publicIpAddress": "198.51.100.2"}})
+			}
+		case "StopInstance":
+			stopCalls++
+			if strings.Contains(body, "force") {
+				t.Fatalf("StopInstance must never send force: %s", body)
+			}
+			return mockJSONResponse(200, map[string]any{"operations": []any{map[string]any{"status": "Started"}}})
+		case "StartInstance":
+			startCalls++
+			if startCalls == 1 {
+				return mockJSONResponse(500, map[string]any{"__type": "ServiceException", "message": "temporary error"})
+			}
+			return mockJSONResponse(200, map[string]any{"operations": []any{map[string]any{"status": "Started"}}})
+		default:
+			t.Fatalf("unexpected action: %s", action)
+			return nil
+		}
+	})
+
+	rotated, err := client.RotateIP(t.Context(), account, "secret")
+	if err != nil {
+		t.Fatalf("RotateIP failed unexpectedly: %v", err)
+	}
+	if rotated.OldIP != "203.0.113.1" || rotated.NewIP != "198.51.100.2" {
+		t.Fatalf("rotated = %+v, want 203.0.113.1 -> 198.51.100.2", rotated)
+	}
+	if stopCalls != 1 || startCalls != 2 {
+		t.Fatalf("calls stop=%d start=%d, want 1 and 2 (actions=%v)", stopCalls, startCalls, actions)
+	}
+	if got := rotateBackoffs(*slept); !slices.Equal(got, []time.Duration{5 * time.Second}) {
+		t.Fatalf("retry backoffs = %v, want [5s]", got)
+	}
+}
+
+func TestRotateIPStateAwareStartRecoveryAvoidsDuplicateStart(t *testing.T) {
+	account := domain.Account{Provider: domain.ProviderAWSLightsail, AccessKeyID: "AKIA-TEST", RegionID: "us-east-1", InstanceID: "web-1"}
+
+	t.Run("already running returns new IP without StartInstance", func(t *testing.T) {
+		var getCalls, startCalls int
+		client, _ := newMockRotateClient(t, func(action, _ string) *http.Response {
+			switch action {
+			case "GetInstance":
+				getCalls++
+				switch getCalls {
+				case 1:
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "running"}, "publicIpAddress": "203.0.113.1"}})
+				case 2:
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "stopped"}}})
+				case 3:
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "stopped"}}})
+				default:
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "running"}, "publicIpAddress": "198.51.100.9"}})
+				}
+			case "StopInstance":
+				return mockJSONResponse(200, map[string]any{"operations": []any{map[string]any{"status": "Started"}}})
+			case "StartInstance":
+				startCalls++
+				return mockJSONResponse(200, map[string]any{"operations": []any{map[string]any{"status": "Failed"}}})
+			default:
+				t.Fatalf("unexpected action: %s", action)
+				return nil
+			}
+		})
+		rotated, err := client.RotateIP(t.Context(), account, "secret")
+		if err != nil {
+			t.Fatalf("RotateIP failed: %v", err)
+		}
+		if rotated.NewIP != "198.51.100.9" || startCalls != 1 {
+			t.Fatalf("rotated=%+v startCalls=%d, want 198.51.100.9 and 1", rotated, startCalls)
+		}
+	})
+
+	t.Run("pending polls without duplicate StartInstance", func(t *testing.T) {
+		var getCalls, startCalls int
+		client, _ := newMockRotateClient(t, func(action, _ string) *http.Response {
+			switch action {
+			case "GetInstance":
+				getCalls++
+				switch getCalls {
+				case 1:
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "running"}, "publicIpAddress": "203.0.113.1"}})
+				case 2:
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "stopped"}}})
+				case 3:
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "pending"}}})
+				default:
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "running"}, "publicIpAddress": "198.51.100.7"}})
+				}
+			case "StopInstance":
+				return mockJSONResponse(200, map[string]any{"operations": []any{map[string]any{"status": "Started"}}})
+			case "StartInstance":
+				startCalls++
+				return mockJSONResponse(200, map[string]any{"operations": []any{map[string]any{"status": "Started"}}})
+			default:
+				t.Fatalf("unexpected action: %s", action)
+				return nil
+			}
+		})
+		rotated, err := client.RotateIP(t.Context(), account, "secret")
+		if err != nil {
+			t.Fatalf("RotateIP failed: %v", err)
+		}
+		if rotated.NewIP != "198.51.100.7" || startCalls != 0 {
+			t.Fatalf("rotated=%+v startCalls=%d, want 198.51.100.7 and 0", rotated, startCalls)
+		}
+	})
+
+	t.Run("stopping waits for stopped before StartInstance", func(t *testing.T) {
+		var getCalls, startCalls int
+		client, slept := newMockRotateClient(t, func(action, _ string) *http.Response {
+			switch action {
+			case "GetInstance":
+				getCalls++
+				switch getCalls {
+				case 1:
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "running"}, "publicIpAddress": "203.0.113.1"}})
+				case 2:
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "stopped"}}})
+				case 3:
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "stopping"}}})
+				case 4:
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "stopped"}}})
+				default:
+					return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "running"}, "publicIpAddress": "198.51.100.5"}})
+				}
+			case "StopInstance":
+				return mockJSONResponse(200, map[string]any{"operations": []any{map[string]any{"status": "Started"}}})
+			case "StartInstance":
+				startCalls++
+				return mockJSONResponse(200, map[string]any{"operations": []any{map[string]any{"status": "Started"}}})
+			default:
+				t.Fatalf("unexpected action: %s", action)
+				return nil
+			}
+		})
+		rotated, err := client.RotateIP(t.Context(), account, "secret")
+		if err != nil {
+			t.Fatalf("RotateIP failed: %v", err)
+		}
+		if rotated.NewIP != "198.51.100.5" || startCalls != 1 {
+			t.Fatalf("rotated=%+v startCalls=%d, want 198.51.100.5 and 1", rotated, startCalls)
+		}
+		if got := rotateBackoffs(*slept); !slices.Equal(got, []time.Duration{5 * time.Second}) {
+			t.Fatalf("retry backoffs = %v, want [5s]", got)
+		}
+	})
+}
+
+func TestRotateIPRetryExhaustedReturnsManualStartError(t *testing.T) {
+	account := domain.Account{Provider: domain.ProviderAWSLightsail, AccessKeyID: "AKIA-TEST", RegionID: "us-east-1", InstanceID: "web-1"}
+	var stopCalls, startCalls int
+	client, slept := newMockRotateClient(t, func(action, _ string) *http.Response {
+		switch action {
+		case "GetInstance":
+			if stopCalls == 0 {
+				return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "running"}, "publicIpAddress": "203.0.113.1"}})
+			}
+			return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "stopped"}}})
+		case "StopInstance":
+			stopCalls++
+			return mockJSONResponse(200, map[string]any{"operations": []any{map[string]any{"status": "Started"}}})
+		case "StartInstance":
+			startCalls++
+			return mockJSONResponse(200, map[string]any{"operations": []any{map[string]any{"status": "Failed"}}})
+		default:
+			t.Fatalf("unexpected action: %s", action)
+			return nil
+		}
+	})
+
+	_, err := client.RotateIP(t.Context(), account, "secret")
+	if err == nil {
+		t.Fatal("expected error when start retries are exhausted")
+	}
+	if !strings.Contains(err.Error(), "实例可能仍处于停止状态，请立即手动启动") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+	if startCalls != 3 {
+		t.Fatalf("StartInstance calls = %d, want 3", startCalls)
+	}
+	if got := rotateBackoffs(*slept); !slices.Equal(got, []time.Duration{5 * time.Second, 10 * time.Second}) {
+		t.Fatalf("retry backoffs = %v, want [5s 10s]", got)
+	}
+}
+
+func TestRotateIPStopTimeoutDoesNotForceStop(t *testing.T) {
+	account := domain.Account{Provider: domain.ProviderAWSLightsail, AccessKeyID: "AKIA-TEST", RegionID: "us-east-1", InstanceID: "web-1"}
+	var stopCalls, startCalls int
+	client, _ := newMockRotateClient(t, func(action, body string) *http.Response {
+		switch action {
+		case "GetInstance":
+			if stopCalls == 0 {
+				return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "running"}, "publicIpAddress": "203.0.113.1"}})
+			}
+			return mockJSONResponse(200, map[string]any{"instance": map[string]any{"state": map[string]any{"name": "stopping"}}})
+		case "StopInstance":
+			stopCalls++
+			if strings.Contains(body, "force") {
+				t.Fatalf("StopInstance must never send force: %s", body)
+			}
+			return mockJSONResponse(200, map[string]any{"operations": []any{map[string]any{"status": "Started"}}})
+		case "StartInstance":
+			startCalls++
+			return mockJSONResponse(200, map[string]any{"operations": []any{map[string]any{"status": "Started"}}})
+		default:
+			t.Fatalf("unexpected action: %s", action)
+			return nil
+		}
+	})
+
+	_, err := client.RotateIP(t.Context(), account, "secret")
+	if err == nil {
+		t.Fatal("expected stop timeout error")
+	}
+	if !strings.Contains(err.Error(), "正在停止或已停止") || !strings.Contains(err.Error(), "人工确认") {
+		t.Fatalf("stop timeout error must warn user to verify manually: %v", err)
+	}
+	if stopCalls != 1 || startCalls != 0 {
+		t.Fatalf("calls stop=%d start=%d, want 1 and 0", stopCalls, startCalls)
 	}
 }

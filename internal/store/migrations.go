@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 	    stop_cron TEXT NOT NULL DEFAULT '',
     static_ip INTEGER NOT NULL DEFAULT 0,
     auto_quota REAL NOT NULL DEFAULT 0,
+    bundle_id TEXT NOT NULL DEFAULT '',
     traffic_in REAL NOT NULL DEFAULT 0,
     traffic_out REAL NOT NULL DEFAULT 0,
     last_hourly_at INTEGER NOT NULL DEFAULT 0
@@ -248,6 +249,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		{"provider", "TEXT NOT NULL DEFAULT 'aliyun_cdt'"},
 		{"static_ip", "INTEGER NOT NULL DEFAULT 0"},
 		{"auto_quota", "REAL NOT NULL DEFAULT 0"},
+		{"bundle_id", "TEXT NOT NULL DEFAULT ''"},
 		{"traffic_in", "REAL NOT NULL DEFAULT 0"},
 		{"traffic_out", "REAL NOT NULL DEFAULT 0"},
 		// 上次成功回填近 24 小时小时桶的时刻（UTC 秒）。

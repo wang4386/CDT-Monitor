@@ -49,14 +49,62 @@ const (
 	hourlyWindowHours = 24
 )
 
+var (
+	defaultStopPollDelays = []time.Duration{
+		100 * time.Millisecond, 1 * time.Second, 2 * time.Second, 3 * time.Second,
+		5 * time.Second, 5 * time.Second, 5 * time.Second, 5 * time.Second, 5 * time.Second, 5 * time.Second,
+	}
+	// 单次启动轮询约 16.1s；停机轮询最坏 36.1s + 3 次启动轮询 (48.3s) + 退避 (5s+10s=15s) = 99.4s，
+	// 给现有 120s 任务超时留出约 20s 请求余量。
+	defaultStartPollDelays = []time.Duration{
+		100 * time.Millisecond, 1 * time.Second, 2 * time.Second, 3 * time.Second,
+		5 * time.Second, 5 * time.Second,
+	}
+	startRetryBackoffs = []time.Duration{5 * time.Second, 10 * time.Second}
+)
+
 // Client 一个 AWS 账号的调用客户端（Secret 已解密，仅存活于本次执行）。
 type Client struct {
-	httpClient *http.Client
+	httpClient      *http.Client
+	sleep           func(context.Context, time.Duration) error
+	pollDelays      []time.Duration
+	startPollDelays []time.Duration
 }
 
 // NewClient 创建 Lightsail 客户端。
 func NewClient() *Client {
 	return &Client{httpClient: &http.Client{Timeout: requestTimeout}}
+}
+
+func (c *Client) sleepCtx(ctx context.Context, d time.Duration) error {
+	if c.sleep != nil {
+		return c.sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (c *Client) stopPollDelays() []time.Duration {
+	if len(c.pollDelays) > 0 {
+		return c.pollDelays
+	}
+	return defaultStopPollDelays
+}
+
+func (c *Client) startPollDelaysSlice() []time.Duration {
+	if len(c.startPollDelays) > 0 {
+		return c.startPollDelays
+	}
+	if len(c.pollDelays) > 0 {
+		return c.pollDelays
+	}
+	return defaultStartPollDelays
 }
 
 func (c *Client) ID() string { return domain.ProviderAWSLightsail }
@@ -330,13 +378,14 @@ func (c *Client) GetInstanceStatus(ctx context.Context, account domain.Account, 
 // parseInstance 解析 GetInstance 返回的实例对象。
 func parseInstance(item map[string]any, fallbackRegion string) domain.InstanceDetails {
 	state := nestedString(item, "state", "name")
+	bundleID := strings.TrimSpace(nestedString(item, "bundleId"))
 	quota := parseAllocatedQuotaGB(item)
 	if quota == nil {
 		region := nestedString(item, "location", "regionName")
 		if region == "" {
 			region = fallbackRegion
 		}
-		quota = bundleQuotaGBForRegion(nestedString(item, "bundleId"), region)
+		quota = bundleQuotaGBForRegion(bundleID, region)
 	}
 	ipv6 := ""
 	if list, ok := item["ipv6Addresses"].([]any); ok && len(list) > 0 {
@@ -351,6 +400,7 @@ func parseInstance(item map[string]any, fallbackRegion string) domain.InstanceDe
 		PublicIP:   stringField(item, "publicIpAddress"),
 		PublicIPv6: ipv6,
 		StaticIP:   staticIP,
+		BundleID:   bundleID,
 		OSName:     stringField(item, "blueprintName"),
 	}
 	details.QuotaGB = quota
@@ -586,7 +636,7 @@ func (c *Client) RotateIP(ctx context.Context, account domain.Account, secret st
 	if _, err = c.changePower(ctx, account, secret, config, "stop", false); err != nil {
 		return domain.RotatedIP{}, err
 	}
-	started, err := c.changePower(ctx, account, secret, config, "start", true)
+	started, err := c.startWithRecovery(ctx, account, secret, config)
 	if err != nil {
 		return domain.RotatedIP{}, err
 	}
@@ -595,6 +645,74 @@ func (c *Client) RotateIP(ctx context.Context, account domain.Account, secret st
 		return domain.RotatedIP{}, errors.New("实例已重启，但公网 IPv4 未变化")
 	}
 	return domain.RotatedIP{OldIP: oldIP, NewIP: newIP}, nil
+}
+
+// startWithRecovery 在停机成功后有限重试启动（共 3 次尝试，间隔 5s/10s 退避）。
+// 每次先通过 GetInstance 确认当前状态，避免对已在启动中或运行中的实例重复下发 StartInstance。
+func (c *Client) startWithRecovery(ctx context.Context, account domain.Account, secret string, config lightsailConfig) (map[string]any, error) {
+	body, _ := json.Marshal(map[string]any{"instanceName": config.InstanceName})
+	maxStartAttempts := len(startRetryBackoffs) + 1
+	var lastErr error
+	for attempt := 0; attempt < maxStartAttempts; attempt++ {
+		if attempt > 0 {
+			if err := c.sleepCtx(ctx, startRetryBackoffs[attempt-1]); err != nil {
+				lastErr = err
+				break
+			}
+		}
+		current, err := c.call(ctx, account, secret, "GetInstance", string(body))
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		item, _ := current["instance"].(map[string]any)
+		state := strings.ToLower(strings.TrimSpace(nestedString(item, "state", "name")))
+		switch state {
+		case "running":
+			if stringField(item, "publicIpAddress") != "" {
+				return item, nil
+			}
+			started, waitErr := c.waitForInstanceStateWithDelays(ctx, account, secret, config, "running", true, c.startPollDelaysSlice())
+			if waitErr == nil {
+				return started, nil
+			}
+			lastErr = waitErr
+		case "pending", "starting":
+			// 实例已在启动过程中：不再重复下发 StartInstance，仅继续轮询到 running + 公网 IP。
+			started, waitErr := c.waitForInstanceStateWithDelays(ctx, account, secret, config, "running", true, c.startPollDelaysSlice())
+			if waitErr == nil {
+				return started, nil
+			}
+			lastErr = waitErr
+		case "stopping":
+			// 实例仍在停止中：不重复下发 StartInstance，也绝不触发 force stop。
+			lastErr = errors.New("实例仍在停止中，暂未下发启动指令")
+		case "stopped":
+			reply, startErr := c.call(ctx, account, secret, "StartInstance", string(body))
+			if startErr != nil {
+				lastErr = startErr
+				break
+			}
+			if _, opErr := operationState(reply, "StartInstance"); opErr != nil {
+				lastErr = opErr
+				break
+			}
+			started, waitErr := c.waitForInstanceStateWithDelays(ctx, account, secret, config, "running", true, c.startPollDelaysSlice())
+			if waitErr == nil {
+				return started, nil
+			}
+			lastErr = waitErr
+		default:
+			lastErr = fmt.Errorf("实例当前状态为 %q，无法确认是否可启动", state)
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, fmt.Errorf("换 IP 后启动实例失败，实例可能仍处于停止状态，请立即手动启动（%w）", lastErr)
 }
 
 // dynamicIPv4 校验实例是否为「运行中且有动态公网 IPv4」。
@@ -619,18 +737,19 @@ func dynamicIPv4(item map[string]any) (string, error) {
 	return ip, nil
 }
 
-// waitForInstanceState 轮询 GetInstance 直到进入目标状态（最多约 45 秒）。
+// waitForInstanceState 轮询 GetInstance 直到进入目标状态（默认约 36 秒）。
 func (c *Client) waitForInstanceState(ctx context.Context, account domain.Account, secret string, config lightsailConfig, expected string, requireIP bool) (map[string]any, error) {
+	return c.waitForInstanceStateWithDelays(ctx, account, secret, config, expected, requireIP, c.stopPollDelays())
+}
+
+func (c *Client) waitForInstanceStateWithDelays(ctx context.Context, account domain.Account, secret string, config lightsailConfig, expected string, requireIP bool, delays []time.Duration) (map[string]any, error) {
 	body, _ := json.Marshal(map[string]any{"instanceName": config.InstanceName})
-	delays := []time.Duration{
-		100 * time.Millisecond, 1 * time.Second, 2 * time.Second, 3 * time.Second,
-		5 * time.Second, 5 * time.Second, 5 * time.Second, 5 * time.Second, 5 * time.Second, 5 * time.Second,
-	}
 	for _, delay := range delays {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(delay):
+		if err := c.sleepCtx(ctx, delay); err != nil {
+			if expected == "stopped" {
+				return nil, fmt.Errorf("实例停止轮询已中断，实例可能正在停止或已停止，请刷新并人工确认实例状态（未执行强制停机）：%w", err)
+			}
+			return nil, err
 		}
 		reply, err := c.call(ctx, account, secret, "GetInstance", string(body))
 		if err != nil {
@@ -642,6 +761,9 @@ func (c *Client) waitForInstanceState(ctx context.Context, account domain.Accoun
 				return item, nil
 			}
 		}
+	}
+	if expected == "stopped" {
+		return nil, errors.New("实例停止轮询超时，实例可能正在停止或已停止，请刷新并人工确认实例状态（未执行强制停机）")
 	}
 	return nil, fmt.Errorf("实例尚未进入 %s 状态，请刷新检查实例状态", expected)
 }

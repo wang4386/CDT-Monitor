@@ -442,3 +442,117 @@ func TestReportWindowWinnerIsOrderIndependent(t *testing.T) {
 		}
 	}
 }
+
+func TestSummaryMonitoredPoolAggregation(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SetSetting(t.Context(), provider.ExtensionSettingKey(domain.ProviderAWSLightsail), "true"); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		akPool  = "AKIA-REAL-POOL-SECRET-1"
+		akOther = "AKIA-OTHER-SECRET-2"
+	)
+	cfg := domain.Config{
+		AdminPassword:    "Strong-Password-42!",
+		TrafficThreshold: 95,
+		ShutdownMode:     "KeepCharging",
+		ThresholdAction:  "stop_and_notify",
+		APIInterval:      600,
+		Timezone:         "UTC",
+		Accounts: []domain.Account{
+			// 0 & 1: 同 AK 同区，双栈 nano_3_0 与纯 IPv6 nano_ipv6_3_0 -> 合并为 2 台。
+			{Provider: domain.ProviderAWSLightsail, AccessKeyID: akPool, AccessKeySecret: "s", RegionID: "us-east-1", InstanceID: "web-dual", Remark: "dual"},
+			{Provider: domain.ProviderAWSLightsail, AccessKeyID: akPool, AccessKeySecret: "s", RegionID: "us-east-1", InstanceID: "web-v6", Remark: "v6"},
+			// 2: 同 AK 同区同 bundle，但数据已过期 (stale) -> 不计入、无标签。
+			{Provider: domain.ProviderAWSLightsail, AccessKeyID: akPool, AccessKeySecret: "s", RegionID: "us-east-1", InstanceID: "web-stale", Remark: "stale"},
+			// 3: 同 AK 同区同 bundle，但 bundle_id 为空 -> 不计入、无标签。
+			{Provider: domain.ProviderAWSLightsail, AccessKeyID: akPool, AccessKeySecret: "s", RegionID: "us-east-1", InstanceID: "web-nobundle", Remark: "nobundle"},
+			// 4: 不同 AK 同区同 bundle -> 不与 0/1 合并，单台无标签。
+			{Provider: domain.ProviderAWSLightsail, AccessKeyID: akOther, AccessKeySecret: "s", RegionID: "us-east-1", InstanceID: "web-other-ak", Remark: "other-ak"},
+			// 5: 同 AK 同区同额度 (953.674)，但不同 bundle (nano_win_3_0) -> 不与 0/1 合并，单台无标签。
+			{Provider: domain.ProviderAWSLightsail, AccessKeyID: akPool, AccessKeySecret: "s", RegionID: "us-east-1", InstanceID: "web-win", Remark: "win"},
+			// 6: 同 AK 不同区 (ap-northeast-1) 同 bundle -> 单台无标签。
+			{Provider: domain.ProviderAWSLightsail, AccessKeyID: akPool, AccessKeySecret: "s", RegionID: "ap-northeast-1", InstanceID: "web-jp", Remark: "jp"},
+			// 7: 重复配置同一 InstanceID (web-dual) -> 不同实例仍为 2 台，不重复计数。
+			{Provider: domain.ProviderAWSLightsail, AccessKeyID: akPool, AccessKeySecret: "s", RegionID: "us-east-1", InstanceID: "web-dual", Remark: "dual-dup"},
+			// 8: 阿里云账号 -> 即使有 bundle_id 也不参与。
+			{Provider: domain.ProviderAliyunCDT, AccessKeyID: akPool, AccessKeySecret: "s", RegionID: "us-east-1", InstanceID: "i-ali", MaxTraffic: 200, Remark: "aliyun"},
+		},
+	}
+	if err := st.Setup(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	accounts, err := st.ListAccounts(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := time.Now().UTC().Add(-1 * time.Minute)
+	staleAt := time.Now().UTC().Add(-2 * time.Hour)
+
+	setRow := func(idx int, used, quota float64, bundle string, at time.Time) {
+		t.Helper()
+		a := accounts[idx]
+		if err := st.UpdateRuntime(t.Context(), a.ID, used, domain.StatusRunning, at); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.UpdateAccountRuntimeDerived(t.Context(), a.ID, a.Provider, a.AccessKeyID, a.RegionID, a.InstanceID, quota, false, 0, 0, bundle); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRow(0, 120.50, 953.674, "nano_3_0", fresh)
+	setRow(1, 80.25, 953.674, "nano_ipv6_3_0", fresh)
+	setRow(2, 50.00, 953.674, "nano_3_0", staleAt)
+	setRow(3, 40.00, 953.674, "", fresh)
+	setRow(4, 30.00, 953.674, "nano_3_0", fresh)
+	setRow(5, 20.00, 953.674, "nano_win_3_0", fresh)
+	setRow(6, 15.00, 953.674, "nano_3_0", fresh)
+	setRow(7, 110.00, 953.674, "nano_3_0", fresh.Add(-30*time.Second))
+	setRow(8, 10.00, 200, "nano_3_0", fresh)
+
+	reg := provider.NewRegistry().WithEnabledCheck(st.IsProviderEnabled)
+	eng := New(st, reg, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+	summaries, _, err := eng.Summary(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	byRemark := make(map[string]domain.AccountSummary, len(summaries))
+	for _, s := range summaries {
+		byRemark[s.Remark] = s
+		raw, _ := json.Marshal(s)
+		if strings.Contains(string(raw), akPool) || strings.Contains(string(raw), akOther) {
+			t.Fatalf("summary JSON leaked real AK: %s", raw)
+		}
+	}
+
+	// 120.50 + 80.25 = 200.75 GB; 953.674 + 953.674 = 1907.348 GiB = 1.86 TB
+	wantLabel := "同区同套餐 · 已接入 2 台合计 200.75 GB / 1.86 TB"
+	for _, name := range []string{"dual", "v6", "dual-dup"} {
+		if got := byRemark[name].MonitoredPool; got != wantLabel {
+			t.Fatalf("%s MonitoredPool = %q, want %q", name, got, wantLabel)
+		}
+	}
+	for _, name := range []string{"stale", "nobundle", "other-ak", "win", "jp", "aliyun"} {
+		if got := byRemark[name].MonitoredPool; got != "" {
+			t.Fatalf("%s MonitoredPool = %q, want empty", name, got)
+		}
+	}
+
+	// 停用光帆扩展后：所有光帆账号均为 extension_disabled，不参与聚合且无标签。
+	if err := st.SetSetting(t.Context(), provider.ExtensionSettingKey(domain.ProviderAWSLightsail), "false"); err != nil {
+		t.Fatal(err)
+	}
+	summaries, _, err = eng.Summary(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range summaries {
+		if s.MonitoredPool != "" {
+			t.Fatalf("disabled extension account %q must not have MonitoredPool, got %q", s.Remark, s.MonitoredPool)
+		}
+	}
+}

@@ -207,7 +207,7 @@ func TestAutoQuotaFillsMissingMaxTraffic(t *testing.T) {
 		id:      domain.ProviderAWSLightsail,
 		status:  domain.StatusRunning,
 		usage:   domain.UsageReading{UsedGB: 100, InGB: 60, OutGB: 40},
-		details: domain.InstanceDetails{Status: domain.StatusRunning, QuotaGB: &quota, StaticIP: true},
+		details: domain.InstanceDetails{Status: domain.StatusRunning, QuotaGB: &quota, StaticIP: true, BundleID: "nano_3_0"},
 	}
 	eng := enableLightsailEngine(t, st, client)
 
@@ -224,8 +224,23 @@ func TestAutoQuotaFillsMissingMaxTraffic(t *testing.T) {
 	if !loaded.StaticIP {
 		t.Fatal("static_ip must be persisted from instance details")
 	}
+	if loaded.BundleID != "nano_3_0" {
+		t.Fatalf("bundle_id = %q, want nano_3_0", loaded.BundleID)
+	}
 	if loaded.TrafficIn != 60 || loaded.TrafficOut != 40 {
 		t.Fatalf("in/out traffic = %v/%v", loaded.TrafficIn, loaded.TrafficOut)
+	}
+	// 后续详情未返回 BundleID 时保留既有 bundle_id。
+	client.details.BundleID = ""
+	if _, err := eng.processAccount(t.Context(), accounts[0].ID, true); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = st.GetAccount(t.Context(), accounts[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.BundleID != "nano_3_0" {
+		t.Fatalf("bundle_id lost on empty details: %q", loaded.BundleID)
 	}
 	summaries, _, err := eng.Summary(t.Context())
 	if err != nil {
@@ -338,7 +353,7 @@ func TestRotateIPRejectedForStaticIP(t *testing.T) {
 	if err := st.UpdateRuntime(t.Context(), accounts[0].ID, 0, domain.StatusRunning, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UpdateAccountRuntimeDerived(t.Context(), accounts[0].ID, domain.ProviderAWSLightsail, "AKIALIGHTSAIL", "us-east-1", "web-1", 0, true, 0, 0); err != nil {
+	if _, err := st.UpdateAccountRuntimeDerived(t.Context(), accounts[0].ID, domain.ProviderAWSLightsail, "AKIALIGHTSAIL", "us-east-1", "web-1", 0, true, 0, 0, ""); err != nil {
 		t.Fatal(err)
 	}
 	client := &stubProvider{id: domain.ProviderAWSLightsail, status: domain.StatusRunning}
@@ -669,7 +684,7 @@ func TestMultiAccountDailyReportSkipsLightsailBillingAndUsesAutoQuota(t *testing
 	if err := st.UpdateRuntime(t.Context(), accounts[1].ID, 120, domain.StatusRunning, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UpdateAccountRuntimeDerived(t.Context(), accounts[1].ID, domain.ProviderAWSLightsail, "AKIA-B", "ap-northeast-1", "tokyo-1", 953.674, false, 80, 40); err != nil {
+	if _, err := st.UpdateAccountRuntimeDerived(t.Context(), accounts[1].ID, domain.ProviderAWSLightsail, "AKIA-B", "ap-northeast-1", "tokyo-1", 953.674, false, 80, 40, ""); err != nil {
 		t.Fatal(err)
 	}
 	aliyunClient := &stubProvider{id: domain.ProviderAliyunCDT, usage: domain.UsageReading{UsedGB: 50, At: now}}

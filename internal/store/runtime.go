@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/wang4386/CDT-Monitor/internal/domain"
@@ -295,10 +296,10 @@ func (s *Store) AddTrafficHourlyForAccount(ctx context.Context, accountID int64,
 
 // UpdateAccountRuntimeDerived 仅在账号身份未变时持久化由 Provider API 推导的运行期字段：
 // auto_quota（套餐额度 GB，用于 max_traffic 为空时兜底）、static_ip、
-// traffic_in / traffic_out（仅 usage_split_in_out 为真的厂商写入）。
-func (s *Store) UpdateAccountRuntimeDerived(ctx context.Context, accountID int64, providerID, accessKeyID, regionID, instanceID string, autoQuota float64, staticIP bool, trafficIn, trafficOut float64) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE accounts SET auto_quota=?, static_ip=?, traffic_in=?, traffic_out=? WHERE id=? AND deleted_at=0 AND (CASE WHEN TRIM(provider)='' THEN 'aliyun_cdt' ELSE TRIM(provider) END)=? AND access_key_id=? AND region_id=? AND instance_id=?`,
-		autoQuota, boolInt(staticIP), trafficIn, trafficOut, accountID, provider.NormalizeProvider(providerID), accessKeyID, regionID, instanceID)
+// traffic_in / traffic_out（仅 usage_split_in_out 为真的厂商写入）、bundle_id。
+func (s *Store) UpdateAccountRuntimeDerived(ctx context.Context, accountID int64, providerID, accessKeyID, regionID, instanceID string, autoQuota float64, staticIP bool, trafficIn, trafficOut float64, bundleID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE accounts SET auto_quota=?, static_ip=?, traffic_in=?, traffic_out=?, bundle_id=? WHERE id=? AND deleted_at=0 AND (CASE WHEN TRIM(provider)='' THEN 'aliyun_cdt' ELSE TRIM(provider) END)=? AND access_key_id=? AND region_id=? AND instance_id=?`,
+		autoQuota, boolInt(staticIP), trafficIn, trafficOut, strings.TrimSpace(bundleID), accountID, provider.NormalizeProvider(providerID), accessKeyID, regionID, instanceID)
 	if err != nil {
 		return false, err
 	}

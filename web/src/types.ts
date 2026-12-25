@@ -111,6 +111,7 @@ export type AccountSummary = {
   traffic_in?: number
   traffic_out?: number
   static_ip?: boolean
+  monitored_pool?: string
   percentage: number
   threshold: number
   over_threshold: boolean
