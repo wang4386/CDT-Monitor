@@ -963,7 +963,7 @@ func (s *Server) clearLogs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) testNotification(w http.ResponseWriter, r *http.Request) {
 	channel := r.PathValue("channel")
-	if channel != "email" && channel != "telegram" && channel != "webhook" && channel != "wxpusher" {
+	if !domain.IsNotificationChannel(channel) {
 		writeError(w, http.StatusBadRequest, "invalid_channel", "invalid notification channel")
 		return
 	}
@@ -1264,23 +1264,10 @@ func applyConfigDefaults(config *domain.Config) {
 	if config.Backup.Retention == 0 {
 		config.Backup.Retention = 7
 	}
-	if config.Notifications.Email.Port == 0 {
-		config.Notifications.Email.Port = 465
-	}
-	if config.Notifications.Email.Security == "" {
-		config.Notifications.Email.Security = "ssl"
-	}
-	if config.Notifications.Telegram.ProxyType == "" {
-		config.Notifications.Telegram.ProxyType = "none"
-	}
-	if config.Notifications.Webhook.Method == "" {
-		config.Notifications.Webhook.Method = "GET"
-	}
-	if config.Notifications.Webhook.Type == "" {
-		config.Notifications.Webhook.Type = "JSON"
-	}
-	if config.Notifications.Webhook.Provider == "" {
-		config.Notifications.Webhook.Provider = "generic"
+	for _, spec := range domain.NotificationChannelSpecs() {
+		if spec.ApplyDefaults != nil {
+			spec.ApplyDefaults(&config.Notifications)
+		}
 	}
 }
 
@@ -1313,12 +1300,11 @@ func validateCronPair(startCron, stopCron string) error {
 
 func scrubConfig(config *domain.Config) {
 	config.AdminPassword = ""
-	config.Notifications.Email.Password = ""
-	config.Notifications.Telegram.Token = ""
-	config.Notifications.Telegram.ProxyPass = ""
-	config.Notifications.Webhook.Headers = ""
-	config.Notifications.Webhook.Secret = ""
-	config.Notifications.WxPusher.SPT = ""
+	for _, spec := range domain.NotificationChannelSpecs() {
+		if spec.Scrub != nil {
+			spec.Scrub(&config.Notifications)
+		}
+	}
 	config.Backup.WebDAVPassword = ""
 	config.Backup.FTPPassword = ""
 	for index := range config.Accounts {

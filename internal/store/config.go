@@ -16,15 +16,19 @@ import (
 
 const minAPIIntervalSeconds = 30
 
-var sensitiveSettings = map[string]bool{
-	"notify_password":        true,
-	"notify_tg_token":        true,
-	"notify_tg_proxy_pass":   true,
-	"notify_wh_headers":      true,
-	"notify_wh_secret":       true,
-	"notify_wxpusher_spt":    true,
-	"backup_webdav_password": true,
-	"backup_ftp_password":    true,
+var sensitiveSettings = buildSensitiveSettings()
+
+func buildSensitiveSettings() map[string]bool {
+	keys := map[string]bool{
+		"backup_webdav_password": true,
+		"backup_ftp_password":    true,
+	}
+	for _, spec := range domain.NotificationChannelSpecs() {
+		for _, key := range spec.SensitiveKeys {
+			keys[key] = true
+		}
+	}
+	return keys
 }
 
 func boolSetting(settings map[string]string, key string, fallback bool) bool {
@@ -45,6 +49,25 @@ func intSetting(settings map[string]string, key string, fallback int) int {
 		return fallback
 	}
 	return parsed
+}
+
+func optionalIntSetting(settings map[string]string, key string) *int {
+	value := strings.TrimSpace(settings[key])
+	if value == "" {
+		return nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return nil
+	}
+	return &parsed
+}
+
+func formatOptionalInt(value *int) string {
+	if value == nil {
+		return ""
+	}
+	return strconv.Itoa(*value)
 }
 
 func (s *Store) getSettings(ctx context.Context) (map[string]string, error) {
@@ -86,6 +109,18 @@ func (s *Store) GetConfig(ctx context.Context) (domain.Config, error) {
 	if apiInterval < minAPIIntervalSeconds {
 		apiInterval = minAPIIntervalSeconds
 	}
+	wxPusherMode := strings.TrimSpace(settings["notify_wxpusher_mode"])
+	if wxPusherMode == "" {
+		wxPusherMode = domain.WxPusherModeSPT
+	}
+	barkServerURL := strings.TrimSpace(settings["notify_bark_server_url"])
+	if barkServerURL == "" {
+		barkServerURL = domain.DefaultBarkServerURL
+	}
+	barkGroup := strings.TrimSpace(settings["notify_bark_group"])
+	if barkGroup == "" {
+		barkGroup = domain.DefaultBarkGroup
+	}
 	config := domain.Config{
 		TrafficThreshold:   intSetting(settings, "traffic_threshold", 95),
 		EnableScheduleMail: boolSetting(settings, "enable_schedule_email", false),
@@ -117,6 +152,9 @@ func (s *Store) GetConfig(ctx context.Context) (domain.Config, error) {
 		},
 		Notifications: domain.NotificationConfig{
 			Email: domain.EmailConfig{
+				// Keep missing notify_email_enabled defaulting to true to preserve
+				// legacy databases that configured SMTP before the toggle existed.
+				// Fresh installs via the UI explicitly save "false".
 				Enabled:            boolSetting(settings, "notify_email_enabled", true),
 				To:                 valueOr(settings, "notify_email", ""),
 				Host:               valueOr(settings, "notify_host", ""),
@@ -140,9 +178,41 @@ func (s *Store) GetConfig(ctx context.Context) (domain.Config, error) {
 				ProxyConfigured: settings["notify_tg_proxy_pass"] != "",
 			},
 			WxPusher: domain.WxPusherConfig{
-				Enabled:       boolSetting(settings, "notify_wxpusher_enabled", false),
-				SPT:           settings["notify_wxpusher_spt"],
-				SPTConfigured: settings["notify_wxpusher_spt"] != "",
+				Enabled:            boolSetting(settings, "notify_wxpusher_enabled", false),
+				Mode:               wxPusherMode,
+				SPT:                settings["notify_wxpusher_spt"],
+				SPTConfigured:      settings["notify_wxpusher_spt"] != "",
+				AppToken:           settings["notify_wxpusher_app_token"],
+				AppTokenConfigured: settings["notify_wxpusher_app_token"] != "",
+				UIDs:               settings["notify_wxpusher_uids"],
+			},
+			Gotify: domain.GotifyConfig{
+				Enabled:         boolSetting(settings, "notify_gotify_enabled", false),
+				ServerURL:       strings.TrimSpace(settings["notify_gotify_server_url"]),
+				Token:           settings["notify_gotify_token"],
+				TokenConfigured: settings["notify_gotify_token"] != "",
+				Priority:        optionalIntSetting(settings, "notify_gotify_priority"),
+			},
+			Bark: domain.BarkConfig{
+				Enabled:             boolSetting(settings, "notify_bark_enabled", false),
+				ServerURL:           barkServerURL,
+				DeviceKey:           settings["notify_bark_device_key"],
+				DeviceKeyConfigured: settings["notify_bark_device_key"] != "",
+				Group:               barkGroup,
+				Sound:               strings.TrimSpace(settings["notify_bark_sound"]),
+				Level:               strings.TrimSpace(settings["notify_bark_level"]),
+			},
+			DingTalk: domain.DingTalkConfig{
+				Enabled:               boolSetting(settings, "notify_dingtalk_enabled", false),
+				AccessToken:           settings["notify_dingtalk_access_token"],
+				AccessTokenConfigured: settings["notify_dingtalk_access_token"] != "",
+				Secret:                settings["notify_dingtalk_secret"],
+				SecretConfigured:      settings["notify_dingtalk_secret"] != "",
+			},
+			WeCom: domain.WeComConfig{
+				Enabled:       boolSetting(settings, "notify_wecom_enabled", false),
+				Key:           settings["notify_wecom_key"],
+				KeyConfigured: settings["notify_wecom_key"] != "",
 			},
 			Webhook: domain.WebhookConfig{
 				Enabled:          boolSetting(settings, "notify_wh_enabled", false),
@@ -207,8 +277,12 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 	if config.Timezone == "" {
 		config.Timezone = "Asia/Shanghai"
 	}
-	if wp := config.Notifications.WxPusher; wp.SPT != "" && !wp.ValidSPT() {
-		return errors.New("invalid WxPusher SPT")
+	for _, spec := range domain.NotificationChannelSpecs() {
+		if spec.Validate != nil {
+			if err := spec.Validate(config.Notifications); err != nil {
+				return err
+			}
+		}
 	}
 	if setup && len(config.AdminPassword) < 10 {
 		return errors.New("administrator password must be at least 10 characters")
@@ -228,47 +302,59 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 		}
 
 		values := map[string]string{
-			"traffic_threshold":       strconv.Itoa(config.TrafficThreshold),
-			"enable_schedule_email":   strconv.FormatBool(config.EnableScheduleMail),
-			"shutdown_mode":           config.ShutdownMode,
-			"threshold_action":        config.ThresholdAction,
-			"keep_alive":              strconv.FormatBool(config.KeepAlive),
-			"api_interval":            strconv.Itoa(config.APIInterval),
-			"enable_billing":          strconv.FormatBool(config.EnableBilling),
-			"timezone":                config.Timezone,
-			"enable_daily_report":     strconv.FormatBool(config.EnableDailyReport),
-			"daily_report_time":       config.DailyReportTime,
-			"notify_email_enabled":    strconv.FormatBool(config.Notifications.Email.Enabled),
-			"notify_email":            config.Notifications.Email.To,
-			"notify_host":             config.Notifications.Email.Host,
-			"notify_port":             strconv.Itoa(config.Notifications.Email.Port),
-			"notify_username":         config.Notifications.Email.Username,
-			"notify_secure":           config.Notifications.Email.Security,
-			"notify_tg_enabled":       strconv.FormatBool(config.Notifications.Telegram.Enabled),
-			"notify_tg_chat_id":       config.Notifications.Telegram.ChatID,
-			"notify_tg_proxy_type":    config.Notifications.Telegram.ProxyType,
-			"notify_tg_proxy_url":     config.Notifications.Telegram.ProxyURL,
-			"notify_tg_proxy_ip":      config.Notifications.Telegram.ProxyIP,
-			"notify_tg_proxy_port":    config.Notifications.Telegram.ProxyPort,
-			"notify_tg_proxy_user":    config.Notifications.Telegram.ProxyUser,
-			"notify_wxpusher_enabled": strconv.FormatBool(config.Notifications.WxPusher.Enabled),
-			"notify_wh_enabled":       strconv.FormatBool(config.Notifications.Webhook.Enabled),
-			"notify_wh_url":           config.Notifications.Webhook.URL,
-			"notify_wh_method":        config.Notifications.Webhook.Method,
-			"notify_wh_request_type":  config.Notifications.Webhook.Type,
-			"notify_wh_body":          config.Notifications.Webhook.Body,
-			"notify_wh_provider":      config.Notifications.Webhook.Provider,
-			"backup_webdav_enabled":   strconv.FormatBool(config.Backup.WebDAVEnabled),
-			"backup_webdav_url":       config.Backup.WebDAVURL,
-			"backup_webdav_dir":       config.Backup.WebDAVDir,
-			"backup_webdav_username":  config.Backup.WebDAVUsername,
-			"backup_ftp_enabled":      strconv.FormatBool(config.Backup.FTPEnabled),
-			"backup_ftp_host":         config.Backup.FTPHost,
-			"backup_ftp_dir":          config.Backup.FTPDir,
-			"backup_ftp_username":     config.Backup.FTPUsername,
-			"backup_schedule_enabled": strconv.FormatBool(config.Backup.ScheduleEnabled),
-			"backup_schedule_time":    config.Backup.ScheduleTime,
-			"backup_retention":        strconv.Itoa(config.Backup.Retention),
+			"traffic_threshold":        strconv.Itoa(config.TrafficThreshold),
+			"enable_schedule_email":    strconv.FormatBool(config.EnableScheduleMail),
+			"shutdown_mode":            config.ShutdownMode,
+			"threshold_action":         config.ThresholdAction,
+			"keep_alive":               strconv.FormatBool(config.KeepAlive),
+			"api_interval":             strconv.Itoa(config.APIInterval),
+			"enable_billing":           strconv.FormatBool(config.EnableBilling),
+			"timezone":                 config.Timezone,
+			"enable_daily_report":      strconv.FormatBool(config.EnableDailyReport),
+			"daily_report_time":        config.DailyReportTime,
+			"notify_email_enabled":     strconv.FormatBool(config.Notifications.Email.Enabled),
+			"notify_email":             config.Notifications.Email.To,
+			"notify_host":              config.Notifications.Email.Host,
+			"notify_port":              strconv.Itoa(config.Notifications.Email.Port),
+			"notify_username":          config.Notifications.Email.Username,
+			"notify_secure":            config.Notifications.Email.Security,
+			"notify_tg_enabled":        strconv.FormatBool(config.Notifications.Telegram.Enabled),
+			"notify_tg_chat_id":        config.Notifications.Telegram.ChatID,
+			"notify_tg_proxy_type":     config.Notifications.Telegram.ProxyType,
+			"notify_tg_proxy_url":      config.Notifications.Telegram.ProxyURL,
+			"notify_tg_proxy_ip":       config.Notifications.Telegram.ProxyIP,
+			"notify_tg_proxy_port":     config.Notifications.Telegram.ProxyPort,
+			"notify_tg_proxy_user":     config.Notifications.Telegram.ProxyUser,
+			"notify_wxpusher_enabled":  strconv.FormatBool(config.Notifications.WxPusher.Enabled),
+			"notify_wxpusher_mode":     config.Notifications.WxPusher.EffectiveMode(),
+			"notify_wxpusher_uids":     strings.TrimSpace(config.Notifications.WxPusher.UIDs),
+			"notify_gotify_enabled":    strconv.FormatBool(config.Notifications.Gotify.Enabled),
+			"notify_gotify_server_url": strings.TrimSpace(config.Notifications.Gotify.ServerURL),
+			"notify_gotify_priority":   formatOptionalInt(config.Notifications.Gotify.Priority),
+			"notify_bark_enabled":      strconv.FormatBool(config.Notifications.Bark.Enabled),
+			"notify_bark_server_url":   strings.TrimSpace(config.Notifications.Bark.ServerURL),
+			"notify_bark_group":        strings.TrimSpace(config.Notifications.Bark.Group),
+			"notify_bark_sound":        strings.TrimSpace(config.Notifications.Bark.Sound),
+			"notify_bark_level":        strings.TrimSpace(config.Notifications.Bark.Level),
+			"notify_dingtalk_enabled":  strconv.FormatBool(config.Notifications.DingTalk.Enabled),
+			"notify_wecom_enabled":     strconv.FormatBool(config.Notifications.WeCom.Enabled),
+			"notify_wh_enabled":        strconv.FormatBool(config.Notifications.Webhook.Enabled),
+			"notify_wh_url":            config.Notifications.Webhook.URL,
+			"notify_wh_method":         config.Notifications.Webhook.Method,
+			"notify_wh_request_type":   config.Notifications.Webhook.Type,
+			"notify_wh_body":           config.Notifications.Webhook.Body,
+			"notify_wh_provider":       config.Notifications.Webhook.Provider,
+			"backup_webdav_enabled":    strconv.FormatBool(config.Backup.WebDAVEnabled),
+			"backup_webdav_url":        config.Backup.WebDAVURL,
+			"backup_webdav_dir":        config.Backup.WebDAVDir,
+			"backup_webdav_username":   config.Backup.WebDAVUsername,
+			"backup_ftp_enabled":       strconv.FormatBool(config.Backup.FTPEnabled),
+			"backup_ftp_host":          config.Backup.FTPHost,
+			"backup_ftp_dir":           config.Backup.FTPDir,
+			"backup_ftp_username":      config.Backup.FTPUsername,
+			"backup_schedule_enabled":  strconv.FormatBool(config.Backup.ScheduleEnabled),
+			"backup_schedule_time":     config.Backup.ScheduleTime,
+			"backup_retention":         strconv.Itoa(config.Backup.Retention),
 		}
 		for key, value := range values {
 			if err := putSettingTx(ctx, tx, key, value); err != nil {
@@ -276,14 +362,20 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			}
 		}
 		for key, value := range map[string]string{
-			"notify_password":        config.Notifications.Email.Password,
-			"notify_tg_token":        config.Notifications.Telegram.Token,
-			"notify_tg_proxy_pass":   config.Notifications.Telegram.ProxyPass,
-			"notify_wh_headers":      config.Notifications.Webhook.Headers,
-			"notify_wh_secret":       config.Notifications.Webhook.Secret,
-			"notify_wxpusher_spt":    strings.TrimSpace(config.Notifications.WxPusher.SPT),
-			"backup_webdav_password": config.Backup.WebDAVPassword,
-			"backup_ftp_password":    config.Backup.FTPPassword,
+			"notify_password":              config.Notifications.Email.Password,
+			"notify_tg_token":              config.Notifications.Telegram.Token,
+			"notify_tg_proxy_pass":         config.Notifications.Telegram.ProxyPass,
+			"notify_wh_headers":            config.Notifications.Webhook.Headers,
+			"notify_wh_secret":             config.Notifications.Webhook.Secret,
+			"notify_wxpusher_spt":          strings.TrimSpace(config.Notifications.WxPusher.SPT),
+			"notify_wxpusher_app_token":    strings.TrimSpace(config.Notifications.WxPusher.AppToken),
+			"notify_gotify_token":          strings.TrimSpace(config.Notifications.Gotify.Token),
+			"notify_bark_device_key":       strings.TrimSpace(config.Notifications.Bark.DeviceKey),
+			"notify_dingtalk_access_token": strings.TrimSpace(config.Notifications.DingTalk.AccessToken),
+			"notify_dingtalk_secret":       strings.TrimSpace(config.Notifications.DingTalk.Secret),
+			"notify_wecom_key":             strings.TrimSpace(config.Notifications.WeCom.Key),
+			"backup_webdav_password":       config.Backup.WebDAVPassword,
+			"backup_ftp_password":          config.Backup.FTPPassword,
 		} {
 			if value == "" {
 				continue

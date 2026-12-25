@@ -1,11 +1,11 @@
 import { Children, cloneElement, isValidElement, lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import type { CSSProperties, ReactElement } from 'react'
+import type { CSSProperties, ReactElement, RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import {
 	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, Blocks, CalendarClock, CalendarDays, Check, ChevronDown, ChevronRight, CircleDollarSign,
 	  Clock3, Cloud, Copy, Database, ExternalLink, Eye, EyeOff, FileClock, FileText, Fingerprint, Gauge,
 	  Globe2, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin, Waypoints,
-  Mail, Menu, Play, Plus, Power, RefreshCw, Save, Search, Server, Settings, ShieldCheck, SquareTerminal,
+  Mail, Menu, MessageSquare, BellRing, Bot, Building2, Play, Plus, Power, Radio, RefreshCw, Save, Search, Send, Server, Settings, ShieldCheck, SquareTerminal,
   Trash2, UserCog, Webhook, X, Zap,
 } from 'lucide-react'
 import { APIError, api, fetchLatestReleaseFromGitHub, waitForJob } from './api'
@@ -15,7 +15,7 @@ import { BackupSettings } from './BackupSettings'
 import { ExtensionsSettings, type ExtensionStatus } from './ExtensionsSettings'
 import { TerminalSettings } from './TerminalSettings'
 import { decodeCreationOptions, decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
-import { ElegantSelect, Field, Segmented, SelectField, ToggleRow, type SelectOption } from './controls'
+import { Field, Segmented, SelectField, ToggleRow, type SelectOption } from './controls'
 import { OSIconGlyph, resolveOSIcon } from './osIcons'
 import { AnimatedNumber } from './motion/AnimatedNumber'
 import { Presence } from './motion/Presence'
@@ -28,6 +28,18 @@ import {
   LIGHTSAIL_PROVIDER_ID, anyAccountSupports, capabilitiesOf, defaultProviders,
   isLightsailEnabled, isProviderDisabled, providerMetaOf, providerOptions, regionOptions,
 } from './providers'
+import {
+  type LegacyMigrationChannelId,
+  type NotificationChannelId,
+  detectLegacyWebhookMigration,
+  getNotificationChannelMeta,
+  getNotificationChannelStatus,
+  getNotificationSummary,
+  getVisibleNotificationGroups,
+  normalizeNotifications,
+  parseLegacyWebhookForChannel,
+} from './notificationChannels'
+import './notifications.css'
 
 type Phase = 'loading' | 'setup' | 'login' | 'dashboard' | 'fatal'
 type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string; leaving?: boolean }
@@ -1240,16 +1252,140 @@ function DailyReportNote({ time }: { time?: string }) {
   return <p className="report-time-note"><Info size={15} aria-hidden="true" /><span>每日 <strong>{time || '00:00'}</strong> 推送前 24 小时的流量与账单；同一时间的普通日报合并发送。</span></p>
 }
 
+const gotifyPriorityOptions: SelectOption[] = [
+  { value: '', label: '使用应用默认' },
+  { value: '0', label: '0', meta: '无通知' },
+  { value: '1', label: '1' },
+  { value: '2', label: '2' },
+  { value: '3', label: '3' },
+  { value: '4', label: '4', meta: '响铃' },
+  { value: '5', label: '5', meta: '响铃' },
+  { value: '6', label: '6', meta: '响铃' },
+  { value: '7', label: '7', meta: '响铃' },
+  { value: '8', label: '8', meta: '响铃+振动' },
+  { value: '9', label: '9', meta: '响铃+振动' },
+  { value: '10', label: '10', meta: '响铃+振动' },
+]
+
+const barkLevelOptions: SelectOption[] = [
+  { value: '', label: '默认' },
+  { value: 'active', label: '主动', meta: 'active' },
+  { value: 'timeSensitive', label: '时效性', meta: 'timeSensitive' },
+  { value: 'passive', label: '被动', meta: 'passive' },
+]
+
+function notificationChannelIcon(id: NotificationChannelId) {
+  if (id === 'email') return <Mail size={18} aria-hidden="true" />
+  if (id === 'telegram') return <Zap size={18} aria-hidden="true" />
+  if (id === 'gotify') return <Radio size={18} aria-hidden="true" />
+  if (id === 'bark') return <BellRing size={18} aria-hidden="true" />
+  if (id === 'wxpusher') return <MessageSquare size={18} aria-hidden="true" />
+  if (id === 'dingtalk') return <Bot size={18} aria-hidden="true" />
+  if (id === 'wecom') return <Building2 size={18} aria-hidden="true" />
+  return <Webhook size={18} aria-hidden="true" />
+}
+
 function NotificationSettings({ config, onChange, notify }: { config: Config; onChange: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
-  const [channel, setChannel] = useState<'email' | 'telegram' | 'webhook' | 'wxpusher'>('email')
-  const [testing, setTesting] = useState(false)
+  const [channel, setChannel] = useState<NotificationChannelId>('email')
+  const [mobileView, setMobileView] = useState<'list' | 'detail'>('list')
+  const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 640px)').matches)
+  const [testingByChannel, setTestingByChannel] = useState<Partial<Record<NotificationChannelId, boolean>>>({})
   const [testingDaily, setTestingDaily] = useState(false)
+  const webhookBodyRef = useRef<HTMLTextAreaElement>(null)
+  const detailHeadingRef = useRef<HTMLHeadingElement>(null)
+  const channelButtonRefs = useRef<Partial<Record<NotificationChannelId, HTMLButtonElement | null>>>({})
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 640px)')
+    const sync = () => setIsMobile(mq.matches)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [])
+
+  const n = normalizeNotifications(config.notifications)
+  const visibleGroups = getVisibleNotificationGroups()
+  const summary = getNotificationSummary(n)
+  const activeMeta = getNotificationChannelMeta(channel)
+  const activeStatus = getNotificationChannelStatus(activeMeta, n)
+  const legacyMigration = detectLegacyWebhookMigration(n)
+  const legacyMeta = legacyMigration ? getNotificationChannelMeta(legacyMigration) : null
+  const showMigrationBanner = Boolean(legacyMigration && (channel === 'webhook' || channel === legacyMigration))
+  const dailyDisabled = testingDaily || summary.readyCount === 0
+  const dailySubtext = summary.readyCount > 0
+    ? `将发往：${summary.readyChannels.map((item) => item.label).join('、')}`
+    : '请先启用至少一个配置完整的通道'
+
+  const updateChannel = <K extends NotificationChannelId>(id: K, patch: Partial<Config['notifications'][K]>) => {
+    onChange({
+      ...config,
+      notifications: {
+        ...n,
+        [id]: { ...n[id], ...patch },
+      },
+    })
+  }
+  const updateWebhook = (patch: Partial<typeof n.webhook>) => updateChannel('webhook', patch)
+  const updateGotify = (patch: Partial<typeof n.gotify>) => updateChannel('gotify', patch)
+  const updateBark = (patch: Partial<typeof n.bark>) => updateChannel('bark', patch)
+  const updateWxPusher = (patch: Partial<typeof n.wxpusher>) => updateChannel('wxpusher', patch)
+  const updateDingTalk = (patch: Partial<typeof n.dingtalk>) => updateChannel('dingtalk', patch)
+  const updateWeCom = (patch: Partial<typeof n.wecom>) => updateChannel('wecom', patch)
+
+  const selectChannel = (id: NotificationChannelId) => {
+    setChannel(id)
+    if (isMobile) {
+      setMobileView('detail')
+      window.requestAnimationFrame(() => detailHeadingRef.current?.focus())
+    }
+  }
+  const prefillLegacyMigration = (target: LegacyMigrationChannelId) => {
+    const targetMeta = getNotificationChannelMeta(target)
+    const parsed = parseLegacyWebhookForChannel(target, n.webhook)
+    if (parsed.ok) {
+      if (parsed.channel === 'bark') updateBark(parsed.patch)
+      else if (parsed.channel === 'dingtalk') updateDingTalk(parsed.patch)
+      else if (parsed.channel === 'wxpusher') updateWxPusher({ ...parsed.patch, mode: 'app' })
+      else updateWeCom(parsed.patch)
+    } else if (target === 'wxpusher') {
+      updateWxPusher({ mode: 'app' })
+    }
+    selectChannel(target)
+    if (!parsed.ok) {
+      notify(
+        target === 'wxpusher'
+          ? '未能自动解析旧版 WxPusher Webhook 配置，已切换到应用推送模式，请手动填写'
+          : `未能自动解析旧版 ${targetMeta.label} Webhook 配置，请手动填写`,
+        'info',
+      )
+      return
+    }
+    if (parsed.channel === 'wxpusher') {
+      const missingAppToken = !parsed.patch.app_token && !n.wxpusher.app_token_configured
+      const missingUIDs = !parsed.patch.uids
+      if (missingAppToken || missingUIDs) {
+        const missingLabel = [missingAppToken && 'App Token', missingUIDs && 'UID 列表'].filter(Boolean).join('、')
+        notify(`已切换到 WxPusher 应用推送模式并预填可解析字段；${missingLabel}未能自动提取，请手动填写`, 'info')
+        return
+      }
+    }
+    if (parsed.channel === 'dingtalk' && n.webhook.secret_configured && !parsed.patch.secret) {
+      notify('已预填钉钉 Access Token；原加签密钥已加密保存无法读取，请手动补填后核对并测试', 'info')
+      return
+    }
+    notify(`已预填 ${targetMeta.label} 字段（未保存、未关闭旧 Webhook），请核对参数并测试后再保存`, 'info')
+  }
+  const backToList = () => {
+    setMobileView('list')
+    window.requestAnimationFrame(() => channelButtonRefs.current[channel]?.focus())
+  }
+
   const testDailyReport = async () => {
     setTestingDaily(true)
     try {
       await api('/api/v1/notifications/daily-report', {
         method: 'POST',
-        body: JSON.stringify({ notifications: config.notifications }),
+        body: JSON.stringify({ notifications: n }),
       })
       notify('日报测试已发送至已启用的通知渠道', 'success')
     } catch (error) {
@@ -1258,80 +1394,492 @@ function NotificationSettings({ config, onChange, notify }: { config: Config; on
       setTestingDaily(false)
     }
   }
-  const [template, setTemplate] = useState('')
-  const [modal, setModal] = useState<{ provider: string; name: string } | null>(null)
-  const [form, setForm] = useState({ key: '', appToken: '', uid: '', token: '', secret: '' })
-  const test = async () => {
-    setTesting(true)
+
+  const testChannel = async (target: NotificationChannelId) => {
+    const meta = getNotificationChannelMeta(target)
+    setTestingByChannel((current) => ({ ...current, [target]: true }))
     try {
       // Send the unsaved form; do not enqueue preview credentials into a persistent job.
-      await api(`/api/v1/notifications/test/${channel}`, {
+      await api(`/api/v1/notifications/test/${target}`, {
         method: 'POST',
-        body: JSON.stringify({ notifications: { [channel]: config.notifications[channel] } }),
+        body: JSON.stringify({ notifications: { [target]: n[target] } }),
       })
-      notify(channel === 'wxpusher' ? 'WxPusher 已受理，请在客户端核对收件' : '测试通知已送达', 'success')
+      notify(meta.testAcceptedHint, 'success')
+    } catch (error) {
+      notify(error instanceof Error ? `${meta.label} 测试失败：${error.message}` : `${meta.label} 测试失败`, 'error')
+    } finally {
+      setTestingByChannel((current) => ({ ...current, [target]: false }))
     }
-    catch (error) { notify(error instanceof Error ? error.message : '测试失败', 'error') }
-    finally { setTesting(false) }
   }
-  const n = config.notifications
-  const updateWebhook = (patch: Partial<typeof n.webhook>) => onChange({ ...config, notifications: { ...n, webhook: { ...n.webhook, ...patch } } })
-  const openTemplate = (provider: string) => {
-    if (!provider) return
-    const names: Record<string, string> = { bark: 'Bark', wxpusher: 'WxPusher', dingtalk: '钉钉群机器人', wecom: '微信群机器人' }
-    setForm({ key: '', appToken: '', uid: '', token: '', secret: '' })
-    setModal({ provider, name: names[provider] })
-    setTemplate('')
-  }
-  const applyTemplate = () => {
-    if (!modal) return
-    const { provider } = modal
-    if ((provider === 'bark' || provider === 'wecom') && !form.key) return notify('请填写 Key', 'error')
-    if (provider === 'wxpusher' && (!form.appToken || !form.uid)) return notify('请填写 AppToken 和 UID', 'error')
-    if (provider === 'dingtalk' && !form.token) return notify('请填写机器人 Access Token', 'error')
-    const common = { enabled: true, provider, secret: form.secret || '' }
-    if (provider === 'bark') updateWebhook({ ...common, method: 'GET', request_type: 'JSON', headers: '', url: `https://api.day.app/${encodeURIComponent(form.key)}/#TITLE#/#MSG#`, body: '' })
-    if (provider === 'wxpusher') updateWebhook({ ...common, method: 'POST', request_type: 'JSON', headers: '', url: 'https://wxpusher.zjiecode.com/api/send/message', body: JSON.stringify({ appToken: form.appToken, content: '#MSG#', summary: '#TITLE#', contentType: 1, uids: [form.uid] }, null, 2) })
-    if (provider === 'dingtalk') updateWebhook({ ...common, method: 'POST', request_type: 'JSON', headers: '', url: `https://oapi.dingtalk.com/robot/send?access_token=${encodeURIComponent(form.token)}`, body: JSON.stringify({ msgtype: 'text', text: { content: '#MSG#' } }, null, 2) })
-    if (provider === 'wecom') updateWebhook({ ...common, method: 'POST', request_type: 'JSON', headers: '', url: `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=${encodeURIComponent(form.key)}`, body: JSON.stringify({ msgtype: 'text', text: { content: '#MSG#' } }, null, 2) })
-    setChannel('webhook'); setModal(null); notify(`${modal.name} 模板已生成，请检查后保存`, 'success')
-  }
-  return <div className="settings-section"><SectionTitle icon={<Bell />} title="通知通道" subtitle="DELIVERY CHANNELS" />
-    <div className="channel-tabs"><button className={channel === 'email' ? 'active' : ''} onClick={() => setChannel('email')}><Mail />Email</button><button className={channel === 'telegram' ? 'active' : ''} onClick={() => setChannel('telegram')}><Zap />Telegram</button><button className={channel === 'webhook' ? 'active' : ''} onClick={() => setChannel('webhook')}><Webhook />Webhook</button><button className={channel === 'wxpusher' ? 'active' : ''} onClick={() => setChannel('wxpusher')}><Bell />WxPusher</button></div>
-    {channel === 'webhook' && <><WebhookVariablePicker body={n.webhook.body} onBodyChange={(body) => updateWebhook({ body })} /><div className="webhook-template-bar"><div><b>快速生成 Webhook</b><small>选择渠道后填写关键配置</small></div><ElegantSelect id="webhook-template" value={template} options={[{ value: '', label: '手工配置' }, { value: 'bark', label: 'Bark' }, { value: 'wxpusher', label: 'WxPusher' }, { value: 'dingtalk', label: '钉钉群机器人' }, { value: 'wecom', label: '微信群机器人' }]} onChange={openTemplate} searchable={false} searchPlaceholder="" /></div></>}
-    {channel === 'email' && <div className="form-grid settings-form"><ToggleRow title="启用 Email" icon={<Mail />} checked={n.email.enabled} onChange={(enabled) => onChange({ ...config, notifications: { ...n, email: { ...n.email, enabled } } })} /><Field label="接收邮箱"><input type="email" value={n.email.to} onChange={(event) => onChange({ ...config, notifications: { ...n, email: { ...n.email, to: event.target.value } } })} /></Field><Field label="SMTP Host"><input value={n.email.host} onChange={(event) => onChange({ ...config, notifications: { ...n, email: { ...n.email, host: event.target.value } } })} /></Field><Field label="端口"><input type="number" value={n.email.port} onChange={(event) => onChange({ ...config, notifications: { ...n, email: { ...n.email, port: Number(event.target.value) } } })} /></Field><SelectField label="安全模式" value={n.email.security} options={[{ value: 'ssl', label: 'SSL' }, { value: 'tls', label: 'STARTTLS' }, { value: 'none', label: '无' }]} onChange={(value) => onChange({ ...config, notifications: { ...n, email: { ...n.email, security: value } } })} /><Field label="用户名"><input value={n.email.username} onChange={(event) => onChange({ ...config, notifications: { ...n, email: { ...n.email, username: event.target.value } } })} /></Field><Field label={`密码${n.email.password_configured ? ' · 已配置' : ''}`}><input type="password" value={n.email.password || ''} placeholder={n.email.password_configured ? '留空保持不变' : ''} onChange={(event) => onChange({ ...config, notifications: { ...n, email: { ...n.email, password: event.target.value } } })} /></Field></div>}
-    {channel === 'telegram' && <div className="form-grid settings-form"><ToggleRow title="启用 Telegram" icon={<Zap />} checked={n.telegram.enabled} onChange={(enabled) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, enabled } } })} /><Field label={`Bot Token${n.telegram.token_configured ? ' · 已配置' : ''}`}><input type="password" value={n.telegram.token || ''} placeholder={n.telegram.token_configured ? '留空保持不变' : ''} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, token: event.target.value } } })} /></Field><Field label="Chat ID"><input value={n.telegram.chat_id} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, chat_id: event.target.value } } })} /></Field><SelectField label="代理类型" value={n.telegram.proxy_type} options={[{ value: 'none', label: '直连' }, { value: 'custom', label: '自定义反代' }, { value: 'socks5', label: 'SOCKS5' }]} onChange={(value) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, proxy_type: value } } })} />{n.telegram.proxy_type === 'custom' && <Field label="反代 URL"><input value={n.telegram.proxy_url} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, proxy_url: event.target.value } } })} /></Field>}{n.telegram.proxy_type === 'socks5' && <><Field label="代理 IP"><input value={n.telegram.proxy_ip} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, proxy_ip: event.target.value } } })} /></Field><Field label="代理端口"><input value={n.telegram.proxy_port} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, proxy_port: event.target.value } } })} /></Field><Field label="代理账号"><input value={n.telegram.proxy_user} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, proxy_user: event.target.value } } })} /></Field><Field label={`代理密码${n.telegram.proxy_password_configured ? ' · 已配置' : ''}`}><input type="password" value={n.telegram.proxy_pass || ''} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, proxy_pass: event.target.value } } })} /></Field></>}</div>}
-    {channel === 'webhook' && <div className="form-grid settings-form"><ToggleRow title="启用 Webhook" icon={<Webhook />} checked={n.webhook.enabled} onChange={(enabled) => updateWebhook({ enabled })} /><Field label="Webhook URL"><input value={n.webhook.url} onChange={(event) => updateWebhook({ url: event.target.value })} /></Field>{n.webhook.provider === 'dingtalk' && <Field label={`钉钉加签密钥${n.webhook.secret_configured ? ' · 已配置' : ''}`}><input type="password" value={n.webhook.secret || ''} placeholder={n.webhook.secret_configured ? '留空保持不变' : '可选'} onChange={(event) => updateWebhook({ secret: event.target.value })} /></Field>}<SelectField label="请求方式" value={n.webhook.method} options={[{ value: 'GET', label: 'GET' }, { value: 'POST', label: 'POST' }]} onChange={(value) => updateWebhook({ method: value })} /><SelectField label="请求类型" value={n.webhook.request_type} options={[{ value: 'JSON', label: 'JSON' }, { value: 'FORM', label: 'FORM' }]} onChange={(value) => updateWebhook({ request_type: value })} /><Field label="自定义 Headers"><textarea value={n.webhook.headers || ''} onChange={(event) => updateWebhook({ headers: event.target.value })} placeholder='{"Authorization":"Bearer …"}' /></Field><Field label="Body 模板"><textarea value={n.webhook.body} onChange={(event) => updateWebhook({ body: event.target.value })} placeholder='{"title":"#TITLE#","message":"#MSG#"}' /></Field></div>}
-    {channel === 'wxpusher' && <div className="form-grid settings-form">
-      <ToggleRow title="启用 WxPusher 个人推送" icon={<Bell />} checked={n.wxpusher.enabled} onChange={(enabled) => onChange({ ...config, notifications: { ...n, wxpusher: { ...n.wxpusher, enabled } } })} />
-      <Field label={`个人推送令牌 SPT${n.wxpusher.spt_configured ? ' · 已配置' : ''}`}>
-        <input type="password" autoComplete="new-password" value={n.wxpusher.spt || ''} placeholder={n.wxpusher.spt_configured ? '留空保持不变' : '在 WxPusher 客户端获取 SPT'} onChange={(event) => onChange({ ...config, notifications: { ...n, wxpusher: { ...n.wxpusher, spt: event.target.value } } })} />
-      </Field>
-      <small>启用后，通知正文和已开启的日报将发送到 WxPusher。请仅使用自己的 SPT。</small>
-    </div>}
-    <div className="notification-action-row">
-      <button className="button button--secondary" disabled={testing} onClick={() => void test()}>{testing ? <LoaderCircle className="spin" /> : <Bell />}发送测试</button>
-      <button className="button button--secondary" disabled={testingDaily} onClick={() => void testDailyReport()}>{testingDaily ? <LoaderCircle className="spin" /> : <FileText />}发送日报测试</button>
+
+  const activeTesting = Boolean(testingByChannel[activeMeta.id])
+  const wxPusherMode = n.wxpusher.mode === 'app' ? 'app' : 'spt'
+  const gotifyPriorityValue = n.gotify.priority === undefined || n.gotify.priority === null ? '' : String(n.gotify.priority)
+  const dailyButton = (
+    <button type="button" className="button button--secondary button--small" disabled={dailyDisabled} onClick={() => void testDailyReport()}>
+      {testingDaily ? <LoaderCircle className="spin" aria-hidden="true" /> : <FileText aria-hidden="true" />}
+      <span>发送日报测试</span>
+    </button>
+  )
+
+  return (
+    <div className="settings-section notify-section" data-mobile-view={mobileView}>
+      <header className="notify-header">
+        <div className="notify-header__main">
+          <SectionTitle icon={<Bell />} title="通知通道" subtitle="DELIVERY CHANNELS" />
+          <p className="notify-summary" aria-live="polite">
+            {summary.readyCount === 0 && summary.incompleteCount === 0 ? (
+              <span className="notify-summary__item notify-summary__item--muted"><i className="notify-dot" aria-hidden="true" />0 就绪 · 尚未启用通道</span>
+            ) : (
+              <>
+                <span className="notify-summary__item notify-summary__item--ready"><i className="notify-dot notify-dot--ready" aria-hidden="true" />{summary.readyCount} 就绪</span>
+                {summary.incompleteCount > 0 && (
+                  <>
+                    <span className="notify-summary__sep" aria-hidden="true">·</span>
+                    <span className="notify-summary__item notify-summary__item--incomplete"><i className="notify-dot notify-dot--incomplete" aria-hidden="true" />{summary.incompleteCount} 缺配置</span>
+                  </>
+                )}
+              </>
+            )}
+          </p>
+        </div>
+        <div className="notify-header__daily">
+          {dailyButton}
+          <p className="notify-header__daily-note">{dailySubtext}</p>
+        </div>
+      </header>
+
+      <div className="notify-layout" data-mobile-view={mobileView}>
+        <nav className="notify-sidebar" aria-label="通知通道列表">
+          {visibleGroups.map(({ group, channels }) => (
+            <div className="notify-group" key={group.id}>
+              {group.dividerBefore && <div className="notify-group__divider" role="separator" />}
+              {group.label && <p className="notify-group__label">{group.label}</p>}
+              {channels.map((meta) => {
+                const status = getNotificationChannelStatus(meta, n)
+                const active = meta.id === channel
+                return (
+                  <button
+                    type="button"
+                    key={meta.id}
+                    ref={(element) => { channelButtonRefs.current[meta.id] = element }}
+                    className={`notify-channel-item ${active ? 'is-active' : ''}`}
+                    aria-current={active && !isMobile ? 'true' : undefined}
+                    onClick={() => selectChannel(meta.id)}
+                  >
+                    <i className={`notify-dot notify-dot--${status.tone}`} aria-hidden="true" />
+                    <span className="notify-channel-item__main">
+                      <strong>{meta.label}</strong>
+                      <span className={`notify-channel-item__status notify-channel-item__status--${status.tone}`}>{status.label}</span>
+                    </span>
+                    <ChevronRight size={15} className="notify-channel-item__arrow" aria-hidden="true" />
+                  </button>
+                )
+              })}
+            </div>
+          ))}
+          <div className="notify-mobile-daily">
+            {dailyButton}
+            <p>{dailySubtext}</p>
+          </div>
+        </nav>
+
+        <section className="notify-detail" aria-label={`${activeMeta.label} 配置`}>
+          <header className="notify-detail__head">
+            <button type="button" className="notify-back-btn" onClick={backToList}>
+              <ArrowLeft size={16} aria-hidden="true" />
+              <span>全部通道</span>
+            </button>
+            <div className="notify-detail__identity">
+              <span className="notify-detail__icon">{notificationChannelIcon(activeMeta.id)}</span>
+              <div className="notify-detail__title">
+                <div className="notify-detail__name-row">
+                  <h3 ref={detailHeadingRef} tabIndex={-1}>{activeMeta.label}</h3>
+                  <span className={`notify-status-badge notify-status-badge--${activeStatus.tone}`}>
+                    <i className={`notify-dot notify-dot--${activeStatus.tone}`} aria-hidden="true" />
+                    {activeStatus.label}
+                  </span>
+                </div>
+                <p>{activeMeta.description}</p>
+              </div>
+            </div>
+            <label className="schedule-enabled notify-detail__toggle">
+              <span>启用</span>
+              <input
+                type="checkbox"
+                checked={activeStatus.isEnabled}
+                aria-label={`启用 ${activeMeta.label}`}
+                onChange={(event) => updateChannel(activeMeta.id, { enabled: event.target.checked })}
+              />
+              <i><em /></i>
+            </label>
+          </header>
+
+          <div className="notify-detail__body" key={channel} data-motion-tab>
+            {showMigrationBanner && legacyMigration && legacyMeta && (
+              <div className="notify-migration-banner" role="note">
+                <div className="notify-migration-banner__main">
+                  <AlertTriangle size={16} aria-hidden="true" />
+                  <div className="notify-migration-banner__copy">
+                    <p className="notify-migration-banner__text">
+                      检测到旧版 {legacyMeta.label} Webhook，凭据以明文存放在 URL/Body 中。建议迁移到独立渠道，获得加密保存与受理校验。
+                    </p>
+                    <p className="notify-migration-banner__steps">
+                      后续步骤：核对参数 → 发送测试确认收件 → 保存更改 → 手动关闭并清空旧 Webhook，并请轮换曾明文存放的令牌。
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="button button--secondary button--small notify-migration-banner__action"
+                  onClick={() => prefillLegacyMigration(legacyMigration)}
+                >
+                  <span>预填到 {legacyMeta.label}</span>
+                  {channel === 'webhook' && <ArrowRight size={14} aria-hidden="true" />}
+                </button>
+              </div>
+            )}
+
+            {channel === 'email' && (
+              <div className="form-grid settings-form">
+                <Field label="接收邮箱"><input type="email" autoComplete="email" value={n.email.to} onChange={(event) => updateChannel('email', { to: event.target.value })} /></Field>
+                <Field label="SMTP Host"><input autoComplete="off" spellCheck={false} value={n.email.host} onChange={(event) => updateChannel('email', { host: event.target.value })} /></Field>
+                <Field label="端口"><input type="number" value={n.email.port} onChange={(event) => updateChannel('email', { port: Number(event.target.value) })} /></Field>
+                <SelectField label="安全模式" value={n.email.security} options={[{ value: 'ssl', label: 'SSL' }, { value: 'tls', label: 'STARTTLS' }, { value: 'none', label: '无' }]} onChange={(value) => updateChannel('email', { security: value })} />
+                <Field label="用户名"><input autoComplete="username" spellCheck={false} value={n.email.username} onChange={(event) => updateChannel('email', { username: event.target.value })} /></Field>
+                <Field label={`密码${n.email.password_configured ? ' · 已配置' : ''}`}><input type="password" autoComplete="new-password" value={n.email.password || ''} placeholder={n.email.password_configured ? '留空保持不变' : ''} onChange={(event) => updateChannel('email', { password: event.target.value })} /></Field>
+              </div>
+            )}
+
+            {channel === 'telegram' && (
+              <div className="form-grid settings-form">
+                <Field label={`Bot Token${n.telegram.token_configured ? ' · 已配置' : ''}`}><input type="password" autoComplete="new-password" value={n.telegram.token || ''} placeholder={n.telegram.token_configured ? '留空保持不变' : ''} onChange={(event) => updateChannel('telegram', { token: event.target.value })} /></Field>
+                <Field label="Chat ID"><input autoComplete="off" spellCheck={false} value={n.telegram.chat_id} onChange={(event) => updateChannel('telegram', { chat_id: event.target.value })} /></Field>
+                <SelectField label="代理类型" value={n.telegram.proxy_type} options={[{ value: 'none', label: '直连' }, { value: 'custom', label: '自定义反代' }, { value: 'socks5', label: 'SOCKS5' }]} onChange={(value) => updateChannel('telegram', { proxy_type: value })} />
+                {n.telegram.proxy_type === 'custom' && (
+                  <Field label="反代 URL"><input type="url" autoComplete="off" spellCheck={false} value={n.telegram.proxy_url} onChange={(event) => updateChannel('telegram', { proxy_url: event.target.value })} /></Field>
+                )}
+                {n.telegram.proxy_type === 'socks5' && (
+                  <>
+                    <Field label="代理 IP"><input autoComplete="off" spellCheck={false} value={n.telegram.proxy_ip} onChange={(event) => updateChannel('telegram', { proxy_ip: event.target.value })} /></Field>
+                    <Field label="代理端口"><input autoComplete="off" inputMode="numeric" value={n.telegram.proxy_port} onChange={(event) => updateChannel('telegram', { proxy_port: event.target.value })} /></Field>
+                    <Field label="代理账号"><input autoComplete="off" spellCheck={false} value={n.telegram.proxy_user} onChange={(event) => updateChannel('telegram', { proxy_user: event.target.value })} /></Field>
+                    <Field label={`代理密码${n.telegram.proxy_password_configured ? ' · 已配置' : ''}`}><input type="password" autoComplete="new-password" value={n.telegram.proxy_pass || ''} placeholder={n.telegram.proxy_password_configured ? '留空保持不变' : '可选'} onChange={(event) => updateChannel('telegram', { proxy_pass: event.target.value })} /></Field>
+                  </>
+                )}
+              </div>
+            )}
+
+            {channel === 'gotify' && (
+              <>
+                <div className="form-grid settings-form">
+                  <Field
+                    label="服务器地址"
+                    className="field--wide"
+                    note="支持自建与内网 http 地址，例如 http://192.168.1.10:8080"
+                  >
+                    <input
+                      type="url"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={n.gotify.server_url}
+                      placeholder="https://gotify.example.com"
+                      onChange={(event) => updateGotify({ server_url: event.target.value })}
+                    />
+                  </Field>
+                  <Field label={`应用令牌${n.gotify.token_configured ? ' · 已配置' : ''}`}>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={n.gotify.token || ''}
+                      placeholder={n.gotify.token_configured ? '留空保持不变' : '输入 Gotify 应用令牌'}
+                      onChange={(event) => updateGotify({ token: event.target.value })}
+                    />
+                  </Field>
+                  <SelectField
+                    label="优先级"
+                    value={gotifyPriorityValue}
+                    options={gotifyPriorityOptions}
+                    onChange={(value) => updateGotify({ priority: value === '' ? undefined : Number(value) })}
+                  />
+                </div>
+                <p className="report-time-note">
+                  <Info size={15} aria-hidden="true" />
+                  <span>应用令牌通过 <strong>X-Gotify-Key</strong> 请求头发送，不会进入 URL 或日志；优先级 0 无通知、4–7 响铃、8–10 响铃+振动，留空使用应用默认。</span>
+                </p>
+              </>
+            )}
+
+            {channel === 'bark' && (
+              <>
+                <div className="form-grid settings-form">
+                  <Field
+                    label="服务器地址"
+                    className="field--wide"
+                    note="留空使用官方服务，自托管可填内网 http 地址，例如 http://192.168.1.10:8080"
+                  >
+                    <input
+                      type="url"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={n.bark.server_url}
+                      placeholder="https://api.day.app"
+                      onChange={(event) => updateBark({ server_url: event.target.value })}
+                    />
+                  </Field>
+                  <Field label={`Device Key${n.bark.device_key_configured ? ' · 已配置' : ''}`} className="field--wide">
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={n.bark.device_key || ''}
+                      placeholder={n.bark.device_key_configured ? '留空保持不变' : '输入 Bark Device Key'}
+                      onChange={(event) => updateBark({ device_key: event.target.value })}
+                    />
+                  </Field>
+                  <Field label="分组">
+                    <input
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={n.bark.group}
+                      placeholder="CDT Monitor"
+                      onChange={(event) => updateBark({ group: event.target.value })}
+                    />
+                  </Field>
+                  <Field label="提示音">
+                    <input
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={n.bark.sound}
+                      placeholder="可选，例如 alarm"
+                      onChange={(event) => updateBark({ sound: event.target.value })}
+                    />
+                  </Field>
+                  <SelectField
+                    label="通知级别"
+                    value={n.bark.level}
+                    options={barkLevelOptions}
+                    onChange={(value) => updateBark({ level: value })}
+                  />
+                </div>
+                <p className="report-time-note">
+                  <Info size={15} aria-hidden="true" />
+                  <span>正文超长时将自动截断以适配推送限制；通知级别选择「默认」时不传 level 参数；测试显示已受理后请在客户端核对收件。</span>
+                </p>
+              </>
+            )}
+
+            {channel === 'wxpusher' && (
+              <>
+                <div className="notify-mode-switch">
+                  <Segmented
+                    value={wxPusherMode}
+                    options={[['spt', '个人推送 SPT'], ['app', '应用推送 AppToken']]}
+                    onChange={(value) => updateWxPusher({ mode: value === 'app' ? 'app' : 'spt' })}
+                  />
+                </div>
+                {wxPusherMode === 'spt' ? (
+                  <div className="form-grid settings-form">
+                    <Field label={`个人推送令牌 SPT${n.wxpusher.spt_configured ? ' · 已配置' : ''}`} className="field--wide">
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={n.wxpusher.spt || ''}
+                        placeholder={n.wxpusher.spt_configured ? '留空保持不变' : '在 WxPusher 客户端获取 SPT'}
+                        onChange={(event) => updateWxPusher({ spt: event.target.value })}
+                      />
+                    </Field>
+                  </div>
+                ) : (
+                  <div className="form-grid settings-form">
+                    <Field
+                      label={`App Token${n.wxpusher.app_token_configured ? ' · 已配置' : ''}`}
+                      className="field--wide"
+                      note="AT_ 开头，在 WxPusher 应用后台获取"
+                    >
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={n.wxpusher.app_token || ''}
+                        placeholder={n.wxpusher.app_token_configured ? '留空保持不变' : '输入 AT_ 开头的 App Token'}
+                        onChange={(event) => updateWxPusher({ app_token: event.target.value })}
+                      />
+                    </Field>
+                    <Field
+                      label="UID 列表"
+                      className="field--wide"
+                      note="每行一个 UID_ 开头，也支持逗号分隔"
+                    >
+                      <textarea
+                        rows={4}
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={n.wxpusher.uids || ''}
+                        placeholder={'UID_xxxxxxxx\nUID_yyyyyyyy'}
+                        onChange={(event) => updateWxPusher({ uids: event.target.value })}
+                      />
+                    </Field>
+                  </div>
+                )}
+                <p className="report-time-note">
+                  <Info size={15} aria-hidden="true" />
+                  <span>
+                    {wxPusherMode === 'app'
+                      ? '应用推送适合多收件人场景，个人推送免建应用；切换模式不会清空另一侧已填字段。测试显示已受理后请在客户端核对收件。'
+                      : '个人推送免建应用，适合单人极简接收；应用推送适合多收件人场景。切换模式不会清空另一侧已填字段，测试显示已受理后请在客户端核对收件。'}
+                  </span>
+                </p>
+              </>
+            )}
+
+            {channel === 'dingtalk' && (
+              <>
+                <div className="form-grid settings-form">
+                  <Field label={`Access Token${n.dingtalk.access_token_configured ? ' · 已配置' : ''}`} className="field--wide">
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={n.dingtalk.access_token || ''}
+                      placeholder={n.dingtalk.access_token_configured ? '留空保持不变' : '输入钉钉机器人 Access Token'}
+                      onChange={(event) => updateDingTalk({ access_token: event.target.value })}
+                    />
+                  </Field>
+                  <Field label={`加签密钥 Secret${n.dingtalk.secret_configured ? ' · 已配置' : ''}`} className="field--wide">
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={n.dingtalk.secret || ''}
+                      placeholder={n.dingtalk.secret_configured ? '留空保持不变' : '可选，例如 SEC…'}
+                      onChange={(event) => updateDingTalk({ secret: event.target.value })}
+                    />
+                  </Field>
+                </div>
+                <p className="report-time-note">
+                  <Info size={15} aria-hidden="true" />
+                  <span>未填加签密钥时，钉钉安全设置需选 IP 白名单或添加关键词 <strong>CDT</strong>；限频 20 条/分钟，测试显示已受理后请在群聊核对收件。</span>
+                </p>
+              </>
+            )}
+
+            {channel === 'wecom' && (
+              <>
+                <div className="form-grid settings-form">
+                  <Field label={`Webhook Key${n.wecom.key_configured ? ' · 已配置' : ''}`} className="field--wide">
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={n.wecom.key || ''}
+                      placeholder={n.wecom.key_configured ? '留空保持不变' : '输入企业微信群机器人 Key'}
+                      onChange={(event) => updateWeCom({ key: event.target.value })}
+                    />
+                  </Field>
+                </div>
+                <p className="report-time-note">
+                  <Info size={15} aria-hidden="true" />
+                  <span>文本上限 2048 字节，日报超长自动截断，完整内容看控制台/邮件；限频 20 条/分钟，测试显示已受理后请在群聊核对收件。</span>
+                </p>
+              </>
+            )}
+
+            {channel === 'webhook' && (
+              <div className="form-grid settings-form">
+                  <Field label="Webhook URL" className="field--wide">
+                    <input type="url" autoComplete="off" spellCheck={false} value={n.webhook.url} onChange={(event) => updateWebhook({ url: event.target.value })} />
+                  </Field>
+                  {n.webhook.provider === 'dingtalk' && (
+                    <Field label={`钉钉加签密钥${n.webhook.secret_configured ? ' · 已配置' : ''}`} className="field--wide">
+                      <input type="password" autoComplete="new-password" value={n.webhook.secret || ''} placeholder={n.webhook.secret_configured ? '留空保持不变' : '可选'} onChange={(event) => updateWebhook({ secret: event.target.value })} />
+                    </Field>
+                  )}
+                  <SelectField label="请求方式" value={n.webhook.method} options={[{ value: 'GET', label: 'GET' }, { value: 'POST', label: 'POST' }]} onChange={(value) => updateWebhook({ method: value })} />
+                  <SelectField label="请求类型" value={n.webhook.request_type} options={[{ value: 'JSON', label: 'JSON' }, { value: 'FORM', label: 'FORM' }]} onChange={(value) => updateWebhook({ request_type: value })} />
+                  <Field label="自定义 Headers" className="field--wide">
+                    <textarea value={n.webhook.headers || ''} onChange={(event) => updateWebhook({ headers: event.target.value })} placeholder='{"Authorization":"Bearer …"}' />
+                  </Field>
+                  <div className="webhook-body-group field--wide">
+                    <WebhookVariablePicker
+                      method={n.webhook.method}
+                      textareaRef={webhookBodyRef}
+                      body={n.webhook.body}
+                      onBodyChange={(body) => updateWebhook({ body })}
+                    />
+                    <Field label="Body 模板" className="field--wide">
+                      <textarea ref={webhookBodyRef} value={n.webhook.body} onChange={(event) => updateWebhook({ body: event.target.value })} placeholder='{"title":"#TITLE#","message":"#MSG#"}' />
+                    </Field>
+                  </div>
+              </div>
+            )}
+
+            {activeStatus.tone === 'incomplete' && (
+              <p className="notify-missing-note" role="status">
+                <AlertTriangle size={15} aria-hidden="true" />
+                <span>已启用，但仍需填写：<strong>{activeStatus.missing.join('、')}</strong></span>
+              </p>
+            )}
+          </div>
+
+          <footer className="notify-detail__footer">
+            <span className="notify-detail__hint">使用当前未保存配置</span>
+            <button type="button" className="button button--secondary button--small" disabled={activeTesting} onClick={() => void testChannel(activeMeta.id)}>
+              {activeTesting ? <LoaderCircle className="spin" aria-hidden="true" /> : <Send size={15} aria-hidden="true" />}
+              <span>测试 {activeMeta.label}</span>
+            </button>
+          </footer>
+        </section>
+      </div>
     </div>
-    <Presence show={Boolean(modal)}>
-      {modal && <WebhookTemplateModal name={modal.name} provider={modal.provider} form={form} onChange={setForm} onClose={() => setModal(null)} onApply={applyTemplate} />}
-    </Presence>
-  </div>
+  )
 }
 
-function WebhookVariablePicker({ body, onBodyChange }: { body: string; onBodyChange: (body: string) => void }) {
+function WebhookVariablePicker({ method, textareaRef, body, onBodyChange }: { method: string; textareaRef: RefObject<HTMLTextAreaElement>; body: string; onBodyChange: (body: string) => void }) {
+  if (method.toUpperCase() === 'GET') {
+    return (
+      <p className="webhook-variables--muted">
+        GET 请求不使用 Body；如需传参，可将 <code>#TITLE#</code>、<code>#MSG#</code> 等变量直接写入 URL 查询参数。
+      </p>
+    )
+  }
   const variables = [
     ['#TITLE#', '标题'], ['#MSG#', '消息'], ['#ACCOUNT#', '账号 ID'], ['#TRAFFIC#', '流量 GB'],
     ['#MAX_TRAFFIC#', '阈值 %'], ['#INSTANCE#', '实例 ID'], ['#STATUS#', '实例状态'], ['#TYPE#', '事件类型'],
     ['#CREATED_AT#', 'UTC 时间'],
   ]
-  const insert = (value: string) => onBodyChange(body + (body && !body.endsWith('\n') ? '\n' : '') + value)
-  return <div className="webhook-variables"><div className="webhook-variables__head"><span>可用变量</span><small>点击插入到 Body 末尾，也可直接写入 URL</small></div><div className="webhook-variables__list">{variables.map(([value, label]) => <button type="button" key={value} onClick={() => insert(value)} title={`插入 ${value}`}><code>{value}</code><span>{label}</span></button>)}</div></div>
-}
-
-function WebhookTemplateModal({ name, provider, form, onChange, onClose, onApply }: { name: string; provider: string; form: { key: string; appToken: string; uid: string; token: string; secret: string }; onChange: (value: typeof form) => void; onClose: () => void; onApply: () => void }) {
-  const field = (key: keyof typeof form, label: string, type = 'text', placeholder = '') => <Field label={label}><input type={type} value={form[key]} placeholder={placeholder} onChange={(event) => onChange({ ...form, [key]: event.target.value })} /></Field>
-  return <div className="modal-layer modal-layer--nested" role="dialog" aria-modal="true" aria-label={`${name} 模板配置`}><div className="modal-scrim" onClick={onClose} /><section className="glass-card webhook-template-modal"><header><div><p className="eyebrow">WEBHOOK TEMPLATE</p><h2>配置 {name}</h2></div><IconButton label="关闭" onClick={onClose}><X /></IconButton></header><p className="muted">填写渠道关键配置后，系统会自动生成 URL、Headers 和 Body。</p><div className="form-grid settings-form">{provider === 'bark' && field('key', 'Bark Key', 'text', '设备 Key')}{provider === 'wxpusher' && <>{field('appToken', 'AppToken', 'text', 'AT_…')}{field('uid', 'UID', 'text', 'UID_…')}</>}{provider === 'dingtalk' && <>{field('token', '机器人 Access Token', 'text', 'access_token')}{field('secret', '加签密钥（可选）', 'password', 'SEC…')}</>}{provider === 'wecom' && field('key', '微信群机器人 Key', 'text', 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx')}</div><footer className="settings-footer"><button className="button button--secondary" onClick={onClose}>取消</button><button className="button button--primary" onClick={onApply}><Check />生成 Webhook</button></footer></section></div>
+  const insert = (value: string) => {
+    const textarea = textareaRef.current
+    const hasRange = textarea && typeof textarea.selectionStart === 'number' && typeof textarea.selectionEnd === 'number'
+    const start = hasRange ? Math.max(0, Math.min(body.length, textarea.selectionStart)) : body.length
+    const end = hasRange ? Math.max(start, Math.min(body.length, textarea.selectionEnd)) : body.length
+    const next = body.slice(0, start) + value + body.slice(end)
+    onBodyChange(next)
+    const caret = start + value.length
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(caret, caret)
+    })
+  }
+  return (
+    <div className="webhook-variables">
+      <div className="webhook-variables__head">
+        <span>可用变量</span>
+        <small>点击插入到光标位置，也可直接写入 URL</small>
+      </div>
+      <div className="webhook-variables__list">
+        {variables.map(([value, label]) => (
+          <button
+            type="button"
+            key={value}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => insert(value)}
+            title={`插入 ${value}`}
+          >
+            <code>{value}</code>
+            <span>{label}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  )
 }
 
 function APIKeySettings({ notify }: { notify: (message: string, tone?: Toast['tone']) => void }) {

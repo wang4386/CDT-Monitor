@@ -88,15 +88,86 @@ func TestDailyReportNotificationPreviewUsesAllCurrentChannels(t *testing.T) {
 
 func TestWxPusherPreview(t *testing.T) {
 	var saved domain.Config
-	saved.Notifications.WxPusher.SPT = "SPT_saved-demo"
-	draft := domain.NotificationConfig{WxPusher: domain.WxPusherConfig{Enabled: true}}
+	saved.Notifications.WxPusher = domain.WxPusherConfig{
+		Mode:     domain.WxPusherModeSPT,
+		SPT:      "SPT_saved-demo",
+		AppToken: "AT_saved-demo",
+		UIDs:     "UID_saved",
+	}
+	draft := domain.NotificationConfig{WxPusher: domain.WxPusherConfig{Enabled: true, Mode: domain.WxPusherModeSPT}}
 	p := applyNotificationPreview(saved, "wxpusher", draft)
-	if !p.Notifications.WxPusher.Enabled || p.Notifications.WxPusher.SPT != "SPT_saved-demo" {
-		t.Fatal("missing stored SPT")
+	if !p.Notifications.WxPusher.Enabled || p.Notifications.WxPusher.SPT != "SPT_saved-demo" || p.Notifications.WxPusher.AppToken != "AT_saved-demo" {
+		t.Fatal("missing stored WxPusher credentials")
+	}
+	draft.WxPusher = domain.WxPusherConfig{Enabled: true, Mode: domain.WxPusherModeApp, UIDs: "UID_new"}
+	p = applyNotificationPreview(saved, "wxpusher", draft)
+	if p.Notifications.WxPusher.Mode != domain.WxPusherModeApp || p.Notifications.WxPusher.AppToken != "AT_saved-demo" || p.Notifications.WxPusher.SPT != "SPT_saved-demo" || p.Notifications.WxPusher.UIDs != "UID_new" {
+		t.Fatalf("unexpected app mode preview: %+v", p.Notifications.WxPusher)
 	}
 	draft.WxPusher.SPT = "SPT_new-demo"
+	draft.WxPusher.AppToken = "AT_new-demo"
 	p = applyNotificationPreview(saved, "wxpusher", draft)
-	if p.Notifications.WxPusher.SPT != draft.WxPusher.SPT || saved.Notifications.WxPusher.SPT != "SPT_saved-demo" {
-		t.Fatal("preview must use draft without changing saved SPT")
+	if p.Notifications.WxPusher.SPT != "SPT_new-demo" || p.Notifications.WxPusher.AppToken != "AT_new-demo" ||
+		saved.Notifications.WxPusher.SPT != "SPT_saved-demo" || saved.Notifications.WxPusher.AppToken != "AT_saved-demo" {
+		t.Fatal("preview must use draft without changing saved credentials")
+	}
+}
+
+func TestGotifyPreview(t *testing.T) {
+	p := 7
+	var saved domain.Config
+	saved.Notifications.Gotify = domain.GotifyConfig{Enabled: true, ServerURL: "http://127.0.0.1:8080", Token: "gotify-saved-token"}
+	draft := domain.NotificationConfig{Gotify: domain.GotifyConfig{Enabled: true, ServerURL: "http://192.168.1.2:8080", Priority: &p}}
+	merged := applyNotificationPreview(saved, "gotify", draft)
+	if !merged.Notifications.Gotify.Enabled || merged.Notifications.Gotify.ServerURL != "http://192.168.1.2:8080" ||
+		merged.Notifications.Gotify.Token != "gotify-saved-token" || merged.Notifications.Gotify.Priority == nil || *merged.Notifications.Gotify.Priority != 7 {
+		t.Fatalf("unexpected merged Gotify preview: %+v", merged.Notifications.Gotify)
+	}
+	draft.Gotify.Token = "gotify-new-token"
+	merged = applyNotificationPreview(saved, "gotify", draft)
+	if merged.Notifications.Gotify.Token != "gotify-new-token" || saved.Notifications.Gotify.Token != "gotify-saved-token" {
+		t.Fatal("preview must prefer draft token without mutating saved config")
+	}
+}
+
+func TestBarkDingTalkWeComPreview(t *testing.T) {
+	var saved domain.Config
+	saved.Notifications.Bark = domain.BarkConfig{Enabled: true, ServerURL: "http://127.0.0.1:8080", DeviceKey: "bark-saved-key", Group: "old"}
+	saved.Notifications.DingTalk = domain.DingTalkConfig{Enabled: true, AccessToken: "dt-saved-token", Secret: "dt-saved-secret"}
+	saved.Notifications.WeCom = domain.WeComConfig{Enabled: true, Key: "wc-saved-key"}
+
+	draft := domain.NotificationConfig{
+		Bark:     domain.BarkConfig{Enabled: true, ServerURL: "http://192.168.1.3:8080", Group: "new", Level: "passive"},
+		DingTalk: domain.DingTalkConfig{Enabled: true},
+		WeCom:    domain.WeComConfig{Enabled: true},
+	}
+	merged := saved
+	for _, ch := range []string{"bark", "dingtalk", "wecom"} {
+		merged = applyNotificationPreview(merged, ch, draft)
+	}
+	if merged.Notifications.Bark.DeviceKey != "bark-saved-key" || merged.Notifications.Bark.ServerURL != "http://192.168.1.3:8080" ||
+		merged.Notifications.Bark.Group != "new" || merged.Notifications.Bark.Level != "passive" {
+		t.Fatalf("unexpected Bark preview: %+v", merged.Notifications.Bark)
+	}
+	if merged.Notifications.DingTalk.AccessToken != "dt-saved-token" || merged.Notifications.DingTalk.Secret != "dt-saved-secret" {
+		t.Fatalf("unexpected DingTalk preview: %+v", merged.Notifications.DingTalk)
+	}
+	if merged.Notifications.WeCom.Key != "wc-saved-key" {
+		t.Fatalf("unexpected WeCom preview: %+v", merged.Notifications.WeCom)
+	}
+
+	draft.Bark.DeviceKey = "bark-new-key"
+	draft.DingTalk.AccessToken = "dt-new-token"
+	draft.DingTalk.Secret = "dt-new-secret"
+	draft.WeCom.Key = "wc-new-key"
+	merged = saved
+	for _, ch := range []string{"bark", "dingtalk", "wecom"} {
+		merged = applyNotificationPreview(merged, ch, draft)
+	}
+	if merged.Notifications.Bark.DeviceKey != "bark-new-key" || saved.Notifications.Bark.DeviceKey != "bark-saved-key" ||
+		merged.Notifications.DingTalk.AccessToken != "dt-new-token" || saved.Notifications.DingTalk.AccessToken != "dt-saved-token" ||
+		merged.Notifications.DingTalk.Secret != "dt-new-secret" || saved.Notifications.DingTalk.Secret != "dt-saved-secret" ||
+		merged.Notifications.WeCom.Key != "wc-new-key" || saved.Notifications.WeCom.Key != "wc-saved-key" {
+		t.Fatal("preview must prefer draft credentials without mutating saved config")
 	}
 }

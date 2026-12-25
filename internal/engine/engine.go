@@ -333,33 +333,11 @@ func (e *Engine) SendDailyReportPreview(ctx context.Context, accountID int64, no
 
 // Empty secret fields mean "keep the stored credential", consistent with SaveConfig.
 func applyNotificationPreview(current domain.Config, channel string, preview domain.NotificationConfig) domain.Config {
-	switch channel {
-	case "email":
-		if preview.Email.Password == "" {
-			preview.Email.Password = current.Notifications.Email.Password
+	for _, spec := range domain.NotificationChannelSpecs() {
+		if spec.ID == channel && spec.MergePreview != nil {
+			spec.MergePreview(&current.Notifications, preview)
+			break
 		}
-		current.Notifications.Email = preview.Email
-	case "telegram":
-		if preview.Telegram.Token == "" {
-			preview.Telegram.Token = current.Notifications.Telegram.Token
-		}
-		if preview.Telegram.ProxyPass == "" {
-			preview.Telegram.ProxyPass = current.Notifications.Telegram.ProxyPass
-		}
-		current.Notifications.Telegram = preview.Telegram
-	case "wxpusher":
-		if preview.WxPusher.SPT == "" {
-			preview.WxPusher.SPT = current.Notifications.WxPusher.SPT
-		}
-		current.Notifications.WxPusher = preview.WxPusher
-	case "webhook":
-		if preview.Webhook.Headers == "" {
-			preview.Webhook.Headers = current.Notifications.Webhook.Headers
-		}
-		if preview.Webhook.Secret == "" {
-			preview.Webhook.Secret = current.Notifications.Webhook.Secret
-		}
-		current.Notifications.Webhook = preview.Webhook
 	}
 	return current
 }
@@ -1925,8 +1903,10 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 	}
 	preview := len(notificationPreview) > 0 && notificationPreview[0] != nil
 	if preview {
-		for _, channel := range []string{"email", "telegram", "webhook", "wxpusher"} {
-			config = applyNotificationPreview(config, channel, *notificationPreview[0])
+		for _, spec := range domain.NotificationChannelSpecs() {
+			if spec.MergePreview != nil {
+				spec.MergePreview(&config.Notifications, *notificationPreview[0])
+			}
 		}
 	}
 	if !force && !config.EnableDailyReport {

@@ -1,7 +1,10 @@
 package domain
 
 import (
+	"errors"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -171,16 +174,216 @@ type WebhookConfig struct {
 	SecretConfigured bool   `json:"secret_configured"`
 }
 
+const (
+	WxPusherModeSPT = "spt"
+	WxPusherModeApp = "app"
+)
+
 type WxPusherConfig struct {
-	Enabled       bool   `json:"enabled"`
-	SPT           string `json:"spt,omitempty"`
-	SPTConfigured bool   `json:"spt_configured"`
+	Enabled            bool   `json:"enabled"`
+	Mode               string `json:"mode"`
+	SPT                string `json:"spt,omitempty"`
+	SPTConfigured      bool   `json:"spt_configured"`
+	AppToken           string `json:"app_token,omitempty"`
+	AppTokenConfigured bool   `json:"app_token_configured"`
+	UIDs               string `json:"uids"`
 }
 
-var wxPusherToken = regexp.MustCompile(`^SPT_[A-Za-z0-9_-]{8,240}$`)
+var (
+	wxPusherToken = regexp.MustCompile(`^SPT_[A-Za-z0-9_-]{8,240}$`)
+	wxPusherUID   = regexp.MustCompile(`^UID_[A-Za-z0-9_-]+$`)
+)
+
+func (c WxPusherConfig) EffectiveMode() string {
+	mode := strings.TrimSpace(c.Mode)
+	if mode == "" {
+		return WxPusherModeSPT
+	}
+	return mode
+}
+
+func (c WxPusherConfig) ValidMode() bool {
+	switch strings.TrimSpace(c.Mode) {
+	case "", WxPusherModeSPT, WxPusherModeApp:
+		return true
+	default:
+		return false
+	}
+}
 
 func (c WxPusherConfig) ValidSPT() bool {
 	return wxPusherToken.MatchString(strings.TrimSpace(c.SPT))
+}
+
+func (c WxPusherConfig) ParseUIDs() []string {
+	parts := strings.FieldsFunc(c.UIDs, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ',' || r == '，'
+	})
+	seen := make(map[string]struct{}, len(parts))
+	uids := make([]string, 0, len(parts))
+	for _, part := range parts {
+		uid := strings.TrimSpace(part)
+		if uid == "" {
+			continue
+		}
+		if _, dup := seen[uid]; dup {
+			continue
+		}
+		seen[uid] = struct{}{}
+		uids = append(uids, uid)
+	}
+	return uids
+}
+
+func (c WxPusherConfig) ValidUIDs() bool {
+	for _, uid := range c.ParseUIDs() {
+		if !wxPusherUID.MatchString(uid) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateFormat rejects invalid modes, malformed non-empty SPT tokens, and
+// malformed UIDs in app mode without echoing credentials or raw input.
+func (c WxPusherConfig) ValidateFormat() error {
+	if !c.ValidMode() {
+		return errors.New("invalid WxPusher mode")
+	}
+	if strings.TrimSpace(c.SPT) != "" && !c.ValidSPT() {
+		return errors.New("invalid WxPusher SPT")
+	}
+	if c.EffectiveMode() == WxPusherModeApp && !c.ValidUIDs() {
+		return errors.New("invalid WxPusher UID")
+	}
+	return nil
+}
+
+type GotifyConfig struct {
+	Enabled         bool   `json:"enabled"`
+	ServerURL       string `json:"server_url"`
+	Token           string `json:"token,omitempty"`
+	TokenConfigured bool   `json:"token_configured"`
+	Priority        *int   `json:"priority,omitempty"`
+}
+
+// validHTTPBaseURL accepts http/https base URLs including LAN/loopback addresses.
+func validHTTPBaseURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
+		return false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Opaque != "" || parsed.Host == "" || parsed.Hostname() == "" {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return false
+	}
+	if p := parsed.Port(); p != "" {
+		port, convErr := strconv.Atoi(p)
+		if convErr != nil || port < 1 || port > 65535 {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidServerURL accepts http/https Gotify base URLs including LAN/loopback addresses.
+func (c GotifyConfig) ValidServerURL() bool {
+	return validHTTPBaseURL(c.ServerURL)
+}
+
+func (c GotifyConfig) ValidPriority() bool {
+	return c.Priority == nil || (*c.Priority >= 0 && *c.Priority <= 10)
+}
+
+// ValidateFormat rejects malformed non-empty URLs or out-of-range priorities without
+// echoing credentials or raw server URLs in the returned error.
+func (c GotifyConfig) ValidateFormat() error {
+	if strings.TrimSpace(c.ServerURL) != "" && !c.ValidServerURL() {
+		return errors.New("invalid Gotify server URL")
+	}
+	if !c.ValidPriority() {
+		return errors.New("Gotify priority must be between 0 and 10")
+	}
+	return nil
+}
+
+const (
+	DefaultBarkServerURL = "https://api.day.app"
+	DefaultBarkGroup     = "CDT Monitor"
+)
+
+type BarkConfig struct {
+	Enabled             bool   `json:"enabled"`
+	ServerURL           string `json:"server_url"`
+	DeviceKey           string `json:"device_key,omitempty"`
+	DeviceKeyConfigured bool   `json:"device_key_configured"`
+	Group               string `json:"group"`
+	Sound               string `json:"sound"`
+	Level               string `json:"level"`
+}
+
+func (c BarkConfig) EffectiveServerURL() string {
+	raw := strings.TrimSpace(c.ServerURL)
+	if raw == "" {
+		return DefaultBarkServerURL
+	}
+	return raw
+}
+
+func (c BarkConfig) EffectiveGroup() string {
+	group := strings.TrimSpace(c.Group)
+	if group == "" {
+		return DefaultBarkGroup
+	}
+	return group
+}
+
+// ValidServerURL accepts empty (defaults to DefaultBarkServerURL) or http/https
+// Bark base URLs including LAN/loopback addresses.
+func (c BarkConfig) ValidServerURL() bool {
+	return validHTTPBaseURL(c.EffectiveServerURL())
+}
+
+func (c BarkConfig) ValidLevel() bool {
+	switch strings.TrimSpace(c.Level) {
+	case "", "active", "timeSensitive", "passive":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateFormat rejects malformed non-empty URLs or unsupported levels without
+// echoing credentials or raw server URLs in the returned error.
+func (c BarkConfig) ValidateFormat() error {
+	if strings.TrimSpace(c.ServerURL) != "" && !c.ValidServerURL() {
+		return errors.New("invalid Bark server URL")
+	}
+	if !c.ValidLevel() {
+		return errors.New("invalid Bark level")
+	}
+	return nil
+}
+
+type DingTalkConfig struct {
+	Enabled               bool   `json:"enabled"`
+	AccessToken           string `json:"access_token,omitempty"`
+	AccessTokenConfigured bool   `json:"access_token_configured"`
+	Secret                string `json:"secret,omitempty"`
+	SecretConfigured      bool   `json:"secret_configured"`
+}
+
+type WeComConfig struct {
+	Enabled       bool   `json:"enabled"`
+	Key           string `json:"key,omitempty"`
+	KeyConfigured bool   `json:"key_configured"`
 }
 
 type NotificationConfig struct {
@@ -188,6 +391,10 @@ type NotificationConfig struct {
 	Telegram TelegramConfig `json:"telegram"`
 	Webhook  WebhookConfig  `json:"webhook"`
 	WxPusher WxPusherConfig `json:"wxpusher"`
+	Gotify   GotifyConfig   `json:"gotify"`
+	Bark     BarkConfig     `json:"bark"`
+	DingTalk DingTalkConfig `json:"dingtalk"`
+	WeCom    WeComConfig    `json:"wecom"`
 }
 
 type Config struct {
@@ -230,44 +437,44 @@ type BackupConfig struct {
 }
 
 type AccountSummary struct {
-	ID              int64        `json:"id"`
-	Provider        string       `json:"provider"`
-	Capabilities    Capabilities `json:"capabilities"`
-	Account         string       `json:"account"`
-	TrafficScope    string       `json:"traffic_scope,omitempty"`
-	Remark          string       `json:"remark"`
-	Region          string       `json:"region"`
-	RegionName      string       `json:"region_name"`
-	FlowTotal       float64      `json:"flow_total"`
-	FlowUsed        float64      `json:"flow_used"`
-	TrafficIn       float64      `json:"traffic_in,omitempty"`
-	TrafficOut      float64      `json:"traffic_out,omitempty"`
-	StaticIP        bool         `json:"static_ip,omitempty"`
-	MonitoredPool   string       `json:"monitored_pool,omitempty"`
-	Percentage      float64      `json:"percentage"`
-	Threshold       int          `json:"threshold"`
-	OverThreshold   bool         `json:"over_threshold"`
-	InstanceStatus  string       `json:"instance_status"`
-	PublicIP        string       `json:"public_ip,omitempty"`
-	PublicIPv6      string       `json:"public_ipv6,omitempty"`
-	OSName          string       `json:"os_name,omitempty"`
-	OSDetected      string       `json:"os_detected,omitempty"`
-	IPUpdatedAt     *time.Time   `json:"ip_updated_at,omitempty"`
+	ID                int64        `json:"id"`
+	Provider          string       `json:"provider"`
+	Capabilities      Capabilities `json:"capabilities"`
+	Account           string       `json:"account"`
+	TrafficScope      string       `json:"traffic_scope,omitempty"`
+	Remark            string       `json:"remark"`
+	Region            string       `json:"region"`
+	RegionName        string       `json:"region_name"`
+	FlowTotal         float64      `json:"flow_total"`
+	FlowUsed          float64      `json:"flow_used"`
+	TrafficIn         float64      `json:"traffic_in,omitempty"`
+	TrafficOut        float64      `json:"traffic_out,omitempty"`
+	StaticIP          bool         `json:"static_ip,omitempty"`
+	MonitoredPool     string       `json:"monitored_pool,omitempty"`
+	Percentage        float64      `json:"percentage"`
+	Threshold         int          `json:"threshold"`
+	OverThreshold     bool         `json:"over_threshold"`
+	InstanceStatus    string       `json:"instance_status"`
+	PublicIP          string       `json:"public_ip,omitempty"`
+	PublicIPv6        string       `json:"public_ipv6,omitempty"`
+	OSName            string       `json:"os_name,omitempty"`
+	OSDetected        string       `json:"os_detected,omitempty"`
+	IPUpdatedAt       *time.Time   `json:"ip_updated_at,omitempty"`
 	LastUpdated       time.Time    `json:"last_updated"`
 	Stale             bool         `json:"stale"`
 	ExtensionDisabled bool         `json:"extension_disabled,omitempty"`
 	MonthlyCost       *float64     `json:"monthly_cost,omitempty"`
-	Balance         *float64     `json:"balance,omitempty"`
-	Currency        string       `json:"currency,omitempty"`
-	BillingError    string       `json:"billing_error,omitempty"`
-	KeepAlive       *bool        `json:"keep_alive"`
-	ShutdownMode    string       `json:"shutdown_mode"`
-	ScheduleEnabled bool         `json:"schedule_enabled"`
-	ScheduleMode    string       `json:"schedule_mode"`
-	StartTime       string       `json:"start_time,omitempty"`
-	StopTime        string       `json:"stop_time,omitempty"`
-	DailyReport     *bool        `json:"daily_report"`
-	DailyReportTime string       `json:"daily_report_time,omitempty"`
+	Balance           *float64     `json:"balance,omitempty"`
+	Currency          string       `json:"currency,omitempty"`
+	BillingError      string       `json:"billing_error,omitempty"`
+	KeepAlive         *bool        `json:"keep_alive"`
+	ShutdownMode      string       `json:"shutdown_mode"`
+	ScheduleEnabled   bool         `json:"schedule_enabled"`
+	ScheduleMode      string       `json:"schedule_mode"`
+	StartTime         string       `json:"start_time,omitempty"`
+	StopTime          string       `json:"stop_time,omitempty"`
+	DailyReport       *bool        `json:"daily_report"`
+	DailyReportTime   string       `json:"daily_report_time,omitempty"`
 }
 
 type Job struct {

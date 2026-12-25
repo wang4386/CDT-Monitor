@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -18,9 +16,11 @@ import (
 	"net/http"
 	"net/smtp"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/net/proxy"
 
@@ -36,18 +36,12 @@ func New() *Service {
 }
 
 func EnabledChannels(config domain.Config) []string {
-	channels := make([]string, 0, 4)
-	if config.Notifications.Email.Enabled && config.Notifications.Email.To != "" {
-		channels = append(channels, "email")
-	}
-	if config.Notifications.Telegram.Enabled && config.Notifications.Telegram.Token != "" && config.Notifications.Telegram.ChatID != "" {
-		channels = append(channels, "telegram")
-	}
-	if config.Notifications.Webhook.Enabled && config.Notifications.Webhook.URL != "" {
-		channels = append(channels, "webhook")
-	}
-	if config.Notifications.WxPusher.Enabled && config.Notifications.WxPusher.ValidSPT() {
-		channels = append(channels, "wxpusher")
+	specs := domain.NotificationChannelSpecs()
+	channels := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		if spec.Ready != nil && spec.Ready(config.Notifications) {
+			channels = append(channels, spec.ID)
+		}
 	}
 	return channels
 }
@@ -60,6 +54,14 @@ func (s *Service) Send(ctx context.Context, channel string, event domain.Notific
 		return s.sendTelegram(ctx, config.Notifications.Telegram, event)
 	case "wxpusher":
 		return s.sendWxPusher(ctx, config.Notifications.WxPusher, event)
+	case "gotify":
+		return s.sendGotify(ctx, config.Notifications.Gotify, event)
+	case "bark":
+		return s.sendBark(ctx, config.Notifications.Bark, event)
+	case "dingtalk":
+		return s.sendDingTalk(ctx, config.Notifications.DingTalk, event)
+	case "wecom":
+		return s.sendWeCom(ctx, config.Notifications.WeCom, event)
 	case "webhook":
 		return s.sendWebhook(ctx, config.Notifications.Webhook, event)
 	default:
@@ -153,11 +155,11 @@ func encodeBase64MIME(body string) string {
 
 func renderEmail(event domain.NotificationEvent) string {
 	var rows strings.Builder
-	for key, value := range event.Fields {
+	for _, key := range sortedFieldKeys(event.Fields) {
 		rows.WriteString("<tr><td style=\"padding:12px 0;color:#8e8e93;border-bottom:1px solid #eee\">")
 		rows.WriteString(html.EscapeString(key))
 		rows.WriteString("</td><td style=\"padding:12px 0;text-align:right;font-weight:700;border-bottom:1px solid #eee\">")
-		rows.WriteString(html.EscapeString(value))
+		rows.WriteString(html.EscapeString(event.Fields[key]))
 		rows.WriteString("</td></tr>")
 	}
 	return `<!doctype html><html><body style="margin:0;background:#f2f2f7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#1c1c1e"><table width="100%"><tr><td align="center" style="padding:40px 20px"><table width="100%" style="max-width:560px;background:rgba(255,255,255,.92);border:1px solid #fff;border-radius:28px;box-shadow:0 24px 48px -12px rgba(0,0,0,.08)"><tr><td style="padding:36px"><div style="font-size:11px;font-weight:800;letter-spacing:.16em;color:#6e6e73">CDT MONITOR</div><h1 style="font-size:26px;margin:10px 0">` + html.EscapeString(event.Title) + `</h1><p style="color:#6e6e73;white-space:pre-wrap;line-height:1.6">` + html.EscapeString(event.Summary) + `</p><table width="100%" style="margin-top:24px;border-top:1px solid #eee">` + rows.String() + `</table></td></tr></table></td></tr></table></body></html>`
@@ -205,18 +207,11 @@ func (s *Service) sendWebhook(ctx context.Context, config domain.WebhookConfig, 
 	replacements := replacements(event)
 	endpoint := replaceTemplate(config.URL, replacements, true)
 	if strings.EqualFold(config.Provider, "dingtalk") && config.Secret != "" {
-		timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
-		mac := hmac.New(sha256.New, []byte(config.Secret))
-		_, _ = mac.Write([]byte(timestamp + "\n" + config.Secret))
-		parsed, err := url.Parse(endpoint)
+		var err error
+		endpoint, err = appendDingTalkSignature(endpoint, config.Secret, time.Now())
 		if err != nil {
 			return err
 		}
-		query := parsed.Query()
-		query.Set("timestamp", timestamp)
-		query.Set("sign", base64.StdEncoding.EncodeToString(mac.Sum(nil)))
-		parsed.RawQuery = query.Encode()
-		endpoint = parsed.String()
 	}
 	method := strings.ToUpper(config.Method)
 	if method != http.MethodPost {
@@ -283,18 +278,113 @@ func (s *Service) sendWebhook(ctx context.Context, config domain.WebhookConfig, 
 	return nil
 }
 
+func sortedFieldKeys(fields map[string]string) []string {
+	if len(fields) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func shouldAppendFields(event domain.NotificationEvent) bool {
+	if len(event.Fields) == 0 {
+		return false
+	}
+	// Daily report summaries already embed the full breakdown.
+	if event.Type == "daily_report" && strings.TrimSpace(event.Summary) != "" {
+		return false
+	}
+	return true
+}
+
+func eventBody(event domain.NotificationEvent) string {
+	var builder strings.Builder
+	builder.WriteString(event.Summary)
+	if shouldAppendFields(event) {
+		for _, key := range sortedFieldKeys(event.Fields) {
+			builder.WriteByte('\n')
+			builder.WriteString(key)
+			builder.WriteString(": ")
+			builder.WriteString(event.Fields[key])
+		}
+	}
+	return builder.String()
+}
+
+const (
+	maxNotifyResponseBytes = 16 << 10
+	notifyTruncatedSuffix  = "\n…（内容已截断，完整内容请查看控制台或邮件）"
+)
+
+func (s *Service) postJSONNoRedirect(ctx context.Context, providerName, endpoint string, payload []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s request", providerName)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// Credentials may appear in query strings or request bodies. Never replay them at a redirect target.
+	client := *s.httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%s request timed out", providerName)
+		}
+		return nil, fmt.Errorf("%s request failed", providerName)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s HTTP %d", providerName, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxNotifyResponseBytes+1))
+	if err != nil || len(body) > maxNotifyResponseBytes {
+		return nil, fmt.Errorf("invalid %s response", providerName)
+	}
+	return body, nil
+}
+
+// truncateUTF8Bytes trims s on valid UTF-8 rune boundaries so the result
+// (including suffix when truncated) never exceeds maxBytes.
+func truncateUTF8Bytes(s string, maxBytes int, suffix string) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	cut := func(text string, limit int) string {
+		if len(text) <= limit {
+			return text
+		}
+		end := 0
+		for end < len(text) {
+			_, size := utf8.DecodeRuneInString(text[end:])
+			if size == 0 || end+size > limit {
+				break
+			}
+			end += size
+		}
+		return text[:end]
+	}
+	if len(suffix) >= maxBytes {
+		return cut(suffix, maxBytes)
+	}
+	return cut(s, maxBytes-len(suffix)) + suffix
+}
+
 func eventText(event domain.NotificationEvent) string {
 	var builder strings.Builder
 	builder.WriteString("[CDT Monitor] ")
 	builder.WriteString(event.Title)
 	builder.WriteByte('\n')
-	builder.WriteString(event.Summary)
-	for key, value := range event.Fields {
-		builder.WriteByte('\n')
-		builder.WriteString(key)
-		builder.WriteString(": ")
-		builder.WriteString(value)
-	}
+	builder.WriteString(eventBody(event))
 	return builder.String()
 }
 

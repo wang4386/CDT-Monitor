@@ -52,11 +52,14 @@ Go HTTP API ──► SQLite WAL 状态快照
 
 更完整的现状与技术决策见 [架构分析](docs/architecture-analysis.md)。
 
-## WxPusher 个人推送
+## WxPusher 推送
 
-在 WxPusher 客户端获取自己的[个人推送令牌（SPT）](https://wxpusher.zjiecode.com/docs/spt.html?utm_source=cdt-monitor&utm_medium=integration&utm_campaign=cdt-notice&utm_content=guide-spt#get)，填入「通知通道 → WxPusher」。按「发送测试」会尝试真实发送一次，确认客户端收到后再启用并保存。已保存的令牌留空可保留原值。
+「通知通道 → WxPusher」为独立渠道，支持两种模式：
 
-此通道会将通知正文（包括事件字段及按配置生成的日报）发给 WxPusher。它与使用 AppToken 和 UID 的 Webhook 模板相互独立，同时启用时请注意重复通知。
+- **个人推送（SPT）**：免建应用，适合单人接收。在 WxPusher 客户端获取[个人推送令牌（SPT）](https://wxpusher.zjiecode.com/docs/spt.html#get)并填入即可。
+- **应用推送（AppToken）**：适合多收件人，填写 `AT_` 开头的 App Token 与 `UID_` 开头的 UID 列表（每行一个，也支持逗号分隔）。
+
+两种模式分开保存，切换不会互相清空；已保存的令牌留空可保留原值。按「发送测试」会尝试真实发送一次，确认客户端收到后再启用并保存。此通道会将通知正文（包括事件字段及按配置生成的日报）发给 WxPusher；如仍启用旧版 WxPusher Webhook，请在测试确认后手动关闭以避免重复通知。
 
 ## Docker 安装
 

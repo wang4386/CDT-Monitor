@@ -8,14 +8,24 @@ type SelectPosition = { left: number; top: number; width: number; maxHeight: num
 
 /* Small form controls shared by App.tsx settings sections and the
    backup tab. Moved verbatim from App.tsx. */
-export function Field({ label, children }: { label: string; children: ReactNode }) {
+export function Field({ label, children, className = '', note }: { label: string; children: ReactNode; className?: string; note?: ReactNode }) {
   const id = useId()
+  const noteId = note ? `${id}-note` : undefined
   const linked = Children.map(children, (child) => {
     if (!isValidElement(child) || !['input', 'textarea', 'select'].includes(String(child.type))) return child
-    const element = child as ReactElement<{ id?: string }>
-    return cloneElement(element, { id: element.props.id || id })
+    const element = child as ReactElement<{ id?: string; 'aria-describedby'?: string }>
+    return cloneElement(element, {
+      id: element.props.id || id,
+      'aria-describedby': element.props['aria-describedby'] || noteId,
+    })
   })
-  return <div className="field"><label htmlFor={id}>{label}</label><div className="input-shell">{linked}</div></div>
+  return (
+    <div className={className ? `field ${className}` : 'field'}>
+      <label htmlFor={id}>{label}</label>
+      <div className="input-shell">{linked}</div>
+      {note && <div className="field__note" id={noteId}>{note}</div>}
+    </div>
+  )
 }
 export function Segmented({ value, options, onChange }: { value: string; options: readonly (readonly [string, string])[]; onChange: (value: string) => void }) {
   const rootRef = useRef<HTMLDivElement>(null)

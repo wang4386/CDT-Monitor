@@ -1,50 +1,38 @@
 package notify
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
-	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 )
 
-func (s *Service) sendWxPusher(ctx context.Context, config domain.WxPusherConfig, event domain.NotificationEvent) error {
-	if !config.ValidSPT() {
-		return errors.New("invalid WxPusher SPT")
+const (
+	wxPusherSPTEndpoint       = "https://wxpusher.zjiecode.com/api/send/message/simple-push"
+	wxPusherAppEndpoint       = "https://wxpusher.zjiecode.com/api/send/message"
+	wxPusherSummaryLimitRunes = 100
+	wxPusherContentLimitRunes = 40000
+)
+
+func truncateRunes(s string, maxRunes int, suffix string) string {
+	if maxRunes <= 0 {
+		return ""
 	}
-	payload, err := json.Marshal(map[string]any{
-		"spt":         strings.TrimSpace(config.SPT),
-		"content":     eventText(event),
-		"contentType": 1,
-	})
-	if err != nil {
-		return err
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://wxpusher.zjiecode.com/api/send/message/simple-push", bytes.NewReader(payload))
-	if err != nil {
-		return err
+	suffixRunes := utf8.RuneCountInString(suffix)
+	if suffixRunes >= maxRunes {
+		return string([]rune(suffix)[:maxRunes])
 	}
-	req.Header.Set("Content-Type", "application/json")
-	// The SPT is in the request body. Never replay it at a redirect target.
-	client := *s.httpClient
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := client.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return errors.New("WxPusher request failed")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("WxPusher HTTP %d", resp.StatusCode)
-	}
-	// Acceptance is reported for the request and separately for the recipient.
+	return string([]rune(s)[:maxRunes-suffixRunes]) + suffix
+}
+
+func parseWxPusherResponse(body []byte, expectedCount int) error {
+	// Acceptance is reported for the request and separately for each recipient.
 	// Raw server messages may contain credentials. Keep them out of job logs.
 	type status struct {
 		Code    int   `json:"code"`
@@ -54,14 +42,77 @@ func (s *Service) sendWxPusher(ctx context.Context, config domain.WxPusherConfig
 		status
 		Data []status `json:"data"`
 	}
-	const limit = 16 << 10
-	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil || len(body) > limit || json.Unmarshal(body, &result) != nil {
+	if json.Unmarshal(body, &result) != nil {
 		return errors.New("invalid WxPusher response")
 	}
-	ok := func(s status) bool { return s.Code == 1000 && (s.Success == nil || *s.Success) }
-	if !ok(result.status) || len(result.Data) != 1 || !ok(result.Data[0]) {
+	ok := func(st status) bool { return st.Code == 1000 && (st.Success == nil || *st.Success) }
+	if !ok(result.status) || expectedCount <= 0 || len(result.Data) != expectedCount {
 		return errors.New("WxPusher did not confirm acceptance")
 	}
+	for _, item := range result.Data {
+		if !ok(item) {
+			return errors.New("WxPusher did not confirm acceptance")
+		}
+	}
 	return nil
+}
+
+func (s *Service) sendWxPusher(ctx context.Context, config domain.WxPusherConfig, event domain.NotificationEvent) error {
+	if !config.ValidMode() {
+		return errors.New("invalid WxPusher mode")
+	}
+	switch config.EffectiveMode() {
+	case domain.WxPusherModeSPT:
+		if !config.ValidSPT() {
+			return errors.New("invalid WxPusher SPT")
+		}
+		payload, err := json.Marshal(map[string]any{
+			"spt":         strings.TrimSpace(config.SPT),
+			"content":     eventText(event),
+			"contentType": 1,
+		})
+		if err != nil {
+			return errors.New("failed to encode WxPusher payload")
+		}
+		body, err := s.postJSONNoRedirect(ctx, "WxPusher", wxPusherSPTEndpoint, payload)
+		if err != nil {
+			return err
+		}
+		return parseWxPusherResponse(body, 1)
+	case domain.WxPusherModeApp:
+		appToken := strings.TrimSpace(config.AppToken)
+		if appToken == "" {
+			return errors.New("missing WxPusher app token")
+		}
+		uids := config.ParseUIDs()
+		if len(uids) == 0 {
+			return errors.New("missing WxPusher UID")
+		}
+		if !config.ValidUIDs() {
+			return errors.New("invalid WxPusher UID")
+		}
+		payload, err := json.Marshal(struct {
+			AppToken    string   `json:"appToken"`
+			Summary     string   `json:"summary"`
+			Content     string   `json:"content"`
+			ContentType int      `json:"contentType"`
+			UIDs        []string `json:"uids"`
+		}{
+			AppToken:    appToken,
+			Summary:     truncateRunes(event.Title, wxPusherSummaryLimitRunes, "…"),
+			Content:     truncateRunes(eventBody(event), wxPusherContentLimitRunes, notifyTruncatedSuffix),
+			ContentType: 1,
+			UIDs:        uids,
+		})
+		if err != nil {
+			return errors.New("failed to encode WxPusher payload")
+		}
+		body, err := s.postJSONNoRedirect(ctx, "WxPusher", wxPusherAppEndpoint, payload)
+		if err != nil {
+			return err
+		}
+		return parseWxPusherResponse(body, len(uids))
+	default:
+		return errors.New("invalid WxPusher mode")
+	}
 }

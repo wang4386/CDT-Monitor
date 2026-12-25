@@ -861,3 +861,343 @@ func TestWxPusherSecretRoundTrip(t *testing.T) {
 		t.Fatal("blank SPT must keep saved value")
 	}
 }
+
+func TestWxPusherDualModeRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Legacy database without mode/app_token/uids defaults to spt mode.
+	c, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := c.Notifications.WxPusher; w.Mode != domain.WxPusherModeSPT || w.AppTokenConfigured || w.UIDs != "" {
+		t.Fatalf("unexpected legacy wxpusher defaults: %+v", w)
+	}
+
+	const (
+		spt      = "SPT_dual-mode-demo"
+		appToken = "AT_dual-mode-secret"
+		uids     = "UID_alpha\nUID_beta"
+	)
+	c.Notifications.WxPusher = domain.WxPusherConfig{
+		Enabled:  true,
+		Mode:     domain.WxPusherModeApp,
+		SPT:      " " + spt + " ",
+		AppToken: " " + appToken + " ",
+		UIDs:     " " + uids + " ",
+	}
+	if err = st.SaveConfig(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	for key, plain := range map[string]string{
+		"notify_wxpusher_spt":       spt,
+		"notify_wxpusher_app_token": appToken,
+	} {
+		var raw string
+		if err = st.DB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", key).Scan(&raw); err != nil {
+			t.Fatalf("query %s: %v", key, err)
+		}
+		if !security.IsEncrypted(raw) || raw == plain {
+			t.Fatalf("%s not encrypted at rest", key)
+		}
+	}
+
+	// Invalid mode and malformed UID in app mode must fail without overwriting saved values.
+	bad := c
+	bad.Notifications.WxPusher.Mode = "unknown"
+	if err = st.SaveConfig(ctx, bad); err == nil {
+		t.Fatal("invalid mode must be rejected")
+	}
+	bad = c
+	bad.Notifications.WxPusher.UIDs = "UID_alpha\nnot-a-uid"
+	if err = st.SaveConfig(ctx, bad); err == nil {
+		t.Fatal("invalid UID in app mode must be rejected")
+	}
+
+	// Switching mode to spt with blank secrets keeps both credentials and UIDs intact.
+	c.Notifications.WxPusher = domain.WxPusherConfig{
+		Enabled:  true,
+		Mode:     domain.WxPusherModeSPT,
+		SPT:      "   ",
+		AppToken: "",
+		UIDs:     uids,
+	}
+	if err = st.SaveConfig(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := saved.Notifications.WxPusher; !w.Enabled || w.Mode != domain.WxPusherModeSPT ||
+		!w.SPTConfigured || w.SPT != spt ||
+		!w.AppTokenConfigured || w.AppToken != appToken || w.UIDs != uids {
+		t.Fatalf("mode switch lost saved fields: %+v", w)
+	}
+
+	// Enabled app mode missing required fields is still allowed on save.
+	saved.Notifications.WxPusher = domain.WxPusherConfig{Enabled: true, Mode: domain.WxPusherModeApp}
+	if err = st.SaveConfig(ctx, saved); err != nil {
+		t.Fatalf("enabled app mode missing required fields should save: %v", err)
+	}
+	reloaded, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := reloaded.Notifications.WxPusher; w.Mode != domain.WxPusherModeApp || w.AppToken != appToken || w.SPT != spt || w.UIDs != "" {
+		t.Fatalf("unexpected reloaded wxpusher state: %+v", w)
+	}
+}
+
+func TestSensitiveSettingsMatchesChannelDescriptors(t *testing.T) {
+	descriptorKeys := make(map[string]bool)
+	for _, spec := range domain.NotificationChannelSpecs() {
+		for _, key := range spec.SensitiveKeys {
+			descriptorKeys[key] = true
+			if !sensitiveSettings[key] {
+				t.Fatalf("sensitiveSettings missing descriptor key %q (channel %q)", key, spec.ID)
+			}
+		}
+	}
+	for key := range sensitiveSettings {
+		if len(key) >= 7 && key[:7] == "notify_" && !descriptorKeys[key] {
+			t.Fatalf("sensitiveSettings contains orphaned notify key %q not in channel descriptors", key)
+		}
+	}
+	for _, backupKey := range []string{"backup_webdav_password", "backup_ftp_password"} {
+		if !sensitiveSettings[backupKey] {
+			t.Fatalf("sensitiveSettings missing backup key %q", backupKey)
+		}
+	}
+}
+
+func TestGotifyConfigRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	c, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Notifications.Gotify.Enabled || c.Notifications.Gotify.TokenConfigured || c.Notifications.Gotify.Priority != nil {
+		t.Fatalf("expected opt-in Gotify defaults, got %+v", c.Notifications.Gotify)
+	}
+
+	const token = "A_gotify_roundtrip_token"
+	const serverURL = "http://192.168.10.8:8080/gotify/"
+	zero := 0
+	c.Notifications.Gotify = domain.GotifyConfig{
+		Enabled:   true,
+		ServerURL: " " + serverURL + " ",
+		Token:     token,
+		Priority:  &zero,
+	}
+	if err = st.SaveConfig(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	var raw string
+	if err = st.DB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key='notify_gotify_token'").Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if !security.IsEncrypted(raw) || raw == token {
+		t.Fatal("Gotify token not protected at rest")
+	}
+
+	// Invalid URL / priority must fail without overwriting the saved token.
+	c.Notifications.Gotify.ServerURL = "ftp://invalid.example"
+	if err = st.SaveConfig(ctx, c); err == nil {
+		t.Fatal("invalid Gotify URL must be rejected")
+	}
+	over := 11
+	c.Notifications.Gotify.ServerURL = serverURL
+	c.Notifications.Gotify.Priority = &over
+	if err = st.SaveConfig(ctx, c); err == nil {
+		t.Fatal("out-of-range Gotify priority must be rejected")
+	}
+
+	// Blank or whitespace-only token keeps stored credential; priority 0 persists cleanly.
+	c.Notifications.Gotify.Token = "   "
+	c.Notifications.Gotify.Priority = &zero
+	if err = st.SaveConfig(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := saved.Notifications.Gotify; !g.Enabled || g.ServerURL != serverURL || !g.TokenConfigured || g.Token != token || g.Priority == nil || *g.Priority != 0 {
+		t.Fatalf("unexpected saved Gotify config: %+v", g)
+	}
+
+	// Clearing priority back to nil removes it cleanly while keeping the token.
+	saved.Notifications.Gotify.Token = ""
+	saved.Notifications.Gotify.Priority = nil
+	if err = st.SaveConfig(ctx, saved); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := reloaded.Notifications.Gotify; g.Priority != nil || g.Token != token {
+		t.Fatalf("expected nil priority and retained token, got %+v", g)
+	}
+
+	// Enabled with missing required ServerURL/Token is allowed at save time (skipped at send time).
+	reloaded.Notifications.Gotify = domain.GotifyConfig{Enabled: true}
+	if err = st.SaveConfig(ctx, reloaded); err != nil {
+		t.Fatalf("enabled Gotify missing required fields should save: %v", err)
+	}
+}
+
+func TestEmailEnabledMissingDefaultsTrue(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Notifications.Email.Enabled {
+		t.Fatal("missing notify_email_enabled should default to true to preserve legacy behavior")
+	}
+	cfg.Notifications.Email.Enabled = false
+	if err = st.SaveConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Notifications.Email.Enabled {
+		t.Fatal("explicit notify_email_enabled=false must persist as false")
+	}
+}
+
+func TestBarkDingTalkWeComConfigRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	c, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Notifications.Bark.Enabled || c.Notifications.Bark.DeviceKeyConfigured ||
+		c.Notifications.Bark.ServerURL != domain.DefaultBarkServerURL || c.Notifications.Bark.Group != domain.DefaultBarkGroup {
+		t.Fatalf("unexpected Bark defaults: %+v", c.Notifications.Bark)
+	}
+	if c.Notifications.DingTalk.Enabled || c.Notifications.DingTalk.AccessTokenConfigured || c.Notifications.DingTalk.SecretConfigured {
+		t.Fatalf("unexpected DingTalk defaults: %+v", c.Notifications.DingTalk)
+	}
+	if c.Notifications.WeCom.Enabled || c.Notifications.WeCom.KeyConfigured {
+		t.Fatalf("unexpected WeCom defaults: %+v", c.Notifications.WeCom)
+	}
+
+	const (
+		barkKey  = "bark_secret_key_123"
+		barkURL  = "http://192.168.10.20:8080/bark/"
+		dtToken  = "dt_secret_token_456"
+		dtSecret = "SEC_dt_secret_789"
+		wecomKey = "wc_secret_key_000"
+	)
+	c.Notifications.Bark = domain.BarkConfig{
+		Enabled:   true,
+		ServerURL: " " + barkURL + " ",
+		DeviceKey: " " + barkKey + " ",
+		Group:     " alerts ",
+		Sound:     " alarm ",
+		Level:     " timeSensitive ",
+	}
+	c.Notifications.DingTalk = domain.DingTalkConfig{
+		Enabled:     true,
+		AccessToken: " " + dtToken + " ",
+		Secret:      " " + dtSecret + " ",
+	}
+	c.Notifications.WeCom = domain.WeComConfig{
+		Enabled: true,
+		Key:     " " + wecomKey + " ",
+	}
+	if err = st.SaveConfig(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	for key, plain := range map[string]string{
+		"notify_bark_device_key":       barkKey,
+		"notify_dingtalk_access_token": dtToken,
+		"notify_dingtalk_secret":       dtSecret,
+		"notify_wecom_key":             wecomKey,
+	} {
+		var raw string
+		if err = st.DB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", key).Scan(&raw); err != nil {
+			t.Fatalf("query %s: %v", key, err)
+		}
+		if !security.IsEncrypted(raw) || raw == plain {
+			t.Fatalf("%s not encrypted at rest", key)
+		}
+	}
+
+	// Invalid Bark URL and level must be rejected without overwriting secrets.
+	bad := c
+	bad.Notifications.Bark.ServerURL = "ftp://invalid.local"
+	if err = st.SaveConfig(ctx, bad); err == nil {
+		t.Fatal("invalid Bark URL must be rejected")
+	}
+	bad = c
+	bad.Notifications.Bark.Level = "critical"
+	if err = st.SaveConfig(ctx, bad); err == nil {
+		t.Fatal("invalid Bark level must be rejected")
+	}
+
+	// Blank or whitespace secrets must retain stored credentials.
+	c.Notifications.Bark.DeviceKey = "   "
+	c.Notifications.DingTalk.AccessToken = ""
+	c.Notifications.DingTalk.Secret = "  "
+	c.Notifications.WeCom.Key = ""
+	if err = st.SaveConfig(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := saved.Notifications.Bark; !b.Enabled || b.ServerURL != barkURL || !b.DeviceKeyConfigured || b.DeviceKey != barkKey ||
+		b.Group != "alerts" || b.Sound != "alarm" || b.Level != "timeSensitive" {
+		t.Fatalf("unexpected saved Bark config: %+v", b)
+	}
+	if d := saved.Notifications.DingTalk; !d.Enabled || !d.AccessTokenConfigured || d.AccessToken != dtToken ||
+		!d.SecretConfigured || d.Secret != dtSecret {
+		t.Fatalf("unexpected saved DingTalk config: %+v", d)
+	}
+	if w := saved.Notifications.WeCom; !w.Enabled || !w.KeyConfigured || w.Key != wecomKey {
+		t.Fatalf("unexpected saved WeCom config: %+v", w)
+	}
+
+	// Clearing Bark server_url and group restores defaults while keeping device_key;
+	// enabled channels missing required fields are still allowed on save.
+	saved.Notifications.Bark = domain.BarkConfig{Enabled: true}
+	saved.Notifications.DingTalk = domain.DingTalkConfig{Enabled: true}
+	saved.Notifications.WeCom = domain.WeComConfig{Enabled: true}
+	if err = st.SaveConfig(ctx, saved); err != nil {
+		t.Fatalf("enabled channels missing required fields should save: %v", err)
+	}
+	reloaded, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := reloaded.Notifications.Bark; b.ServerURL != domain.DefaultBarkServerURL || b.Group != domain.DefaultBarkGroup || b.DeviceKey != barkKey {
+		t.Fatalf("unexpected reloaded Bark defaults/key: %+v", b)
+	}
+}

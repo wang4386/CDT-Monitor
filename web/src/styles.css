@@ -415,11 +415,11 @@ h3 { letter-spacing: 0; }
 .settings-panel > header h2, .chart-modal header h2 { margin: 0; }
 .settings-tabs { margin: 0 28px; padding: 4px; display: flex; gap: 4px; border-radius: 13px; background: var(--surface-muted); box-shadow: inset 0 1px 4px rgba(0,0,0,.055); overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
 .settings-tabs::-webkit-scrollbar { display: none; }
-.settings-tabs button, .channel-tabs button { flex: 1; min-height: 44px; border: 0; border-radius: 9px; background: transparent; display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 12px; font-weight: 750; color: var(--muted); cursor: pointer; transition: color var(--duration-fast) ease, background var(--duration-fast) ease, box-shadow var(--duration-base) var(--ease-out), transform var(--duration-fast) ease; }
+.settings-tabs button { flex: 1; min-height: 44px; border: 0; border-radius: 9px; background: transparent; display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 12px; font-weight: 750; color: var(--muted); cursor: pointer; transition: color var(--duration-fast) ease, background var(--duration-fast) ease, box-shadow var(--duration-base) var(--ease-out), transform var(--duration-fast) ease; }
 .settings-tabs button { flex: 1 0 90px; min-width: 90px; padding: 0 10px; white-space: nowrap; }
-.settings-tabs button:hover:not(.active), .channel-tabs button:hover:not(.active) { color: var(--ink); }
-.settings-tabs button.active, .channel-tabs button.active { color: var(--ink); background: var(--surface-raised); box-shadow: 0 10px 20px -17px rgba(0,0,0,.5), inset 0 0 0 1px var(--inner-line); }
-.settings-tabs svg, .channel-tabs svg { width: 17px; height: 17px; }
+.settings-tabs button:hover:not(.active) { color: var(--ink); }
+.settings-tabs button.active { color: var(--ink); background: var(--surface-raised); box-shadow: 0 10px 20px -17px rgba(0,0,0,.5), inset 0 0 0 1px var(--inner-line); }
+.settings-tabs svg { width: 17px; height: 17px; }
 .settings-content { padding: 26px 30px 30px; overflow: auto; }
 .settings-content { min-height: 0; overscroll-behavior: contain; scrollbar-gutter: stable; isolation: isolate; }
 .settings-content::-webkit-scrollbar { width: 10px; }
@@ -500,8 +500,6 @@ h3 { letter-spacing: 0; }
 .report-time-note { display: flex; align-items: flex-start; gap: 9px; margin: 10px 0 0; padding: 10px 12px; border-radius: 10px; background: rgba(225, 235, 248, .58); color: #3c5879; font-size: 12px; line-height: 1.5; }
 .report-time-note svg { flex: 0 0 auto; margin-top: 1px; color: var(--blue); }
 .report-time-note strong { font-variant-numeric: tabular-nums; font-weight: 750; }
-.notification-action-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-.channel-tabs { display: flex; margin-bottom: 22px; padding: 4px; border-radius: 13px; background: var(--surface-muted); }
 .webhook-variables { margin-bottom: 16px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-raised); }
 .webhook-variables__head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .webhook-variables__head span { font-size: 11px; font-weight: 800; }
@@ -512,10 +510,6 @@ h3 { letter-spacing: 0; }
 .webhook-variables__list code { font-size: 10px; font-weight: 800; }
 .webhook-variables__list span { font-size: 9px; }
 .webhook-template-modal .form-grid { margin-top: 18px; }
-.webhook-template-bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 0 0 20px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-raised); }
-.webhook-template-bar b { display: block; font-size: 12px; }
-.webhook-template-bar small { display: block; margin-top: 3px; color: var(--muted-soft); font-size: 10px; }
-.webhook-template-bar .select-control { min-width: 190px; }
 .key-create { display: grid; grid-template-columns: minmax(220px, 1fr) 1.5fr auto; align-items: end; gap: 18px; padding: 20px; border-radius: 16px; background: var(--surface-raised); box-shadow: 0 0 0 1px var(--line); }
 .scope-row { display: flex; flex-wrap: wrap; gap: 8px; padding-bottom: 4px; }
 .scope-chip { position: relative; height: 38px; padding: 0 13px; display: flex; align-items: center; border-radius: 9px; background: var(--surface-muted); color: var(--muted); font-size: 11px; font-weight: 750; cursor: pointer; transition: background var(--duration-fast) ease, color var(--duration-fast) ease, transform var(--duration-fast) var(--ease-out); }
@@ -671,11 +665,8 @@ h3 { letter-spacing: 0; }
   .account-billing { flex: 1; min-width: 0; }
   .modal-layer { padding: 12px; }
   .settings-panel { width: 100%; height: calc(100dvh - 24px); max-height: calc(100dvh - 24px); border-radius: 20px; }
-  .channel-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .webhook-template-modal { padding: 20px; }
   .webhook-template-modal .settings-footer { margin: 18px -20px -20px; }
-  .webhook-template-bar { align-items: stretch; flex-direction: column; gap: 10px; }
-  .webhook-template-bar .select-control { min-width: 0; }
   .settings-panel > header { padding: 20px 18px 15px; }
   .settings-tabs { margin: 0 14px; }
   .settings-tabs button { min-width: 62px; flex: 0 0 62px; padding: 0 4px; font-size: 9px; flex-direction: column; gap: 4px; }
@@ -701,8 +692,6 @@ h3 { letter-spacing: 0; }
   .about-version .button { width: 100%; justify-content: center; }
   .segmented button { font-size: 11px; padding: 4px 4px; }
   .daily-report-time-row { max-width: 100%; }
-  .notification-action-row { flex-direction: column; align-items: stretch; }
-  .notification-action-row .button { width: 100%; justify-content: center; }
   .instance-settings-modal { width: 100%; max-height: calc(100dvh - 24px); border-radius: 20px; }
   .instance-settings-modal > header { padding: 18px 20px 14px; }
   .instance-settings-modal__body { padding: 4px 20px 16px; }
@@ -758,10 +747,10 @@ h3 { letter-spacing: 0; }
 .empty-state:hover { background-color: var(--hover); }
 .empty-state h3, .empty-state span { color: var(--ink); }
 .settings-panel, .instance-settings-modal, .public-ip-modal, .chart-modal { background: var(--modal); }
-.settings-tabs, .channel-tabs { background: var(--surface-muted); }
-.settings-tabs button.active, .channel-tabs button.active { background: var(--surface-raised); color: var(--ink); }
+.settings-tabs { background: var(--surface-muted); }
+.settings-tabs button.active { background: var(--surface-raised); color: var(--ink); }
 .settings-footer { background: var(--surface); }
-.account-editor, .key-row, .log-row, .about-links a, .webhook-variables, .webhook-template-bar, .key-create { background: var(--surface); }
+.account-editor, .key-row, .log-row, .about-links a, .webhook-variables, .key-create { background: var(--surface); }
 .log-row:hover, .about-links a:hover { background: var(--hover); }
 .modal-scrim { background: var(--scrim); }
 .modal-layer--nested .modal-scrim { background: var(--scrim-nested); }
