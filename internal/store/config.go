@@ -22,6 +22,7 @@ var sensitiveSettings = map[string]bool{
 	"notify_tg_proxy_pass":   true,
 	"notify_wh_headers":      true,
 	"notify_wh_secret":       true,
+	"notify_wxpusher_spt":    true,
 	"backup_webdav_password": true,
 	"backup_ftp_password":    true,
 }
@@ -138,6 +139,11 @@ func (s *Store) GetConfig(ctx context.Context) (domain.Config, error) {
 				ProxyPass:       valueOr(settings, "notify_tg_proxy_pass", ""),
 				ProxyConfigured: settings["notify_tg_proxy_pass"] != "",
 			},
+			WxPusher: domain.WxPusherConfig{
+				Enabled:       boolSetting(settings, "notify_wxpusher_enabled", false),
+				SPT:           settings["notify_wxpusher_spt"],
+				SPTConfigured: settings["notify_wxpusher_spt"] != "",
+			},
 			Webhook: domain.WebhookConfig{
 				Enabled:          boolSetting(settings, "notify_wh_enabled", false),
 				URL:              valueOr(settings, "notify_wh_url", ""),
@@ -201,6 +207,9 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 	if config.Timezone == "" {
 		config.Timezone = "Asia/Shanghai"
 	}
+	if wp := config.Notifications.WxPusher; wp.SPT != "" && !wp.ValidSPT() {
+		return errors.New("invalid WxPusher SPT")
+	}
 	if setup && len(config.AdminPassword) < 10 {
 		return errors.New("administrator password must be at least 10 characters")
 	}
@@ -242,6 +251,7 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			"notify_tg_proxy_ip":      config.Notifications.Telegram.ProxyIP,
 			"notify_tg_proxy_port":    config.Notifications.Telegram.ProxyPort,
 			"notify_tg_proxy_user":    config.Notifications.Telegram.ProxyUser,
+			"notify_wxpusher_enabled": strconv.FormatBool(config.Notifications.WxPusher.Enabled),
 			"notify_wh_enabled":       strconv.FormatBool(config.Notifications.Webhook.Enabled),
 			"notify_wh_url":           config.Notifications.Webhook.URL,
 			"notify_wh_method":        config.Notifications.Webhook.Method,
@@ -271,6 +281,7 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			"notify_tg_proxy_pass":   config.Notifications.Telegram.ProxyPass,
 			"notify_wh_headers":      config.Notifications.Webhook.Headers,
 			"notify_wh_secret":       config.Notifications.Webhook.Secret,
+			"notify_wxpusher_spt":    strings.TrimSpace(config.Notifications.WxPusher.SPT),
 			"backup_webdav_password": config.Backup.WebDAVPassword,
 			"backup_ftp_password":    config.Backup.FTPPassword,
 		} {

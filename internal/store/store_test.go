@@ -818,3 +818,46 @@ func TestAccountOSFieldsRoundTrip(t *testing.T) {
 		t.Fatalf("identity change kept OS fields: os_name=%q os_detected=%q", accounts[0].OSName, accounts[0].OSDetected)
 	}
 }
+
+func TestWxPusherSecretRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	c, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Notifications.WxPusher.Enabled || c.Notifications.WxPusher.SPTConfigured {
+		t.Fatal("expected opt-in channel")
+	}
+	const token = "SPT_demo-only"
+	c.Notifications.WxPusher = domain.WxPusherConfig{Enabled: true, SPT: token}
+	if err = st.SaveConfig(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	var raw string
+	if err = st.DB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key='notify_wxpusher_spt'").Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if !security.IsEncrypted(raw) || raw == token {
+		t.Fatal("SPT not protected at rest")
+	}
+	c.Notifications.WxPusher.SPT = "invalid"
+	if err = st.SaveConfig(ctx, c); err == nil {
+		t.Fatal("invalid input must not overwrite the stored SPT")
+	}
+	c.Notifications.WxPusher.SPT = ""
+	if err = st.SaveConfig(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := st.GetConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := saved.Notifications.WxPusher; !v.Enabled || !v.SPTConfigured || v.SPT != token {
+		t.Fatal("blank SPT must keep saved value")
+	}
+}

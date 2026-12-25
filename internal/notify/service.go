@@ -36,7 +36,7 @@ func New() *Service {
 }
 
 func EnabledChannels(config domain.Config) []string {
-	channels := make([]string, 0, 3)
+	channels := make([]string, 0, 4)
 	if config.Notifications.Email.Enabled && config.Notifications.Email.To != "" {
 		channels = append(channels, "email")
 	}
@@ -45,6 +45,9 @@ func EnabledChannels(config domain.Config) []string {
 	}
 	if config.Notifications.Webhook.Enabled && config.Notifications.Webhook.URL != "" {
 		channels = append(channels, "webhook")
+	}
+	if config.Notifications.WxPusher.Enabled && config.Notifications.WxPusher.ValidSPT() {
+		channels = append(channels, "wxpusher")
 	}
 	return channels
 }
@@ -55,6 +58,8 @@ func (s *Service) Send(ctx context.Context, channel string, event domain.Notific
 		return sendEmail(ctx, config.Notifications.Email, event)
 	case "telegram":
 		return s.sendTelegram(ctx, config.Notifications.Telegram, event)
+	case "wxpusher":
+		return s.sendWxPusher(ctx, config.Notifications.WxPusher, event)
 	case "webhook":
 		return s.sendWebhook(ctx, config.Notifications.Webhook, event)
 	default:

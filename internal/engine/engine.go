@@ -347,6 +347,11 @@ func applyNotificationPreview(current domain.Config, channel string, preview dom
 			preview.Telegram.ProxyPass = current.Notifications.Telegram.ProxyPass
 		}
 		current.Notifications.Telegram = preview.Telegram
+	case "wxpusher":
+		if preview.WxPusher.SPT == "" {
+			preview.WxPusher.SPT = current.Notifications.WxPusher.SPT
+		}
+		current.Notifications.WxPusher = preview.WxPusher
 	case "webhook":
 		if preview.Webhook.Headers == "" {
 			preview.Webhook.Headers = current.Notifications.Webhook.Headers
@@ -1920,7 +1925,7 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 	}
 	preview := len(notificationPreview) > 0 && notificationPreview[0] != nil
 	if preview {
-		for _, channel := range []string{"email", "telegram", "webhook"} {
+		for _, channel := range []string{"email", "telegram", "webhook", "wxpusher"} {
 			config = applyNotificationPreview(config, channel, *notificationPreview[0])
 		}
 	}
