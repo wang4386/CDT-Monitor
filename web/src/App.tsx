@@ -24,7 +24,7 @@ import {
   APIKeyRecord, Account, AccountSummary, Config, History, Job, LogEntry, PasskeyRecord,
   ProviderMeta, StatusResponse, SystemInfo, defaultConfig, emptyAccount,
 } from './types'
-import { anyAccountSupports, capabilitiesOf, defaultProviders, providerMetaOf, providerOptions, regionOptions } from './providers'
+import { anyAccountSupports, capabilitiesOf, defaultProviders, isProviderDisabled, providerMetaOf, providerOptions, regionOptions } from './providers'
 
 type Phase = 'loading' | 'setup' | 'login' | 'dashboard' | 'fatal'
 type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string; leaving?: boolean }
@@ -45,6 +45,7 @@ export default function App() {
   const [status, setStatus] = useState<StatusResponse>({ accounts: [], system_last_run: '' })
   const [config, setConfig] = useState<Config | null>(null)
   const [providers, setProviders] = useState<ProviderMeta[]>(defaultProviders)
+  const [extensionsRev, setExtensionsRev] = useState(0)
   const [fatal, setFatal] = useState('')
   const [toasts, setToasts] = useState<Toast[]>([])
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -65,12 +66,21 @@ export default function App() {
     const [nextStatus, nextConfig, nextProviders] = await Promise.all([
       api<StatusResponse>('/api/v1/status'),
       api<Config>('/api/v1/config'),
-      api<{ providers: ProviderMeta[] }>('/api/v1/providers').catch(() => ({ providers: defaultProviders })),
+      api<{ providers: ProviderMeta[] }>('/api/v1/providers', { cache: 'no-store' }).catch(() => ({ providers: defaultProviders })),
     ])
     setStatus(nextStatus)
     setConfig(nextConfig)
     if (Array.isArray(nextProviders?.providers) && nextProviders.providers.length > 0) setProviders(nextProviders.providers)
     setPhase('dashboard')
+  }, [])
+
+  const refreshProviders = useCallback(async () => {
+    try {
+      const next = await api<{ providers: ProviderMeta[] }>('/api/v1/providers', { cache: 'no-store' })
+      if (Array.isArray(next?.providers) && next.providers.length > 0) setProviders(next.providers)
+    } catch (error) {
+      if (error instanceof APIError && error.status === 401) setPhase('login')
+    }
   }, [])
 
   const refreshStatus = useCallback(async (fresh = false) => {
@@ -80,6 +90,11 @@ export default function App() {
       if (error instanceof APIError && error.status === 401) setPhase('login')
     }
   }, [])
+
+  const handleExtensionsChanged = useCallback(async () => {
+    setExtensionsRev((value) => value + 1)
+    await Promise.all([refreshProviders(), refreshStatus(true)])
+  }, [refreshProviders, refreshStatus])
 
   useEffect(() => {
     void (async () => {
@@ -119,6 +134,7 @@ export default function App() {
         status={status}
         config={config!}
         providers={providers}
+        extensionsRev={extensionsRev}
         onRefresh={refreshStatus}
         onSettings={(tab) => { setSettingsTab(tab ?? 'general'); setSettingsOpen(true) }}
         onAdmin={() => setAdminOpen(true)}
@@ -135,6 +151,7 @@ export default function App() {
           providers={providers}
           onClose={() => setSettingsOpen(false)}
           onSaved={(next) => { setConfig(next); setSettingsOpen(false); void refreshStatus(true) }}
+          onExtensionsChanged={handleExtensionsChanged}
           notify={notify}
         />
         )}
@@ -177,6 +194,7 @@ function SetupWizard({ onComplete, notify }: { onComplete: () => Promise<void>; 
   const [step, setStep] = useState(0)
   const [config, setConfig] = useState<Config>(() => ({ ...defaultConfig(), accounts: [emptyAccount()] }))
   const [providers, setProviders] = useState<ProviderMeta[]>(defaultProviders)
+  const [extensionsRev, setExtensionsRev] = useState(0)
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
   const [visible, setVisible] = useState(false)
@@ -303,6 +321,7 @@ function Login({ onComplete }: { onComplete: () => Promise<void> }) {
 function sumUniqueTrafficUsed(accounts: AccountSummary[]): number {
   const byScope = new Map<string, { used: number; ts: number }>()
   for (const account of accounts) {
+    if (account.extension_disabled) continue
     const scope = account.traffic_scope?.trim() || `account:${account.id}`
     const flowUsed = Number.isFinite(account.flow_used) ? account.flow_used : 0
     const parsedTs = account.last_updated ? Date.parse(account.last_updated) : 0
@@ -317,8 +336,8 @@ function sumUniqueTrafficUsed(accounts: AccountSummary[]): number {
   return Math.round(sum * 100) / 100
 }
 
-function Dashboard({ status, config, providers, onRefresh, onSettings, onAdmin, onHistory, onConfigChange, notify, onLogout }: {
-  status: StatusResponse; config: Config; providers: ProviderMeta[]; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: (tab?: string) => void; onAdmin: () => void; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
+function Dashboard({ status, config, providers, extensionsRev = 0, onRefresh, onSettings, onAdmin, onHistory, onConfigChange, notify, onLogout }: {
+  status: StatusResponse; config: Config; providers: ProviderMeta[]; extensionsRev?: number; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: (tab?: string) => void; onAdmin: () => void; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
 }) {
   const [configuringAccount, setConfiguringAccount] = useState<Account | null>(null)
   const [ddnsMembership, setDDNSMembership] = useState<Record<string, { record_id: number; name: string; color: string }>>({})
@@ -330,20 +349,24 @@ function Dashboard({ status, config, providers, onRefresh, onSettings, onAdmin, 
       .then(async (res) => {
         if (cancelled || !Array.isArray(res?.extensions)) return
         setTerminalEnabled(res.extensions.some((ext) => ext.id === 'terminal' && ext.enabled))
-        if (!res.extensions.some((ext) => ext.id === 'ddns' && ext.enabled)) return
+        if (!res.extensions.some((ext) => ext.id === 'ddns' && ext.enabled)) {
+          setDDNSMembership({})
+          return
+        }
         const m = await api<{ membership: Record<string, { record_id: number; name: string; color: string }> }>('/api/v1/extensions/ddns/membership')
         if (!cancelled && m?.membership && typeof m.membership === 'object') setDDNSMembership(m.membership)
       })
       .catch(() => {})
     return () => { cancelled = true }
-  }, [])
+  }, [extensionsRev])
 	const [ipSelection, setIPSelection] = useState<{ account: AccountSummary; anchor: HTMLElement } | null>(null)
   const [busy, setBusy] = useState<Record<number, string>>({})
   const [mobileMenu, setMobileMenu] = useState(false)
   const [refreshingAll, setRefreshingAll] = useState(false)
   const metricSpotlight = useSpotlight<HTMLElement>()
-  const running = status.accounts.filter((account) => account.instance_status === 'Running').length
-  const warning = status.accounts.filter((account) => account.over_threshold).length
+  const disabledCount = status.accounts.filter((account) => account.extension_disabled).length
+  const running = status.accounts.filter((account) => !account.extension_disabled && account.instance_status === 'Running').length
+  const warning = status.accounts.filter((account) => !account.extension_disabled && account.over_threshold).length
   const used = typeof status.total_flow_used === 'number' && Number.isFinite(status.total_flow_used)
     ? status.total_flow_used
     : sumUniqueTrafficUsed(status.accounts)
@@ -392,6 +415,10 @@ function Dashboard({ status, config, providers, onRefresh, onSettings, onAdmin, 
   }
 
   const runAction = async (account: AccountSummary, action: 'start' | 'stop' | 'refresh' | 'rotate') => {
+    if (account.extension_disabled) {
+      notify(`${providerMetaOf(providers, account.provider).name} 扩展已停用，请先在「设置 → 扩展」中启用`, 'error')
+      return
+    }
     const caps = capabilitiesOf(providers, account.provider, account.capabilities)
     const effectiveKeepAlive = account.keep_alive != null ? account.keep_alive : config.keep_alive
     if (action === 'stop' && effectiveKeepAlive && caps.spot_keep_alive) { notify('保活启用时不能手动关机', 'error'); return }
@@ -468,7 +495,7 @@ function Dashboard({ status, config, providers, onRefresh, onSettings, onAdmin, 
         <Metric icon={<AlertTriangle />} label="阈值告警" value={warning} suffix="项" tone="amber" />
       </section>
 
-      <div className="section-heading"><div><p className="eyebrow">MANAGED INSTANCES</p><h2>实例与流量</h2></div><span>{status.accounts.length} 个配置</span></div>
+      <div className="section-heading"><div><p className="eyebrow">MANAGED INSTANCES</p><h2>实例与流量</h2></div><span>{status.accounts.length} 个配置{disabledCount > 0 ? ` · ${disabledCount} 个已停用` : ''}</span></div>
       {status.accounts.length === 0 ? (
         <button className="empty-state" onClick={() => onSettings()}><Cloud /><h3>添加第一个云端实例</h3><p>进入设置完成 AccessKey 与实例信息配置</p><span>打开设置<ChevronRight size={16} /></span></button>
       ) : (
@@ -510,6 +537,20 @@ function Dashboard({ status, config, providers, onRefresh, onSettings, onAdmin, 
 function AccountCard({ account, index, providers, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS, terminalEntry, onTerminal }: { account: AccountSummary; index: number; providers: ProviderMeta[]; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh' | 'rotate') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void; terminalEntry?: boolean; onTerminal?: () => void }) {
   const meta = providerMetaOf(providers, account.provider)
   const caps = capabilitiesOf(providers, account.provider, account.capabilities)
+  const extDisabled = Boolean(account.extension_disabled)
+  const extTipId = useId()
+  const extTipRef = useRef<HTMLDivElement>(null)
+  const [extTipOpen, setExtTipOpen] = useState(false)
+  const disabledWarning = `${meta.name} 扩展已停用：后台轮询与超限自动停机保护已停止，超额流量计费将无人拦截。请在「设置 → 扩展」中重新启用。`
+  useEffect(() => {
+    const tip = extTipRef.current
+    if (!tip) return
+    const onToggle = (event: Event) => {
+      setExtTipOpen((event as Event & { newState?: string }).newState === 'open')
+    }
+    tip.addEventListener('toggle', onToggle)
+    return () => tip.removeEventListener('toggle', onToggle)
+  }, [extDisabled])
   const statusTone = statusClass(account.instance_status)
   const osIcon = resolveOSIcon(account.os_detected, account.os_name)
   const currency = account.currency === 'USD' ? '$' : '¥'
@@ -530,10 +571,10 @@ function AccountCard({ account, index, providers, sharedTraffic = false, busy, k
     clipPath: `inset(0 ${100 - progress * 100}% 0 0 round 99px)`,
   } as CSSProperties
   return (
-    <article ref={spotlight.ref} onPointerMove={spotlight.onPointerMove} onPointerLeave={spotlight.onPointerLeave} style={cardStyle} className={`glass-card account-card ${account.over_threshold ? 'account-card--alert' : ''}`}>
+    <article ref={spotlight.ref} onPointerMove={spotlight.onPointerMove} onPointerLeave={spotlight.onPointerLeave} style={cardStyle} className={`glass-card account-card ${account.over_threshold && !extDisabled ? 'account-card--alert' : ''}`}>
 	      <header className="account-card__header">
         {osIcon ? <div className="status-icon" style={{ color: osIcon.color, background: osIcon.tint }} title={account.os_detected || account.os_name}><OSIconGlyph def={osIcon} /></div> : <div className={`status-icon ${statusTone}`}><Server size={20} /></div>}
-	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><span className="provider-chip" title={meta.name}>{meta.name}</span><span className="account-region"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span></span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{account.static_ip && <span className="static-ip-chip" title="已绑定静态 IP">静态 IP</span>}{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><Waypoints size={13} />DDNS<i style={{ background: ddnsEntry.color || '#64748b' }} /></button>}</div></div>
+	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><span className="provider-chip" title={meta.name}>{meta.name}</span>{extDisabled && (<><button type="button" className="ext-disabled-chip" title={disabledWarning} aria-expanded={extTipOpen} aria-controls={extTipId} {...({ popovertarget: extTipId, popovertargetaction: 'toggle' } as Record<string, string>)}><AlertTriangle size={10} aria-hidden="true" />扩展已停用</button><div ref={extTipRef} id={extTipId} role="tooltip" className="ext-disabled-popover" {...({ popover: 'auto' } as Record<string, string>)}><div className="ext-disabled-popover__head"><AlertTriangle size={14} aria-hidden="true" /><strong>{meta.name} 扩展已停用</strong></div><p>后台轮询与超限自动停机保护已停止，超额流量计费将无人拦截。请在「设置 → 扩展」中重新启用。</p></div></>)}<span className="account-region"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span></span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{account.static_ip && <span className="static-ip-chip" title="已绑定静态 IP">静态 IP</span>}{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><Waypoints size={13} />DDNS<i style={{ background: ddnsEntry.color || '#64748b' }} /></button>}</div></div>
         <div className="account-card__side">
           <div className={`status-pill ${statusTone}`}><i />{statusLabel(account.instance_status)}</div>
           {showBilling && <div className="account-billing" aria-label="账单与余额"><div><span>本月费用</span><b><AnimatedNumber value={account.monthly_cost} decimals={2} prefix={currency} placeholder="待同步" /></b></div><div><span>账户余额</span><b><AnimatedNumber value={account.balance} decimals={2} prefix={currency} placeholder="待同步" /></b></div><small className={account.billing_error ? 'billing-error' : ''}>{account.billing_error || (hasBilling ? '已同步' : busy === 'refresh' ? <span className="shiny">同步中</span> : '待同步')}</small></div>}
@@ -543,15 +584,15 @@ function AccountCard({ account, index, providers, sharedTraffic = false, busy, k
       <div className="progress-track"><i style={progressStyle} className={account.over_threshold ? 'danger' : account.percentage >= account.threshold * .8 ? 'warning' : ''} /></div>
       <div className="progress-meta"><span><AnimatedNumber value={account.percentage} decimals={2} suffix="%"/> 已使用</span><span>阈值 {account.threshold}%</span></div>
       <footer className="account-card__footer">
-        <span className={account.stale ? 'stale' : ''}><Clock3 size={14} />{account.last_updated ? formatTime(account.last_updated) : '等待首次同步'}</span>
+        <span className={account.stale || extDisabled ? 'stale' : ''} title={extDisabled ? disabledWarning : undefined}><Clock3 size={14} />{account.last_updated ? formatTime(account.last_updated) : '等待首次同步'}</span>
         <div className="control-group">
           <IconButton label="实例设置" onClick={onConfigure}><Settings /></IconButton>
-          {terminalEntry && <IconButton label="在线终端" onClick={() => onTerminal?.()}><SquareTerminal /></IconButton>}
-          <IconButton label="刷新实例" disabled={!!busy} onClick={() => onAction('refresh')}>{busy === 'refresh' ? <LoaderCircle className="spin" /> : <RefreshCw />}</IconButton>
+          {terminalEntry && <IconButton label="在线终端" title={extDisabled ? '扩展已停用，动态 IP 可能已失效，已禁用在线终端' : '在线终端'} disabled={extDisabled} onClick={() => onTerminal?.()}><SquareTerminal /></IconButton>}
+          <IconButton label="刷新实例" title={extDisabled ? '扩展已停用，已暂停刷新' : '刷新实例'} disabled={!!busy || extDisabled} onClick={() => onAction('refresh')}>{busy === 'refresh' ? <LoaderCircle className="spin" /> : <RefreshCw />}</IconButton>
           {/* 换 IP：仅 ip_rotate 为真的厂商且非静态 IP、运行中时展示。 */}
-          {caps.ip_rotate && !account.static_ip && account.instance_status === 'Running' && <IconButton label="更换公网 IP" disabled={!!busy} onClick={() => onAction('rotate')}>{busy === 'rotate' ? <LoaderCircle className="spin" /> : <Zap />}</IconButton>}
-          {caps.instance_power && account.instance_status === 'Stopped' && <IconButton label="开机" disabled={!!busy} tone="positive" onClick={() => onAction('start')}>{busy === 'start' ? <LoaderCircle className="spin" /> : <Play />}</IconButton>}
-          {caps.instance_power && account.instance_status === 'Running' && <IconButton label={stopBlocked ? '保活启用，不能关机' : '关机'} disabled={!!busy || stopBlocked} tone="danger" onClick={() => onAction('stop')}>{busy === 'stop' ? <LoaderCircle className="spin" /> : <Power />}</IconButton>}
+          {caps.ip_rotate && !account.static_ip && account.instance_status === 'Running' && <IconButton label="更换公网 IP" title={extDisabled ? '扩展已停用，已暂停更换公网 IP' : '更换公网 IP'} disabled={!!busy || extDisabled} onClick={() => onAction('rotate')}>{busy === 'rotate' ? <LoaderCircle className="spin" /> : <Zap />}</IconButton>}
+          {caps.instance_power && account.instance_status === 'Stopped' && <IconButton label="开机" title={extDisabled ? '扩展已停用，已暂停开机操作' : '开机'} disabled={!!busy || extDisabled} tone="positive" onClick={() => onAction('start')}>{busy === 'start' ? <LoaderCircle className="spin" /> : <Play />}</IconButton>}
+          {caps.instance_power && account.instance_status === 'Running' && <IconButton label={stopBlocked ? '保活启用，不能关机' : '关机'} title={extDisabled ? '扩展已停用，已暂停关机操作' : stopBlocked ? '保活启用，不能关机' : '关机'} disabled={!!busy || stopBlocked || extDisabled} tone="danger" onClick={() => onAction('stop')}>{busy === 'stop' ? <LoaderCircle className="spin" /> : <Power />}</IconButton>}
         </div>
       </footer>
     </article>
@@ -746,7 +787,7 @@ function InstanceSettingsModal({
   )
 }
 
-function SettingsPanel({ initial, initialTab, providers, onClose, onSaved, notify }: { initial: Config; initialTab?: string; providers: ProviderMeta[]; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
+function SettingsPanel({ initial, initialTab, providers, onClose, onSaved, onExtensionsChanged, notify }: { initial: Config; initialTab?: string; providers: ProviderMeta[]; onClose: () => void; onSaved: (config: Config) => void; onExtensionsChanged?: () => Promise<void> | void; notify: (message: string, tone?: Toast['tone']) => void }) {
   const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'extensions' | 'ddns' | 'terminal' | 'logs' | 'about'>((initialTab as 'general' | undefined) || 'general')
   const [config, setConfig] = useState<Config>(() => structuredClone(initial))
   const [busy, setBusy] = useState(false)
@@ -776,10 +817,19 @@ function SettingsPanel({ initial, initialTab, providers, onClose, onSaved, notif
     try {
       await api('/api/v1/config', { method: 'PUT', body: JSON.stringify(config) })
       if (config.enable_billing && !initial.enable_billing) {
-        const refreshes = config.accounts.filter((account) => account.id > 0).map((account) => api(`/api/v1/accounts/${account.id}/refresh`, { method: 'POST', body: '{}' }))
-        const results = await Promise.allSettled(refreshes)
-        if (results.some((result) => result.status === 'fulfilled')) notify('配置已保存，账单同步已开始', 'success')
-        else notify('配置已保存，账单将在下次同步时更新', 'info')
+        const refreshTargets = config.accounts.filter((account) => {
+          if (account.id <= 0) return false
+          if (isProviderDisabled(providers, account.provider)) return false
+          return capabilitiesOf(providers, account.provider).balance_query
+        })
+        if (refreshTargets.length === 0) {
+          notify('配置已安全保存', 'success')
+        } else {
+          const refreshes = refreshTargets.map((account) => api(`/api/v1/accounts/${account.id}/refresh`, { method: 'POST', body: '{}' }))
+          const results = await Promise.allSettled(refreshes)
+          if (results.some((result) => result.status === 'fulfilled')) notify('配置已保存，账单同步已开始', 'success')
+          else notify('配置已保存，账单将在下次同步时更新', 'info')
+        }
       } else {
         notify('配置已安全保存', 'success')
       }
@@ -815,6 +865,7 @@ function SettingsPanel({ initial, initialTab, providers, onClose, onSaved, notif
             <ExtensionsSettings
               notify={notify}
               onStatusChange={syncEnabledExtensions}
+              onToggled={() => onExtensionsChanged?.()}
               onOpenExtension={(id) => { if (id === 'ddns') setTab('ddns'); if (id === 'terminal') setTab('terminal') }}
             />
           )}
@@ -869,6 +920,7 @@ function AccountSettings({ config, providers, onChange }: { config: Config; prov
   const remove = (index: number) => onChange({ ...config, accounts: config.accounts.filter((_, current) => current !== index) })
   const clone = (index: number) => {
     const source = config.accounts[index]
+    if (isProviderDisabled(providers, source.provider)) return
     const copy: Account = {
       ...source,
       id: 0,
@@ -883,15 +935,25 @@ function AccountSettings({ config, providers, onChange }: { config: Config; prov
     onChange({ ...config, accounts })
   }
   return <div className="settings-section"><div className="section-title-row"><SectionTitle icon={<Server />} title="云端实例" subtitle="CLOUD INSTANCES" /><button className="button button--secondary button--small" onClick={() => onChange({ ...config, accounts: [...config.accounts, emptyAccount()] })}><Plus />添加实例</button></div>
-	    <div className="account-settings-list">{config.accounts.length === 0 && <div className="subtle-empty"><Database />尚未配置实例</div>}{config.accounts.map((account, index) => <div className="account-editor" key={account.id || `new-${index}`}><div className="account-editor__head"><span>{account.remark || `实例 ${index + 1}`}</span><div className="account-editor__actions"><IconButton label="复制" onClick={() => clone(index)}><Copy /></IconButton><IconButton label="删除" tone="danger" onClick={() => remove(index)}><Trash2 /></IconButton></div></div><AccountFields account={account} providers={providers} timezone={config.timezone} onChange={(next) => update(index, next)} /></div>)}</div>
+	    <div className="account-settings-list">{config.accounts.length === 0 && <div className="subtle-empty"><Database />尚未配置实例</div>}{config.accounts.map((account, index) => {
+      const disabled = isProviderDisabled(providers, account.provider)
+      const meta = providerMetaOf(providers, account.provider)
+      return <div className="account-editor" key={account.id || `new-${index}`}><div className="account-editor__head"><span>{account.remark || `实例 ${index + 1}`}</span><div className="account-editor__actions"><IconButton label="复制" title={disabled ? `${meta.name} 扩展已停用，已禁用复制` : '复制'} disabled={disabled} onClick={() => clone(index)}><Copy /></IconButton><IconButton label="删除" tone="danger" onClick={() => remove(index)}><Trash2 /></IconButton></div></div><AccountFields account={account} providers={providers} timezone={config.timezone} onChange={(next) => update(index, next)} /></div>
+    })}</div>
   </div>
 }
 
 function AccountFields({ account, timezone = 'Asia/Shanghai', onChange, compact = false, providers }: { account: Account; timezone?: string; onChange: (account: Account) => void; compact?: boolean; providers: ProviderMeta[] }) {
+  const wantedProvider = (account.provider || '').trim() || 'aliyun_cdt'
+  const matchedProvider = providers.find((item) => item.id === wantedProvider)
+  const providerDisabled = isProviderDisabled(providers, account.provider)
   const meta = providerMetaOf(providers, account.provider)
   const caps = meta.capabilities
   const fields = meta.credentials
   const regionOpts = regionOptions(meta)
+  const providerSelectOptions = providerDisabled
+    ? [{ value: wantedProvider, label: `${matchedProvider ? matchedProvider.name : wantedProvider}（扩展已停用）`, meta: wantedProvider }]
+    : providerOptions(providers)
   const credentialField = (key: string): ReactElement => {
     const spec = fields.find((item) => item.key === key)
     const label = spec?.label || key
@@ -902,13 +964,16 @@ function AccountFields({ account, timezone = 'Asia/Shanghai', onChange, compact 
     return <Field key={key} label={label}><input autoComplete="off" value={account.access_key_id} onChange={(event) => onChange({ ...account, access_key_id: event.target.value })} placeholder={placeholder} /></Field>
   }
   const credentialKeys = fields.map((item) => item.key)
-  return <div className={`form-grid account-fields ${compact ? 'compact' : ''}`} data-provider={meta.id}>
-    <SelectField label="云厂商" value={meta.id} options={providerOptions(providers)} onChange={(value) => {
+  return <div className={`form-grid account-fields ${compact ? 'compact' : ''}`} data-provider={providerDisabled ? wantedProvider : meta.id}>
+    <SelectField label="云厂商" value={providerDisabled ? wantedProvider : meta.id} options={providerSelectOptions} disabled={providerDisabled} onChange={(value) => {
+      if (value === meta.id) return
       const next = providerMetaOf(providers, value)
-      // 切厂商时重置与旧厂商绑定的字段，避免带入无效地域 / 实例名。
+      // 切厂商时重置与旧厂商绑定的字段与已存凭据状态，避免跨厂商沿用 Secret 或带入无效地域 / 实例名。
       onChange({
         ...account,
         provider: value,
+        access_key_secret: '',
+        secret_configured: false,
         region_id: next.regions[0]?.value || '',
         instance_id: '',
         max_traffic: next.quota_mode === 'auto' ? 0 : (account.max_traffic > 0 ? account.max_traffic : 200),

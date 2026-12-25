@@ -95,9 +95,9 @@ function VerifyDialog({ action, fileName, onVerified, onClose, notify }: {
       <header><div><p className="eyebrow">RE-AUTHENTICATION</p><h2>{{ export: '导出备份', import: '导入备份', upload: '上传云备份', download: '下载云备份' }[action]}</h2></div>
         <button type="button" className="icon-button" aria-label="关闭" onClick={onClose}><X /></button></header>
       {action === 'export' && <p className="muted">备份包包含数据库与主密钥，等于你的全部凭据。导出前需要再次验证身份，下载后请妥善保管该文件。</p>}
-      {action === 'import' && <p className="muted backup-danger"><TriangleAlert />导入将覆盖当前全部配置与历史数据，且管理员密码会变为备份时的密码。导入前系统会自动为当前数据留一份保险备份，导入在重启后生效。{fileName ? `待导入文件：${fileName}` : ''}</p>}
+      {action === 'import' && <p className="muted backup-danger"><TriangleAlert />导入将覆盖当前全部配置与历史数据，且管理员密码会变为备份时的密码。导入前系统会自动为当前数据留一份保险备份，导入在重启后生效。备份中的已启用扩展（含 AWS 光帆、DDNS、在线终端）也会按备份状态恢复；若曾启用 AWS 光帆，重启后将立即恢复轮询与超限停机。{fileName ? `待导入文件：${fileName}` : ''}</p>}
       {action === 'upload' && <p className="muted">把当前数据库与主密钥打包上传到 WebDAV（使用已保存的云备份配置）。上传前需要再次验证身份。</p>}
-      {action === 'download' && <p className="muted backup-danger"><TriangleAlert />从云端下载该备份并暂存导入，重启后将覆盖当前全部配置与历史数据，管理员密码也会变为备份时的密码。导入前系统会自动为当前数据留一份保险备份。{fileName ? `待下载文件：${fileName}` : ''}</p>}
+      {action === 'download' && <p className="muted backup-danger"><TriangleAlert />从云端下载该备份并暂存导入，重启后将覆盖当前全部配置与历史数据，管理员密码也会变为备份时的密码。导入前系统会自动为当前数据留一份保险备份。备份中的已启用扩展（含 AWS 光帆、DDNS、在线终端）也会按备份状态恢复；若曾启用 AWS 光帆，重启后将立即恢复轮询与超限停机。{fileName ? `待下载文件：${fileName}` : ''}</p>}
       <div className="field"><label htmlFor="backup-verify-password">管理员密码</label>
         <div className="input-shell"><LockKeyhole /><input id="backup-verify-password" type="password" value={password} autoComplete="current-password" onChange={(event) => setPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void confirmPassword() }} placeholder="输入管理员密码" /></div></div>
       <footer className="settings-footer">
@@ -144,10 +144,11 @@ function ExportImport({ info, notify, onChanged }: { info: StorageInfo | null; n
     else form.set('verify_token', credentials.verify_token)
     const response = await rawFetch('/api/v1/backup/import', { method: 'POST', body: form })
     if (!response.ok) { notify(await errorMessage(response, '导入失败'), 'error'); return }
+    const result = await response.json().catch(() => ({})) as { message?: string }
     setVerifyFor(null)
     setImportFile(null)
     onChanged()
-    notify('备份已校验并暂存，重启后生效', 'success')
+    notify(result.message || '备份已校验并暂存，重启后生效', 'success')
   }
 
   const restart = async () => {
@@ -258,9 +259,10 @@ function CloudTargetSection({ target, title, enabled, onToggle, notify, onChange
       body: JSON.stringify({ target, name: downloadName, ...credentials }),
     })
     if (!response.ok) { notify(await errorMessage(response, '下载失败'), 'error'); return }
+    const result = await response.json().catch(() => ({})) as { message?: string }
     setVerifyFor(null)
     onChanged()
-    notify('云端备份已下载并暂存，重启后生效', 'success')
+    notify(result.message || '云端备份已下载并暂存，重启后生效', 'success')
   }
 
   return <div className="backup-target">

@@ -1,11 +1,12 @@
 import type { SelectOption } from './controls'
 import type { ProviderCapabilities, ProviderMeta, ProviderRegion } from './types'
 
-/** 默认厂商元数据（初始化首帧渲染及离线静态预览时使用，与后端 /api/v1/providers 同构）。 */
+/** 默认厂商元数据（仅保留默认启用的阿里云 CDT，避免接口失败时泄漏可选扩展厂商）。 */
 export const defaultProviders: ProviderMeta[] = [
   {
     id: 'aliyun_cdt',
     name: '阿里云 CDT',
+    enabled: true,
     capabilities: {
       traffic_monitor: true,
       quota_scope: 'account',
@@ -38,46 +39,13 @@ export const defaultProviders: ProviderMeta[] = [
     shutdown_mode_enabled: true,
     quota_mode: 'manual',
   },
-  {
-    id: 'aws_lightsail',
-    name: 'AWS 光帆',
-    capabilities: {
-      traffic_monitor: true,
-      quota_scope: 'instance',
-      balance_query: false,
-      instance_power: true,
-      scheduled_power: false,
-      spot_keep_alive: false,
-      threshold_stop: true,
-      dns_linkage: true,
-      usage_split_in_out: true,
-      ip_rotate: true,
-      period_label: 'UTC 自然月',
-      quota_unit: 'GB',
-    },
-    credentials: [
-      { key: 'access_key_id', label: 'Access Key ID', secret: false, placeholder: 'AKIA…' },
-      { key: 'access_key_secret', label: 'Secret Access Key', secret: true, placeholder: '输入 Secret' },
-    ],
-    regions: [
-      ['us-east-1', '美东 · 弗吉尼亚 (us-east-1)'], ['us-east-2', '美东 · 俄亥俄 (us-east-2)'],
-      ['us-west-2', '美西 · 俄勒冈 (us-west-2)'], ['ca-central-1', '加拿大 · 蒙特利尔 (ca-central-1)'],
-      ['eu-west-1', '欧洲 · 爱尔兰 (eu-west-1)'], ['eu-west-2', '欧洲 · 伦敦 (eu-west-2)'],
-      ['eu-west-3', '欧洲 · 巴黎 (eu-west-3)'], ['eu-central-1', '欧洲 · 法兰克福 (eu-central-1)'],
-      ['eu-south-2', '欧洲 · 西班牙 (eu-south-2)'], ['eu-north-1', '欧洲 · 斯德哥尔摩 (eu-north-1)'],
-      ['ap-northeast-1', '亚太 · 东京 (ap-northeast-1)'], ['ap-northeast-2', '亚太 · 首尔 (ap-northeast-2)'],
-      ['ap-southeast-1', '亚太 · 新加坡 (ap-southeast-1)'], ['ap-southeast-2', '亚太 · 悉尼 · 半额度 (ap-southeast-2)'],
-      ['ap-southeast-3', '亚太 · 雅加达 · 半额度 (ap-southeast-3)'], ['ap-southeast-5', '亚太 · 马来西亚 · 半额度 (ap-southeast-5)'],
-      ['ap-south-1', '亚太 · 孟买 · 半额度 (ap-south-1)'], ['ap-east-1', '亚太 · 香港 · 半额度 (ap-east-1)'],
-      ['sa-east-1', '南美 · 圣保罗 · 半额度 (sa-east-1)'],
-    ].map(([value, label]) => ({ value, label })),
-    instance_label: '实例名称',
-    instance_placeholder: 'web-1',
-    site_type_enabled: false,
-    shutdown_mode_enabled: false,
-    quota_mode: 'auto',
-  },
 ]
+
+export function isProviderDisabled(providers: ProviderMeta[], id?: string): boolean {
+  const wanted = (id || '').trim() || 'aliyun_cdt'
+  const found = providers.find((item) => item.id === wanted)
+  return found ? found.enabled === false : wanted !== 'aliyun_cdt'
+}
 
 export function providerMetaOf(providers: ProviderMeta[], id?: string): ProviderMeta {
   const wanted = (id || '').trim() || 'aliyun_cdt'
@@ -97,9 +65,9 @@ export function regionOptions(meta: ProviderMeta): SelectOption[] {
   return meta.regions.map((region: ProviderRegion) => ({ value: region.value, label: region.label, meta: region.value }))
 }
 
-/** 厂商下拉选项。 */
+/** 厂商下拉选项（过滤已停用扩展厂商）。 */
 export function providerOptions(providers: ProviderMeta[]): SelectOption[] {
-  return providers.map((item) => ({ value: item.id, label: item.name, meta: item.id }))
+  return providers.filter((item) => item.enabled !== false).map((item) => ({ value: item.id, label: item.name, meta: item.id }))
 }
 
 /** 是否任一已配置账号支持某能力（全局开关用）。 */

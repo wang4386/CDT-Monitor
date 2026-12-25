@@ -235,7 +235,8 @@ h3 { letter-spacing: 0; }
 .select-control { position: relative; min-width: 0; }
 .select-trigger, .select-search { width: 100%; min-height: 52px; border: 0; border-radius: 12px; padding: 0 14px; display: grid; grid-template-columns: minmax(0, 1fr) auto 18px; align-items: center; gap: 10px; color: var(--ink); background: var(--surface-raised); box-shadow: inset 0 0 0 1px var(--line-strong), 0 1px 0 var(--inner-line), var(--shadow-sm); transition: background var(--duration-fast) ease, box-shadow var(--duration-fast) ease; }
 .select-trigger { cursor: pointer; text-align: left; }
-.select-trigger:hover { background: var(--surface-raised); box-shadow: inset 0 0 0 1px rgba(98,105,115,.5), 0 1px 0 white, var(--shadow-sm); }
+.select-trigger:disabled { cursor: not-allowed; opacity: .72; }
+.select-trigger:hover:not(:disabled) { background: var(--surface-raised); box-shadow: inset 0 0 0 1px rgba(98,105,115,.5), 0 1px 0 white, var(--shadow-sm); }
 .select-control.open .select-trigger, .select-search:focus-within { background: var(--surface-raised); box-shadow: inset 0 0 0 1.5px var(--ink), 0 0 0 3px rgba(50,103,178,.08); }
 .select-trigger__label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .select-trigger code { color: var(--muted-soft); font-size: 11px; font-weight: 650; white-space: nowrap; }
@@ -369,6 +370,15 @@ h3 { letter-spacing: 0; }
 /* 厂商标识芯片：区分同一列表里的阿里云 CDT 与 AWS 光帆。 */
 .provider-chip { flex: 0 0 auto; padding: 1px 6px; border-radius: 99px; background: rgba(120, 130, 145, .16); color: var(--muted); font-size: 9px; font-weight: 800; letter-spacing: .02em; }
 .static-ip-chip { flex: 0 0 auto; padding: 1px 6px; border-radius: 99px; background: rgba(247, 173, 61, .16); color: var(--amber); font-size: 9px; font-weight: 800; }
+.ext-disabled-chip { appearance: none; flex: 0 0 auto; display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border: 0; border-radius: 99px; background: var(--amber-soft); color: var(--amber); font-size: 9px; font-weight: 800; line-height: 16px; cursor: pointer; box-shadow: inset 0 0 0 1px rgba(184, 117, 10, .24); }
+.ext-disabled-chip svg { color: currentColor; }
+.ext-disabled-chip:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+.ext-disabled-popover { width: min(300px, calc(100vw - 28px)); padding: 12px 14px; border: 1px solid rgba(184, 117, 10, .28); border-radius: 12px; background: var(--popover); color: var(--ink); box-shadow: var(--shadow-popover); font-size: 12px; line-height: 1.55; text-align: left; }
+.ext-disabled-popover__head { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; color: var(--amber); font-size: 12px; }
+.ext-disabled-popover p { margin: 0; color: var(--muted); font-size: 12px; font-weight: 500; }
+@supports (position-area: block-end) {
+  .ext-disabled-popover { inset: auto; margin: 6px 0 0; position-area: block-end span-inline-end; position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline; }
+}
 .provider-note { display: flex; align-items: center; gap: 8px; padding: 8px 11px; border-radius: 10px; background: rgba(120, 130, 145, .10); color: var(--muted); font-size: 11px; line-height: 1.5; }
 .provider-note svg { flex: 0 0 auto; color: var(--blue); }
 .mini-icon { width: 36px; height: 36px; }
@@ -720,7 +730,7 @@ h3 { letter-spacing: 0; }
 .input-shell:focus-within { background: var(--input-focus); box-shadow: var(--focus-shadow); }
 .input-shell input::placeholder, .input-shell textarea::placeholder { color: var(--placeholder); }
 .select-trigger, .select-search { background: var(--surface-raised); box-shadow: var(--select-shadow); }
-.select-trigger:hover { background: var(--hover); }
+.select-trigger:hover:not(:disabled) { background: var(--hover); }
 .select-control.open .select-trigger, .select-search:focus-within { background: var(--input-focus); }
 .select-popover { background: var(--popover); box-shadow: var(--shadow-popover); }
 .select-option:hover, .select-option.active { background: var(--option-hover); }
@@ -780,7 +790,7 @@ h3 { letter-spacing: 0; }
 .webhook-variables__list button:hover { background: var(--hover); }
 .input-shell textarea::-webkit-scrollbar-thumb, .select-popover::-webkit-scrollbar-thumb, .settings-content::-webkit-scrollbar-thumb { background: var(--scroll-thumb); background-clip: padding-box; }
 .icon-button:hover:not(:disabled), .mini-icon:hover:not(:disabled) { box-shadow: inset 0 0 0 1px var(--inner-line), 0 0 0 1px var(--line-strong), var(--shadow-sm); }
-.select-trigger:hover { box-shadow: var(--select-shadow); }
+.select-trigger:hover:not(:disabled) { box-shadow: var(--select-shadow); }
 .select-control.open .select-trigger, .select-search:focus-within { box-shadow: var(--focus-shadow); }
 
 @media (max-width: 900px) { .metric:nth-child(-n+2) { border-bottom-color: var(--divider); } }

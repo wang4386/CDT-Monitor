@@ -18,6 +18,7 @@ export type ProviderRegion = { value: string; label: string }
 export type ProviderMeta = {
   id: string
   name: string
+  enabled?: boolean
   capabilities: ProviderCapabilities
   credentials: { key: string; label: string; secret: boolean; placeholder?: string }[]
   regions: ProviderRegion[]
@@ -121,6 +122,7 @@ export type AccountSummary = {
   ip_updated_at?: string
   last_updated: string
   stale: boolean
+  extension_disabled?: boolean
   monthly_cost?: number
   balance?: number
   currency?: string

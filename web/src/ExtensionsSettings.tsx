@@ -12,6 +12,7 @@ export type ExtensionStatus = {
   version: string
   category: string
   permissions?: string[]
+  has_settings?: boolean
   enabled: boolean
 }
 
@@ -19,10 +20,12 @@ export function ExtensionsSettings({
   notify,
   onStatusChange,
   onOpenExtension,
+  onToggled,
 }: {
   notify: Notify
   onStatusChange?: (extensions: ExtensionStatus[]) => void
   onOpenExtension?: (id: string) => void
+  onToggled?: (ext: ExtensionStatus, enabled: boolean) => Promise<void> | void
 }) {
   const [extensions, setExtensions] = useState<ExtensionStatus[]>([])
   const [loading, setLoading] = useState(true)
@@ -48,11 +51,12 @@ export function ExtensionsSettings({
 
   const toggle = async (ext: ExtensionStatus) => {
     setToggling(ext.id)
+    const nextEnabled = !ext.enabled
     const action = ext.enabled ? 'disable' : 'enable'
     try {
       await api(`/api/v1/extensions/${ext.id}/${action}`, { method: 'POST', body: '{}' })
       notify(`${ext.name} 已${ext.enabled ? '停用' : '启用'}`, 'success')
-      await load()
+      await Promise.all([load(), Promise.resolve(onToggled?.(ext, nextEnabled))])
     } catch (err) {
       notify(err instanceof Error ? err.message : '切换扩展状态失败', 'error')
     } finally {
@@ -72,7 +76,7 @@ export function ExtensionsSettings({
         </div>
       </div>
       <p className="inline-hint" style={{ marginBottom: 14 }}>
-        内置扩展默认处于停用状态，未启用时不会加载模块脚本，也不会执行任何后台轮询或对外网络请求；启用后将在顶部出现对应的独立设置标签页。
+        内置扩展默认处于停用状态，未启用时不会执行任何后台轮询或对外网络请求；启用后即时生效，将在顶部出现独立设置标签页或添加对应的云厂商选项。
       </p>
 
       {loading && extensions.length === 0 ? (
@@ -92,7 +96,7 @@ export function ExtensionsSettings({
                 <p className="ext-card__desc">{ext.description}</p>
               </div>
               <div className="ext-card__actions">
-                {ext.enabled && onOpenExtension && (
+                {ext.enabled && ext.has_settings !== false && onOpenExtension && (
                   <button
                     type="button"
                     className="button button--secondary button--small"

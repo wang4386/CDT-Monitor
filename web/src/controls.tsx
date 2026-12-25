@@ -55,12 +55,12 @@ export function Segmented({ value, options, onChange }: { value: string; options
 }
 export function ToggleRow({ title, icon, checked, onChange }: { title: string; icon: ReactNode; checked: boolean; onChange: (checked: boolean) => void }) { return <label className="toggle-row"><span>{icon}</span><b>{title}</b><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} /><i className="toggle"><em /></i></label> }
 
-export function SelectField({ label, value, options, onChange, searchable = false, searchPlaceholder = '搜索选项' }: { label: string; value: string; options: SelectOption[]; onChange: (value: string) => void; searchable?: boolean; searchPlaceholder?: string }) {
+export function SelectField({ label, value, options, onChange, searchable = false, searchPlaceholder = '搜索选项', disabled = false }: { label: string; value: string; options: SelectOption[]; onChange: (value: string) => void; searchable?: boolean; searchPlaceholder?: string; disabled?: boolean }) {
   const id = useId()
-  return <div className="field"><label htmlFor={id}>{label}</label><ElegantSelect id={id} value={value} options={options} onChange={onChange} searchable={searchable} searchPlaceholder={searchPlaceholder} /></div>
+  return <div className="field"><label htmlFor={id}>{label}</label><ElegantSelect id={id} value={value} options={options} onChange={onChange} searchable={searchable} searchPlaceholder={searchPlaceholder} disabled={disabled} /></div>
 }
 
-export function ElegantSelect({ id, value, options, onChange, searchable, searchPlaceholder }: { id: string; value: string; options: SelectOption[]; onChange: (value: string) => void; searchable: boolean; searchPlaceholder: string }) {
+export function ElegantSelect({ id, value, options, onChange, searchable, searchPlaceholder, disabled = false }: { id: string; value: string; options: SelectOption[]; onChange: (value: string) => void; searchable: boolean; searchPlaceholder: string; disabled?: boolean }) {
   const listId = `${id}-listbox`
   const rootRef = useRef<HTMLDivElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -139,7 +139,15 @@ export function ElegantSelect({ id, value, options, onChange, searchable, search
     if (open && searchable) window.requestAnimationFrame(() => searchRef.current?.focus())
   }, [open, searchable])
 
+  useEffect(() => {
+    if (disabled && open) {
+      setOpen(false)
+      setQuery('')
+    }
+  }, [disabled, open])
+
   const openSelect = () => {
+    if (disabled) return
     setQuery('')
     setActiveIndex(Math.max(0, options.findIndex((option) => option.value === value)))
     setOpen(true)
@@ -154,6 +162,7 @@ export function ElegantSelect({ id, value, options, onChange, searchable, search
     closeSelect(true)
   }
   const handleKeyDown = (event: KeyboardEvent) => {
+    if (disabled) return
     if (!open && ['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(event.key)) {
       event.preventDefault()
       openSelect()
@@ -186,7 +195,7 @@ export function ElegantSelect({ id, value, options, onChange, searchable, search
   )
 
   return <div className={`select-control ${open ? 'open' : ''}`} ref={rootRef}>
-    {searchable && open ? <div className="select-search"><Search aria-hidden="true" /><input ref={searchRef} id={id} role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={listId} aria-activedescendant={activeOptionId} autoComplete="off" spellCheck={false} value={query} placeholder={searchPlaceholder} onChange={(event) => { setQuery(event.target.value); setActiveIndex(0) }} onKeyDown={handleKeyDown} /><ChevronDown className="select-chevron" aria-hidden="true" /></div> : <button id={id} type="button" role="combobox" aria-haspopup="listbox" aria-expanded={open} aria-controls={listId} aria-activedescendant={activeOptionId} className="select-trigger" onClick={() => open ? closeSelect() : openSelect()} onKeyDown={handleKeyDown}><span className="select-trigger__label">{selected?.label || value || '请选择'}</span>{selected?.meta && <code>{selected.meta}</code>}<ChevronDown className="select-chevron" aria-hidden="true" /></button>}
-    {open && menu && createPortal(menu, document.body)}
+    {searchable && open && !disabled ? <div className="select-search"><Search aria-hidden="true" /><input ref={searchRef} id={id} role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={listId} aria-activedescendant={activeOptionId} autoComplete="off" spellCheck={false} value={query} placeholder={searchPlaceholder} onChange={(event) => { setQuery(event.target.value); setActiveIndex(0) }} onKeyDown={handleKeyDown} /><ChevronDown className="select-chevron" aria-hidden="true" /></div> : <button id={id} type="button" role="combobox" aria-haspopup="listbox" aria-expanded={open} aria-controls={listId} aria-activedescendant={activeOptionId} disabled={disabled} aria-disabled={disabled || undefined} className="select-trigger" onClick={() => !disabled && (open ? closeSelect() : openSelect())} onKeyDown={handleKeyDown}><span className="select-trigger__label">{selected?.label || value || '请选择'}</span>{selected?.meta && <code>{selected.meta}</code>}<ChevronDown className="select-chevron" aria-hidden="true" /></button>}
+    {open && !disabled && menu && createPortal(menu, document.body)}
   </div>
 }
