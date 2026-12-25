@@ -963,7 +963,7 @@ func (s *Server) clearLogs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) testNotification(w http.ResponseWriter, r *http.Request) {
 	channel := r.PathValue("channel")
-	if channel != "email" && channel != "telegram" && channel != "webhook" {
+	if channel != "email" && channel != "telegram" && channel != "webhook" && channel != "wxpusher" {
 		writeError(w, http.StatusBadRequest, "invalid_channel", "invalid notification channel")
 		return
 	}
@@ -1318,6 +1318,7 @@ func scrubConfig(config *domain.Config) {
 	config.Notifications.Telegram.ProxyPass = ""
 	config.Notifications.Webhook.Headers = ""
 	config.Notifications.Webhook.Secret = ""
+	config.Notifications.WxPusher.SPT = ""
 	config.Backup.WebDAVPassword = ""
 	config.Backup.FTPPassword = ""
 	for index := range config.Accounts {

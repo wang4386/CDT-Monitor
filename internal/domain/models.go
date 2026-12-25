@@ -1,6 +1,10 @@
 package domain
 
-import "time"
+import (
+	"regexp"
+	"strings"
+	"time"
+)
 
 const (
 	StatusUnknown  = "Unknown"
@@ -167,10 +171,23 @@ type WebhookConfig struct {
 	SecretConfigured bool   `json:"secret_configured"`
 }
 
+type WxPusherConfig struct {
+	Enabled       bool   `json:"enabled"`
+	SPT           string `json:"spt,omitempty"`
+	SPTConfigured bool   `json:"spt_configured"`
+}
+
+var wxPusherToken = regexp.MustCompile(`^SPT_[A-Za-z0-9_-]{8,240}$`)
+
+func (c WxPusherConfig) ValidSPT() bool {
+	return wxPusherToken.MatchString(strings.TrimSpace(c.SPT))
+}
+
 type NotificationConfig struct {
 	Email    EmailConfig    `json:"email"`
 	Telegram TelegramConfig `json:"telegram"`
 	Webhook  WebhookConfig  `json:"webhook"`
+	WxPusher WxPusherConfig `json:"wxpusher"`
 }
 
 type Config struct {

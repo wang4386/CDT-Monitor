@@ -18,7 +18,7 @@ CDT Monitor 是一个用于多云流量监控（阿里云 CDT、AWS 光帆）、
 - 每日定时开关机，任务延迟或进程重启后提供短窗口补偿。
 - 抢占式实例保活，阈值熔断优先于保活。
 - Web 控制台手动开机、关机和刷新。
-- SMTP、Telegram Bot、自定义 Webhook 通知；Telegram 支持自定义反代和 SOCKS5。
+- SMTP、Telegram Bot、WxPusher 个人推送和自定义 Webhook 通知；Telegram 支持自定义反代和 SOCKS5。
 - 中国站和国际站 BSS 端点、CNY/USD 账单与余额缓存。
 - 首次安装向导、管理员 Session、登录限速、CSRF 防护。
 - AES-GCM 加密 AccessKey Secret 与通知凭据，管理员密码使用 Argon2id。
@@ -45,12 +45,18 @@ Go HTTP API ──► SQLite WAL 状态快照
        │                                      │
        └──► 管理操作                           └──► Notification Outbox
                                                         │
-                                             SMTP / Telegram / Webhook
+                                             SMTP / Telegram / Webhook / WxPusher
 ```
 
 状态查询只读取 SQLite 快照，不在页面请求内等待阿里云 API。刷新和控制返回 `202 + job_id`，由后台 Worker 执行。调度租约和动作事件键用于防止任务重叠、重复开关机和重复阈值通知。
 
 更完整的现状与技术决策见 [架构分析](docs/architecture-analysis.md)。
+
+## WxPusher 个人推送
+
+在 WxPusher 客户端获取自己的[个人推送令牌（SPT）](https://wxpusher.zjiecode.com/docs/spt.html?utm_source=cdt-monitor&utm_medium=integration&utm_campaign=cdt-notice&utm_content=guide-spt#get)，填入「通知通道 → WxPusher」。按「发送测试」会尝试真实发送一次，确认客户端收到后再启用并保存。已保存的令牌留空可保留原值。
+
+此通道会将通知正文（包括事件字段及按配置生成的日报）发给 WxPusher。它与使用 AppToken 和 UID 的 Webhook 模板相互独立，同时启用时请注意重复通知。
 
 ## Docker 安装
 

@@ -85,3 +85,18 @@ func TestDailyReportNotificationPreviewUsesAllCurrentChannels(t *testing.T) {
 		t.Fatal("webhook current settings / saved secrets were not combined")
 	}
 }
+
+func TestWxPusherPreview(t *testing.T) {
+	var saved domain.Config
+	saved.Notifications.WxPusher.SPT = "SPT_saved-demo"
+	draft := domain.NotificationConfig{WxPusher: domain.WxPusherConfig{Enabled: true}}
+	p := applyNotificationPreview(saved, "wxpusher", draft)
+	if !p.Notifications.WxPusher.Enabled || p.Notifications.WxPusher.SPT != "SPT_saved-demo" {
+		t.Fatal("missing stored SPT")
+	}
+	draft.WxPusher.SPT = "SPT_new-demo"
+	p = applyNotificationPreview(saved, "wxpusher", draft)
+	if p.Notifications.WxPusher.SPT != draft.WxPusher.SPT || saved.Notifications.WxPusher.SPT != "SPT_saved-demo" {
+		t.Fatal("preview must use draft without changing saved SPT")
+	}
+}

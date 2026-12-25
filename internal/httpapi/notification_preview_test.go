@@ -229,3 +229,13 @@ func TestDailyReportLegacyEmptyBodyStillEnqueues(t *testing.T) {
 		t.Fatalf("legacy request status=%d, want 202; body=%s", response.Code, response.Body.String())
 	}
 }
+
+func TestWxPusherConfigScrubsSPT(t *testing.T) {
+	var c domain.Config
+	c.Notifications.WxPusher = domain.WxPusherConfig{Enabled: true, SPT: "SPT_demo-only", SPTConfigured: true}
+	scrubConfig(&c)
+	raw, err := json.Marshal(c.Notifications.WxPusher)
+	if err != nil || strings.Contains(string(raw), "SPT_demo-only") || !c.Notifications.WxPusher.SPTConfigured || !c.Notifications.WxPusher.Enabled {
+		t.Fatal("API must only expose WxPusher status")
+	}
+}
