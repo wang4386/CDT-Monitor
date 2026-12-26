@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Archive, Cloud, Database, Download, FileKey2, Fingerprint, FolderArchive, HardDrive, LoaderCircle, LockKeyhole, RefreshCw, ShieldCheck, TriangleAlert, Upload, X } from 'lucide-react'
 import { api } from './api'
 import { decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
-import { Field, ToggleRow } from './controls'
+import { Field, NumberInput, ToggleRow } from './controls'
 import TimePicker from './TimePicker'
 import { defaultConfig } from './types'
 import type { BackupConfig, Config, RemoteBackupFile, StorageInfo } from './types'
@@ -317,7 +317,7 @@ function CloudBackup({ config, onChange, notify, onChanged }: {
     {anyEnabled && <div className="form-grid settings-form">
       <ToggleRow title="每日定时备份（全部已启用目标）" icon={<RefreshCw />} checked={backup.schedule_enabled} onChange={(checked) => set({ schedule_enabled: checked })} />
       {backup.schedule_enabled && <TimePicker label="备份时间（按系统时区）" value={backup.schedule_time} onChange={(value) => set({ schedule_time: value })} />}
-      <Field label="每个目标最多保留份数"><input type="number" min={1} max={365} value={backup.retention} onChange={(event) => set({ retention: Math.max(1, Math.min(365, Number(event.target.value) || 7)) })} /></Field>
+      <Field label="每个目标最多保留份数"><NumberInput min={1} max={365} fallback={7} value={backup.retention} onChange={(retention) => set({ retention })} /></Field>
     </div>}
     <p className="inline-hint">备份文件名带日期时间；超保留份数时自动删最旧一份。测试、上传与远程列表使用<b>已保存</b>的配置：改完字段请先点底部「保存更改」。定时备份走热备份，不影响监控运行。</p>
   </section>
