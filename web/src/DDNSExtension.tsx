@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useState } from 'react'
 import { ArrowDown, ArrowUp, Edit2, Waypoints, KeyRound, LoaderCircle, Plus, RefreshCw, Shield, ShieldCheck, Trash2, X } from 'lucide-react'
 import { api } from './api'
-import { ElegantSelect, Field, Segmented, SelectField, ToggleRow } from './controls'
+import { ElegantSelect, Field, NumberInput, Segmented, SelectField, ToggleRow } from './controls'
 import type { Account } from './types'
 import './extensions.css'
 
@@ -448,7 +448,7 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
                   <Segmented value={editing.record_type} options={[['A', 'A (IPv4)'], ['AAAA', 'AAAA (IPv6)']]} onChange={(v) => setEditing({ ...editing, record_type: v as 'A' | 'AAAA' })} />
                 </div>
                 <Field label={editing.proxied && editingProvider === 'cloudflare' ? 'TTL（代理模式固定为 Auto）' : 'TTL（秒）'}>
-                  <input type="number" min={1} max={86400} disabled={editing.proxied && editingProvider === 'cloudflare'} value={editing.proxied && editingProvider === 'cloudflare' ? 1 : editing.ttl} onChange={(e) => setEditing({ ...editing, ttl: Number(e.target.value) || 60 })} />
+                  <NumberInput min={1} max={86400} fallback={60} disabled={editing.proxied && editingProvider === 'cloudflare'} value={editing.proxied && editingProvider === 'cloudflare' ? 1 : editing.ttl} onChange={(ttl) => setEditing({ ...editing, ttl })} />
                 </Field>
                 <Field label="TCP 探活端口（0 关闭）">
                   <input type="number" min={0} max={65535} value={editing.probe_port} onChange={(e) => setEditing({ ...editing, probe_port: Math.max(0, Math.min(65535, Number(e.target.value) || 0)) })} />
@@ -465,12 +465,12 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
                 />
                 {editing.strategy === 'balance' && (
                   <Field label="差值阈值（GB）">
-                    <input type="number" min={1} max={100000} value={editing.balance_threshold_gb} onChange={(e) => setEditing({ ...editing, balance_threshold_gb: Math.max(1, Number(e.target.value) || 10) })} />
+                    <NumberInput min={1} max={100000} fallback={10} value={editing.balance_threshold_gb} onChange={(value) => setEditing({ ...editing, balance_threshold_gb: value })} />
                   </Field>
                 )}
                 {editing.strategy === 'exhaust' && (
                   <Field label="耗尽阈值（用量 %）">
-                    <input type="number" min={50} max={100} value={editing.exhaust_percent} onChange={(e) => setEditing({ ...editing, exhaust_percent: Math.min(100, Math.max(50, Number(e.target.value) || 95)) })} />
+                    <NumberInput min={50} max={100} fallback={95} value={editing.exhaust_percent} onChange={(value) => setEditing({ ...editing, exhaust_percent: value })} />
                   </Field>
                 )}
                 <div className="field">

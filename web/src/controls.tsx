@@ -11,11 +11,27 @@ type SelectPosition = { left: number; top: number; width: number; maxHeight: num
 export function Field({ label, children }: { label: string; children: ReactNode }) {
   const id = useId()
   const linked = Children.map(children, (child) => {
-    if (!isValidElement(child) || !['input', 'textarea', 'select'].includes(String(child.type))) return child
+    if (!isValidElement(child) || (child.type !== NumberInput && !['input', 'textarea', 'select'].includes(String(child.type)))) return child
     const element = child as ReactElement<{ id?: string }>
     return cloneElement(element, { id: element.props.id || id })
   })
   return <div className="field"><label htmlFor={id}>{label}</label><div className="input-shell">{linked}</div></div>
+}
+/* Keeps the text as typed. Values within the limits are reported at once;
+   an empty or out-of-range one is corrected when the field loses focus. */
+export function NumberInput({ value, min, max, fallback, onChange, ...rest }: { id?: string; value: number; min: number; max: number; fallback: number; disabled?: boolean; onChange: (value: number) => void }) {
+  const [draft, setDraft] = useState<string | null>(null)
+  const change = (text: string) => {
+    setDraft(text)
+    const number = Number(text)
+    if (text !== '' && number >= min && number <= max) onChange(number)
+  }
+  const finish = () => {
+    if (draft === null) return
+    onChange(draft === '' ? fallback : Math.min(max, Math.max(min, Number(draft))))
+    setDraft(null)
+  }
+  return <input {...rest} type="number" min={min} max={max} value={draft ?? value} onChange={(event) => change(event.target.value)} onBlur={finish} />
 }
 export function Segmented({ value, options, onChange }: { value: string; options: readonly (readonly [string, string])[]; onChange: (value: string) => void }) {
   const rootRef = useRef<HTMLDivElement>(null)
