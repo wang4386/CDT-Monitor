@@ -12,7 +12,7 @@ export function Field({ label, children, className = '', note }: { label: string
   const id = useId()
   const noteId = note ? `${id}-note` : undefined
   const linked = Children.map(children, (child) => {
-    if (!isValidElement(child) || !['input', 'textarea', 'select'].includes(String(child.type))) return child
+    if (!isValidElement(child) || (child.type !== NumberInput && !['input', 'textarea', 'select'].includes(String(child.type)))) return child
     const element = child as ReactElement<{ id?: string; 'aria-describedby'?: string }>
     return cloneElement(element, {
       id: element.props.id || id,
@@ -26,6 +26,23 @@ export function Field({ label, children, className = '', note }: { label: string
       {note && <div className="field__note" id={noteId}>{note}</div>}
     </div>
   )
+}
+/* Keeps the text as typed. Values within the limits are reported at once;
+   an empty or out-of-range one is corrected when the field loses focus. */
+export function NumberInput({ value, min, max, fallback, onChange, ...rest }: { id?: string; value: number; min: number; max: number; fallback: number; disabled?: boolean; onChange: (value: number) => void }) {
+  const [draft, setDraft] = useState<string | null>(null)
+  const change = (text: string) => {
+    setDraft(text)
+    const number = Number(text)
+    if (text !== '' && Number.isFinite(number) && number >= min && number <= max) onChange(Math.round(number))
+  }
+  const finish = () => {
+    if (draft === null) return
+    const number = Number(draft)
+    onChange(draft === '' || !Number.isFinite(number) ? fallback : Math.round(Math.min(max, Math.max(min, number))))
+    setDraft(null)
+  }
+  return <input {...rest} type="number" min={min} max={max} step={1} inputMode="numeric" value={draft ?? value} onChange={(event) => change(event.target.value)} onBlur={finish} />
 }
 export function Segmented({ value, options, onChange }: { value: string; options: readonly (readonly [string, string])[]; onChange: (value: string) => void }) {
   const rootRef = useRef<HTMLDivElement>(null)
