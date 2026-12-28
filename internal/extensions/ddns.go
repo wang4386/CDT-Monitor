@@ -14,22 +14,27 @@ import (
 
 	"github.com/wang4386/CDT-Monitor/internal/ddns"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/store"
 )
 
 type DDNSExtension struct {
-	store     *store.Store
-	client    *ddns.CloudflareClient
-	providers map[string]ddns.Provider
-	logger    *slog.Logger
-	isEnabled func(context.Context) bool
-	wrapCtx   func(context.Context) (context.Context, context.CancelFunc)
+	store           *store.Store
+	client          *ddns.CloudflareClient
+	providers       map[string]ddns.Provider
+	logger          *slog.Logger
+	isEnabled       func(context.Context) bool
+	providerEnabled func(context.Context, string) (bool, error)
+	wrapCtx         func(context.Context) (context.Context, context.CancelFunc)
 
 	recLockMu sync.Mutex
 	recLocks  map[int64]chan struct{}
 
 	cursorMu   sync.Mutex
 	nextCursor int
+
+	disabledLogMu   sync.Mutex
+	lastDisabledLog map[int64]time.Time
 }
 
 func NewDDNSExtension(st *store.Store, logger *slog.Logger, opts ...ddns.Option) *DDNSExtension {
@@ -37,11 +42,12 @@ func NewDDNSExtension(st *store.Store, logger *slog.Logger, opts ...ddns.Option)
 		logger = slog.Default()
 	}
 	ext := &DDNSExtension{
-		store:     st,
-		client:    ddns.NewCloudflareClient(opts...),
-		providers: ddns.NewProviders(),
-		logger:    logger,
-		recLocks:  make(map[int64]chan struct{}),
+		store:           st,
+		client:          ddns.NewCloudflareClient(opts...),
+		providers:       ddns.NewProviders(),
+		logger:          logger,
+		recLocks:        make(map[int64]chan struct{}),
+		lastDisabledLog: make(map[int64]time.Time),
 	}
 	ext.isEnabled = func(ctx context.Context) bool {
 		if ext.store == nil {
@@ -50,10 +56,43 @@ func NewDDNSExtension(st *store.Store, logger *slog.Logger, opts ...ddns.Option)
 		val, ok, err := ext.store.GetSetting(ctx, "ext_enabled_ddns")
 		return err == nil && ok && (val == "1" || strings.EqualFold(val, "true"))
 	}
+	ext.providerEnabled = func(ctx context.Context, providerID string) (bool, error) {
+		if ext.store == nil {
+			return provider.NormalizeProvider(providerID) == domain.ProviderAliyunCDT, nil
+		}
+		return ext.store.IsProviderEnabled(ctx, providerID)
+	}
 	ext.wrapCtx = func(ctx context.Context) (context.Context, context.CancelFunc) {
 		return context.WithCancel(ctx)
 	}
 	return ext
+}
+
+// SetProviderEnabledCheck 可选注入厂商扩展启用检查函数（默认直读 store.IsProviderEnabled）。
+func (e *DDNSExtension) SetProviderEnabledCheck(fn func(context.Context, string) (bool, error)) {
+	if fn != nil {
+		e.providerEnabled = fn
+	}
+}
+
+func (e *DDNSExtension) isProviderEnabled(ctx context.Context, providerID string) (bool, error) {
+	if e.providerEnabled == nil {
+		return provider.NormalizeProvider(providerID) == domain.ProviderAliyunCDT, nil
+	}
+	return e.providerEnabled(ctx, providerID)
+}
+
+func (e *DDNSExtension) shouldLogDisabledRecord(recordID int64, now time.Time) bool {
+	e.disabledLogMu.Lock()
+	defer e.disabledLogMu.Unlock()
+	if e.lastDisabledLog == nil {
+		e.lastDisabledLog = make(map[int64]time.Time)
+	}
+	if prev, ok := e.lastDisabledLog[recordID]; ok && now.Sub(prev) < time.Hour {
+		return false
+	}
+	e.lastDisabledLog[recordID] = now
+	return true
 }
 
 func (e *DDNSExtension) SetLifecycleContext(wrap func(context.Context) (context.Context, context.CancelFunc)) {
@@ -195,6 +234,10 @@ func (e *DDNSExtension) saveRecord(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := e.store.SaveDDNSRecord(r.Context(), req)
 	if err != nil {
+		if errors.Is(err, provider.ErrDisabled) {
+			writeError(w, http.StatusForbidden, "extension_disabled", err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, "save_ddns_failed", err.Error())
 		return
 	}
@@ -304,7 +347,7 @@ loop:
 		go func(recordID int64) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if _, err := e.syncRecordLocked(ctx, recordID, true); err != nil && !errors.Is(err, ErrExtensionDisabled) {
+			if _, err := e.syncRecordLocked(ctx, recordID, true); err != nil && !errors.Is(err, ErrExtensionDisabled) && !errors.Is(err, provider.ErrDisabled) {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err
@@ -409,17 +452,29 @@ func (e *DDNSExtension) syncRecordLocked(ctx context.Context, recordID int64, re
 	now := time.Now().In(loc)
 	infos := make([]candidateInfo, 0, len(candidates))
 	accountsByID := make(map[int64]domain.Account, len(candidates))
+	disabledCount := 0
 	for _, candID := range candidates {
 		info := candidateInfo{ID: candID, InWindow: true}
 		acc, ip, candErr := e.resolveHealthyCandidate(ctx, cfg.Accounts, rec, candID)
 		if candErr != nil {
 			info.Reason = candErr.Error()
+			if errors.Is(candErr, provider.ErrDisabled) {
+				disabledCount++
+			}
 		} else {
 			info.Healthy = true
 			info.IP = ip
 			info.UsedGB = acc.TrafficUsed
-			info.MaxGB = acc.MaxTraffic
-			info.InWindow, info.StopSoon = scheduleWindow(acc.StartCron, acc.StopCron, now)
+			// 额度回退：手动 max_traffic 优先，留空时用厂商 API 推导的 auto_quota
+			// （AWS 光帆的套餐额度在监控周期里写入）。两者都未如则为 0。
+			if acc.MaxTraffic > 0 {
+				info.MaxGB = acc.MaxTraffic
+			} else {
+				info.MaxGB = acc.AutoQuota
+			}
+			if provider.CapabilitiesForAccount(acc).ScheduledPower {
+				info.InWindow, info.StopSoon = scheduleWindow(acc.StartCron, acc.StopCron, now)
+			}
 			accountsByID[candID] = acc
 		}
 		infos = append(infos, info)
@@ -435,6 +490,17 @@ func (e *DDNSExtension) syncRecordLocked(ctx context.Context, recordID int64, re
 				reasons = append(reasons, fmt.Sprintf("#%d 不在编排时段内", info.ID))
 			}
 		}
+		if len(infos) > 0 && disabledCount == len(infos) {
+			msg := fmt.Sprintf("所有绑定实例所属扩展均已停用，已暂停同步: %s", strings.Join(reasons, "; "))
+			_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, msg)
+			if e.shouldLogDisabledRecord(rec.ID, time.Now()) {
+				_ = e.store.AddLog(ctx, "warning", fmt.Sprintf("[扩展:DDNS] %s (%s) %s", rec.Name, rec.RecordType, msg))
+			}
+			if requireEnabled {
+				return false, nil
+			}
+			return false, fmt.Errorf("%w: %s", provider.ErrDisabled, msg)
+		}
 		combinedErr := fmt.Errorf("所有编排实例均不可用: %s", strings.Join(reasons, "; "))
 		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, combinedErr.Error())
 		return false, combinedErr
@@ -442,12 +508,25 @@ func (e *DDNSExtension) syncRecordLocked(ctx context.Context, recordID int64, re
 	chosen := accountsByID[infos[choice.Index].ID]
 	chosenIP := infos[choice.Index].IP
 
-	// Re-check extension enablement and cancellation right before calling Cloudflare API.
+	// Re-check extension and provider enablement and cancellation right before calling DNS API.
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	if !e.isEnabled(ctx) {
 		return false, ErrExtensionDisabled
+	}
+	provEnabled, provErr := e.isProviderEnabled(ctx, chosen.Provider)
+	if provErr != nil {
+		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, provErr.Error())
+		return false, provErr
+	}
+	if !provEnabled {
+		disabledErr := fmt.Errorf("%w: 实例 #%d 所属扩展（%s）已停用，已中止 DNS 写入", provider.ErrDisabled, chosen.ID, provider.DisplayName(chosen.Provider))
+		_ = e.store.UpdateDDNSStatus(ctx, rec.ID, rec.ActiveAccountID, rec.LastIP, disabledErr.Error())
+		if e.shouldLogDisabledRecord(rec.ID, time.Now()) {
+			_ = e.store.AddLog(ctx, "warning", fmt.Sprintf("[扩展:DDNS] %s (%s) %s", rec.Name, rec.RecordType, disabledErr.Error()))
+		}
+		return false, disabledErr
 	}
 
 	var changed bool
@@ -475,6 +554,17 @@ func (e *DDNSExtension) resolveHealthyCandidate(ctx context.Context, accounts []
 	acc, ok := findAccount(accounts, accountID)
 	if !ok {
 		return domain.Account{}, "", fmt.Errorf("#%d 不存在", accountID)
+	}
+	enabled, enErr := e.isProviderEnabled(ctx, acc.Provider)
+	if enErr != nil {
+		return domain.Account{}, "", fmt.Errorf("#%d 检查厂商扩展状态失败: %w", accountID, enErr)
+	}
+	if !enabled {
+		return domain.Account{}, "", fmt.Errorf("%w: #%d 所属扩展（%s）已停用", provider.ErrDisabled, accountID, provider.DisplayName(acc.Provider))
+	}
+	// 能力闸门：dns_linkage 为假的厂商不得进入 DDNS 候选池。
+	if !provider.CapabilitiesForAccount(acc).DNSLinkage {
+		return domain.Account{}, "", fmt.Errorf("#%d 所属厂商不支持 DNS 联动", accountID)
 	}
 	if acc.InstanceStatus != domain.StatusRunning {
 		return domain.Account{}, "", fmt.Errorf("#%d %s", accountID, acc.InstanceStatus)

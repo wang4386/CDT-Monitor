@@ -230,7 +230,7 @@ func (s *Server) importBackup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true, "restart_required": true,
 		"manifest": manifest,
-		"message":  "备份已校验并暂存，重启程序后生效；导入前的当前数据已留保险备份",
+		"message":  "备份已校验并暂存，重启程序后生效；导入前的当前数据已留保险备份。备份中的已启用扩展（含 AWS 光帆、DDNS、在线终端）也会按备份状态恢复；若曾启用 AWS 光帆，重启后将立即恢复轮询与超限停机",
 	})
 }
 

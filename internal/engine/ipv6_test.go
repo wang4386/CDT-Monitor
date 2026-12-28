@@ -8,18 +8,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wang4386/CDT-Monitor/internal/aliyun"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/notify"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/store"
 )
 
 type ipv6TestProvider struct {
 	billingTestProvider
-	details aliyun.InstanceDetails
+	details domain.InstanceDetails
 }
 
-func (p *ipv6TestProvider) GetInstanceDetails(context.Context, domain.Account, string) (aliyun.InstanceDetails, error) {
+func (p *ipv6TestProvider) GetInstanceDetails(context.Context, domain.Account, string) (domain.InstanceDetails, error) {
 	return p.details, nil
 }
 
@@ -47,8 +47,8 @@ func TestIPv6LookupFailureKeepsAddressButUpdatesStatus(t *testing.T) {
 	if err := st.UpdateRuntimeWithIPs(ctx, id, 0, domain.StatusStopped, "203.0.113.1", "2001:db8::1", time.Now(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	p := &ipv6TestProvider{details: aliyun.InstanceDetails{Status: domain.StatusRunning, PublicIP: "203.0.113.2", IPv6Error: errors.New("permission denied")}}
-	e := New(st, p, notify.New(), slog.Default(), 1)
+	p := &ipv6TestProvider{details: domain.InstanceDetails{Status: domain.StatusRunning, PublicIP: "203.0.113.2", IPv6Error: errors.New("permission denied")}}
+	e := New(st, provider.NewRegistry(p), notify.New(), slog.Default(), 1)
 	if _, err := e.processAccount(ctx, id, true); err != nil {
 		t.Fatal(err)
 	}

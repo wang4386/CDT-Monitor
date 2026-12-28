@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/wang4386/CDT-Monitor/internal/ddns"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 )
 
 // syncViaProviderAccount resolves the record's zone through its provider
@@ -150,11 +151,32 @@ func (e *DDNSExtension) testAccount(w http.ResponseWriter, r *http.Request) {
 
 // membership reports, per cloud instance id, the first enabled DDNS record
 // that contains it — used for the dashboard card marker.
+// Accounts whose provider extension is disabled are omitted.
 func (e *DDNSExtension) membership(w http.ResponseWriter, r *http.Request) {
 	records, err := e.store.ListDDNSRecords(r.Context(), false)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "ddns_membership_failed", err.Error())
 		return
+	}
+	accounts, err := e.store.ListAccounts(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "ddns_membership_failed", err.Error())
+		return
+	}
+	providerEnabled := make(map[string]bool)
+	enabledAccount := make(map[int64]bool, len(accounts))
+	for _, acc := range accounts {
+		p := provider.NormalizeProvider(acc.Provider)
+		en, ok := providerEnabled[p]
+		if !ok {
+			en, err = e.isProviderEnabled(r.Context(), p)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "ddns_membership_failed", err.Error())
+				return
+			}
+			providerEnabled[p] = en
+		}
+		enabledAccount[acc.ID] = en
 	}
 	type membershipEntry struct {
 		RecordID int64  `json:"record_id"`
@@ -171,6 +193,9 @@ func (e *DDNSExtension) membership(w http.ResponseWriter, r *http.Request) {
 			ids = []int64{rec.AccountID}
 		}
 		for _, id := range ids {
+			if !enabledAccount[id] {
+				continue
+			}
 			key := strconv.FormatInt(id, 10)
 			if _, exists := out[key]; !exists {
 				out[key] = membershipEntry{RecordID: rec.ID, Name: rec.Name, Color: rec.Color}

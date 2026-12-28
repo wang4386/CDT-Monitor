@@ -32,13 +32,55 @@
 .backup-pending div { flex: 1; min-width: 0; }
 .backup-pending b { display: block; font-size: 13px; }
 .backup-pending span { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
-.backup-modal { width: min(480px, calc(100vw - 32px)); padding: 24px; }
-.backup-modal header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
-.backup-modal h2 { margin: 4px 0 0; font-size: 19px; }
-.backup-modal .field { margin: 16px 0 6px; }
-.backup-modal .settings-footer { display: flex; justify-content: flex-end; gap: 9px; flex-wrap: wrap; margin-top: 18px; padding: 0; background: none; box-shadow: none; }
+.modal-layer.backup-modal-layer { overscroll-behavior: contain; }
+.modal-layer.backup-modal-layer .modal-scrim { background: var(--scrim); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); overscroll-behavior: contain; }
+.backup-modal {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  width: min(500px, 100%);
+  max-width: 100%;
+  min-width: 0;
+  max-height: min(680px, calc(100dvh - 40px));
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--inner-line);
+  border-radius: 22px;
+  background: var(--modal);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: 0 28px 64px -26px rgba(10, 15, 22, .48), 0 0 0 1px var(--line), inset 0 1px 0 var(--inner-line);
+  animation: modal-in .32s var(--ease-emphasis) both;
+}
+/* Light theme --modal is rgba(248,249,250,.96); keep the re-auth dialog fully opaque. */
+:root:not([data-theme="dark"]) .backup-modal { background: #f8f9fa; }
+.backup-modal header { flex: 0 0 auto; display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 24px 26px 14px; }
+.backup-modal header > div { min-width: 0; flex: 1; }
+.backup-modal .eyebrow { margin-bottom: 4px; }
+.backup-modal h2 { margin: 2px 0 0; font-size: 20px; line-height: 1.25; overflow-wrap: anywhere; }
+.backup-modal__body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 26px 20px; }
+.backup-modal__body > .muted { margin: 0; font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; }
+.backup-modal .field { margin: 18px 0 0; }
+.backup-modal .settings-footer { flex: 0 0 auto; display: flex; justify-content: flex-end; align-items: center; gap: 9px; flex-wrap: wrap; margin: 0; padding: 16px 26px 20px; border-top: 1px solid var(--line); background: var(--surface); }
+.backup-modal .settings-footer .button { white-space: nowrap; }
+.backup-modal .backup-modal__passkey { margin-right: auto; }
 .backup-danger svg { width: 14px; height: 14px; vertical-align: -2px; margin-right: 5px; color: var(--amber); }
-@media (max-width: 640px) { .backup-actions { grid-template-columns: minmax(0, 1fr); } .backup-pending { flex-wrap: wrap; } }
+@media (max-width: 640px) {
+  .backup-actions { grid-template-columns: minmax(0, 1fr); }
+  .backup-pending { flex-wrap: wrap; }
+  .backup-modal { max-height: calc(100dvh - 24px); border-radius: 20px; }
+  .backup-modal header { padding: 20px 20px 12px; }
+  .backup-modal__body { padding: 0 20px 18px; }
+  .backup-modal .settings-footer {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    padding: 14px 20px 18px;
+  }
+  .backup-modal .backup-modal__passkey { grid-column: 1 / -1; margin-right: 0; }
+  .backup-modal .settings-footer .button { width: 100%; min-width: 0; padding: 0 12px; justify-content: center; }
+}
 
 /* Backup tab (Phase C): cloud backup actions + remote list. */
 .backup-cloud-actions { display: flex; gap: 9px; flex-wrap: wrap; margin-top: 2px; }

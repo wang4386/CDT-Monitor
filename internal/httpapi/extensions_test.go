@@ -86,21 +86,26 @@ func TestExtensionsHTTPAuthCSRFAndDefaultDisabled(t *testing.T) {
 		return rec
 	}
 
-	// 2. List extensions -> ddns and terminal present, both disabled by default.
+	// 2. List extensions -> ddns, terminal, and aws_lightsail present, all disabled by default.
 	recList := doAuthed(http.MethodGet, "/api/v1/extensions", "", false)
 	if recList.Code != http.StatusOK {
 		t.Fatalf("list extensions failed: %d %s", recList.Code, recList.Body.String())
 	}
 	var listResp struct {
 		Extensions []struct {
-			ID      string `json:"id"`
-			Enabled bool   `json:"enabled"`
+			ID          string `json:"id"`
+			Enabled     bool   `json:"enabled"`
+			HasSettings *bool  `json:"has_settings"`
 		} `json:"extensions"`
 	}
-	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil || len(listResp.Extensions) != 2 ||
+	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil || len(listResp.Extensions) != 3 ||
 		listResp.Extensions[0].ID != "ddns" || listResp.Extensions[0].Enabled ||
-		listResp.Extensions[1].ID != "terminal" || listResp.Extensions[1].Enabled {
+		listResp.Extensions[1].ID != "terminal" || listResp.Extensions[1].Enabled ||
+		listResp.Extensions[2].ID != domain.ProviderAWSLightsail || listResp.Extensions[2].Enabled {
 		t.Fatalf("unexpected extensions payload: %s", recList.Body.String())
+	}
+	if listResp.Extensions[2].HasSettings == nil || *listResp.Extensions[2].HasSettings {
+		t.Fatalf("aws_lightsail extension must report has_settings=false, got %s", recList.Body.String())
 	}
 
 	// 3. Disabled extension routes return 404.

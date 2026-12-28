@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/wang4386/CDT-Monitor/internal/ddns"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 )
 
 const defaultDDNSTokenSettingKey = "ext_ddns_default_api_token"
@@ -209,13 +210,48 @@ func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int6
 	}
 	rec.TTL = ttl
 
+	boundProviders := make(map[int64]string, len(rec.AccountIDs))
 	for _, acctID := range rec.AccountIDs {
-		var exists int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM accounts WHERE id=? AND deleted_at=0`, acctID).Scan(&exists); err != nil {
+		var prov string
+		if err := s.db.QueryRowContext(ctx, `SELECT provider FROM accounts WHERE id=? AND deleted_at=0`, acctID).Scan(&prov); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return 0, fmt.Errorf("实例 #%d 不存在", acctID)
+			}
 			return 0, err
 		}
-		if exists == 0 {
-			return 0, fmt.Errorf("实例 #%d 不存在", acctID)
+		boundProviders[acctID] = provider.NormalizeProvider(prov)
+	}
+	existingBound := map[int64]bool{}
+	var oldName, oldZone, oldType, oldAcctIDs string
+	var oldAcctID, oldProviderAccountID int64
+	var hasToken int
+	var oldStrategy string
+	var oldBalance, oldExhaust float64
+	if rec.ID > 0 {
+		err := s.db.QueryRowContext(ctx,
+			`SELECT name, zone_id, record_type, account_id, account_ids, api_token != '', provider_account_id, strategy, balance_threshold_gb, exhaust_percent FROM ddns_records WHERE id=?`,
+			rec.ID,
+		).Scan(&oldName, &oldZone, &oldType, &oldAcctID, &oldAcctIDs, &hasToken, &oldProviderAccountID, &oldStrategy, &oldBalance, &oldExhaust)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("DDNS 记录 #%d 不存在", rec.ID)
+		}
+		if err != nil {
+			return 0, err
+		}
+		for _, id := range decodeDDNSAccountIDs(oldAcctIDs, oldAcctID) {
+			existingBound[id] = true
+		}
+	}
+	for _, acctID := range rec.AccountIDs {
+		if existingBound[acctID] {
+			continue
+		}
+		enabled, enErr := s.IsProviderEnabled(ctx, boundProviders[acctID])
+		if enErr != nil {
+			return 0, enErr
+		}
+		if !enabled {
+			return 0, fmt.Errorf("%w: %s 扩展已停用，无法新增绑定实例 #%d", provider.ErrDisabled, provider.DisplayName(boundProviders[acctID]), acctID)
 		}
 	}
 	accountIDsBytes, err := json.Marshal(rec.AccountIDs)
@@ -237,21 +273,6 @@ func (s *Store) SaveDDNSRecord(ctx context.Context, rec ddns.RecordConfig) (int6
 
 	token := strings.TrimSpace(rec.APIToken)
 	if rec.ID > 0 {
-		var oldName, oldZone, oldType, oldAcctIDs string
-		var oldAcctID, oldProviderAccountID int64
-		var hasToken int
-		var oldStrategy string
-		var oldBalance, oldExhaust float64
-		err := s.db.QueryRowContext(ctx,
-			`SELECT name, zone_id, record_type, account_id, account_ids, api_token != '', provider_account_id, strategy, balance_threshold_gb, exhaust_percent FROM ddns_records WHERE id=?`,
-			rec.ID,
-		).Scan(&oldName, &oldZone, &oldType, &oldAcctID, &oldAcctIDs, &hasToken, &oldProviderAccountID, &oldStrategy, &oldBalance, &oldExhaust)
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, fmt.Errorf("DDNS 记录 #%d 不存在", rec.ID)
-		}
-		if err != nil {
-			return 0, err
-		}
 		if rec.Enabled && rec.ProviderAccountID == 0 && token == "" && hasToken == 0 {
 			hasDefault, defErr := s.HasDefaultDDNSToken(ctx)
 			if defErr != nil {

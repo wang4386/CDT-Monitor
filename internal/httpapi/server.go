@@ -25,6 +25,7 @@ import (
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/engine"
 	"github.com/wang4386/CDT-Monitor/internal/extensions"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/scheduler"
 	"github.com/wang4386/CDT-Monitor/internal/security"
 	"github.com/wang4386/CDT-Monitor/internal/store"
@@ -84,7 +85,7 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	s := &Server{store: st, engine: eng, assets: assets, logger: logger, limits: make(map[string]*rateWindow), passkeys: make(map[string]passkeySession), backupTokens: make(map[string]time.Time), build: info}
 	termExt := extensions.NewTerminalExtension(st, logger, extensions.SessionGuard(s.requireSessionAdmin))
 	s.terminal = termExt
-	s.extensions = extensions.NewManager(st, logger, extensions.NewDDNSExtension(st, logger), termExt)
+	s.extensions = extensions.NewManager(st, logger, extensions.NewDDNSExtension(st, logger), termExt, extensions.NewLightsailExtension())
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
@@ -115,11 +116,14 @@ func New(st *store.Store, eng *engine.Engine, assets fs.FS, logger *slog.Logger,
 	mux.Handle("GET /api/v1/status", s.require("widget:read", http.HandlerFunc(s.status)))
 	mux.Handle("GET /api/v1/widget/summary", s.require("widget:read", http.HandlerFunc(s.widgetSummary)))
 	mux.Handle("GET /api/v1/config", s.require("admin", http.HandlerFunc(s.getConfig)))
+	// 厂商元数据不含任何密钥，且初始化向导（未登录）也需要它来渲染厂商选择。
+	mux.HandleFunc("GET /api/v1/providers", s.providersHandler)
 	mux.Handle("PUT /api/v1/config", s.require("admin", http.HandlerFunc(s.saveConfig)))
 	mux.Handle("GET /api/v1/accounts/{id}/history", s.require("widget:read", http.HandlerFunc(s.history)))
 	mux.Handle("POST /api/v1/accounts/refresh", s.require("instance:control", http.HandlerFunc(s.refreshAll)))
 	mux.Handle("POST /api/v1/accounts/{id}/refresh", s.require("instance:control", http.HandlerFunc(s.refresh)))
 	mux.Handle("POST /api/v1/accounts/{id}/actions/{action}", s.require("instance:control", http.HandlerFunc(s.control)))
+	mux.Handle("POST /api/v1/accounts/{id}/rotate-ip", s.require("instance:control", http.HandlerFunc(s.rotateIP)))
 	mux.Handle("PATCH /api/v1/accounts/{id}/settings", s.require("admin", http.HandlerFunc(s.updateAccountSettings)))
 	mux.Handle("POST /api/v1/schedules/preview", s.require("admin", http.HandlerFunc(s.previewSchedule)))
 	mux.Handle("POST /api/v1/notifications/daily-report", s.require("admin", http.HandlerFunc(s.triggerDailyReport)))
@@ -201,7 +205,15 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_cron", err.Error())
 		return
 	}
+	if err := validateAccounts(config.Accounts); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_account", err.Error())
+		return
+	}
 	if err := s.store.Setup(r.Context(), config); err != nil {
+		if errors.Is(err, provider.ErrDisabled) {
+			writeError(w, http.StatusForbidden, "extension_disabled", err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, "setup_failed", err.Error())
 		return
 	}
@@ -591,7 +603,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	sum := sha256.Sum256(payload)
 	etag := fmt.Sprintf(`W/"%x"`, sum[:16])
 	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "private, max-age=15")
+	w.Header().Set("Cache-Control", "private, no-cache")
 	if ifNoneMatchMatches(r.Header.Values("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -645,18 +657,24 @@ func (s *Server) widgetSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type compact struct {
-		ID           int64     `json:"id"`
-		Name         string    `json:"name"`
-		TrafficScope string    `json:"traffic_scope,omitempty"`
-		Status       string    `json:"status"`
-		Used         float64   `json:"used"`
-		Total        float64   `json:"total"`
-		Percentage   float64   `json:"percentage"`
-		Updated      time.Time `json:"updated_at"`
+		ID                int64     `json:"id"`
+		Name              string    `json:"name"`
+		TrafficScope      string    `json:"traffic_scope,omitempty"`
+		Status            string    `json:"status"`
+		Used              float64   `json:"used"`
+		Total             float64   `json:"total"`
+		Percentage        float64   `json:"percentage"`
+		Updated           time.Time `json:"updated_at"`
+		Stale             bool      `json:"stale,omitempty"`
+		ExtensionDisabled bool      `json:"extension_disabled,omitempty"`
 	}
 	items := make([]compact, 0, len(accounts))
 	for _, account := range accounts {
-		items = append(items, compact{ID: account.ID, Name: firstNonEmpty(account.Remark, account.Account), TrafficScope: account.TrafficScope, Status: account.InstanceStatus, Used: account.FlowUsed, Total: account.FlowTotal, Percentage: account.Percentage, Updated: account.LastUpdated})
+		items = append(items, compact{
+			ID: account.ID, Name: firstNonEmpty(account.Remark, account.Account), TrafficScope: account.TrafficScope,
+			Status: account.InstanceStatus, Used: account.FlowUsed, Total: account.FlowTotal, Percentage: account.Percentage,
+			Updated: account.LastUpdated, Stale: account.Stale, ExtensionDisabled: account.ExtensionDisabled,
+		})
 	}
 	totalUsed, totalQuota := engine.AggregateTrafficAt(accounts, time.Now().UTC().Add(time.Minute))
 	w.Header().Set("Cache-Control", "private, max-age=30")
@@ -678,6 +696,121 @@ func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, config)
 }
 
+func (s *Server) isProviderEnabled(ctx context.Context, providerID string) (bool, error) {
+	if s.engine != nil {
+		return s.engine.IsProviderEnabled(ctx, providerID)
+	}
+	if s.store != nil {
+		return s.store.IsProviderEnabled(ctx, providerID)
+	}
+	return provider.NormalizeProvider(providerID) == domain.ProviderAliyunCDT, nil
+}
+
+func (s *Server) requireProviderEnabled(w http.ResponseWriter, r *http.Request, providerID string) bool {
+	enabled, err := s.isProviderEnabled(r.Context(), providerID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "provider_check_failed", err.Error())
+		return false
+	}
+	if !enabled {
+		writeError(w, http.StatusForbidden, "extension_disabled", fmt.Sprintf("%s 扩展已停用", provider.DisplayName(providerID)))
+		return false
+	}
+	return true
+}
+
+// providersHandler 下发厂商元数据与能力矩阵，供前端驱动渲染。
+//
+// 未登录或库中无该厂商未删除账号时，隐藏已停用厂商；
+// 已登录且库中存在未删除账号时，保留元数据并标记 enabled:false，避免前端误回退到阿里云。
+func (s *Server) providersHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	authed := false
+	if s.store != nil {
+		_, authErr := s.authenticate(r)
+		authed = authErr == nil
+	}
+	all := provider.Meta()
+	out := make([]provider.ProviderMeta, 0, len(all))
+	for _, meta := range all {
+		enabled, err := s.isProviderEnabled(r.Context(), meta.ID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "providers_failed", err.Error())
+			return
+		}
+		meta.Enabled = enabled
+		if !enabled {
+			if !authed || s.store == nil {
+				continue
+			}
+			hasAccount, accErr := s.store.HasProviderAccount(r.Context(), meta.ID)
+			if accErr != nil {
+				writeError(w, http.StatusInternalServerError, "providers_failed", accErr.Error())
+				return
+			}
+			if !hasAccount {
+				continue
+			}
+		}
+		out = append(out, meta)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"providers": out})
+}
+
+// validateAccounts 按厂商校验账号配置（新增多厂商后统一入口）。
+func validateAccounts(accounts []domain.Account) error {
+	for index := range accounts {
+		account := &accounts[index]
+		account.Provider = provider.NormalizeProvider(account.Provider)
+		if !provider.KnownProvider(account.Provider) {
+			return fmt.Errorf("未知的云厂商：%s", account.Provider)
+		}
+		if err := provider.ValidateAccount(*account); err != nil {
+			name := account.Remark
+			if name == "" {
+				name = fmt.Sprintf("实例 %d", index+1)
+			}
+			return fmt.Errorf("%s：%w", name, err)
+		}
+	}
+	return nil
+}
+
+// rotateIP 提交换公网 IP 任务。
+func (s *Server) rotateIP(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathInt64(w, r, "id")
+	if !ok {
+		return
+	}
+	account, err := s.store.GetAccount(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "实例不存在")
+		return
+	}
+	if !s.requireProviderEnabled(w, r, account.Provider) {
+		return
+	}
+	// 能力闸门：不支持换 IP 的厂商（如阿里云）在发任何请求前拒绝。
+	if !provider.CapabilitiesForAccount(account).IPRotate {
+		writeError(w, http.StatusForbidden, "capability_unsupported", fmt.Sprintf("%s 不支持更换公网 IP", provider.DisplayName(account.Provider)))
+		return
+	}
+	if account.StaticIP {
+		writeError(w, http.StatusBadRequest, "static_ip", "实例已绑定静态 IP，不支持通过停机重启更换公网 IP")
+		return
+	}
+	if account.InstanceStatus != domain.StatusRunning {
+		writeError(w, http.StatusBadRequest, "invalid_state", "仅运行中的实例可更换公网 IP")
+		return
+	}
+	job, err := s.engine.Enqueue(r.Context(), engine.JobRotateIP, id, `{}`, engine.JobUniqueKey(engine.JobRotateIP, id, "active"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "enqueue_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
 func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 	var config domain.Config
 	if err := decodeJSON(r, &config); err != nil {
@@ -689,8 +822,16 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_cron", err.Error())
 		return
 	}
+	if err := validateAccounts(config.Accounts); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_account", err.Error())
+		return
+	}
 	for index := range config.Accounts {
 		account := &config.Accounts[index]
+		if !provider.CapabilitiesForAccount(*account).ScheduledPower {
+			account.ScheduleEnabled = false
+			account.StartCron, account.StopCron = "", ""
+		}
 		if account.ScheduleMode != "simple" && account.ScheduleMode != "advanced" {
 			account.ScheduleMode = "simple"
 			if account.StartCron != "" || account.StopCron != "" {
@@ -710,6 +851,10 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.store.SaveConfig(r.Context(), config); err != nil {
+		if errors.Is(err, provider.ErrDisabled) {
+			writeError(w, http.StatusForbidden, "extension_disabled", err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, "config_failed", err.Error())
 		return
 	}
@@ -733,6 +878,14 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathInt64(w, r, "id")
 	if !ok {
+		return
+	}
+	account, err := s.store.GetAccount(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "实例不存在")
+		return
+	}
+	if !s.requireProviderEnabled(w, r, account.Provider) {
 		return
 	}
 	job, err := s.engine.Enqueue(r.Context(), engine.JobRefreshAccount, id, `{}`, engine.JobUniqueKey(engine.JobRefreshAccount, id, time.Now().UTC().Format("200601021504")))
@@ -760,6 +913,14 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	action := strings.ToLower(r.PathValue("action"))
 	if action != "start" && action != "stop" {
 		writeError(w, http.StatusBadRequest, "invalid_action", "action must be start or stop")
+		return
+	}
+	account, err := s.store.GetAccount(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "实例不存在")
+		return
+	}
+	if !s.requireProviderEnabled(w, r, account.Provider) {
 		return
 	}
 	job, err := s.engine.Enqueue(r.Context(), engine.JobControlInstance, id, engine.ParseControlPayload(action, "手动"), engine.JobUniqueKey(engine.JobControlInstance, id, action))
@@ -802,7 +963,7 @@ func (s *Server) clearLogs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) testNotification(w http.ResponseWriter, r *http.Request) {
 	channel := r.PathValue("channel")
-	if channel != "email" && channel != "telegram" && channel != "webhook" {
+	if !domain.IsNotificationChannel(channel) {
 		writeError(w, http.StatusBadRequest, "invalid_channel", "invalid notification channel")
 		return
 	}
@@ -1103,23 +1264,10 @@ func applyConfigDefaults(config *domain.Config) {
 	if config.Backup.Retention == 0 {
 		config.Backup.Retention = 7
 	}
-	if config.Notifications.Email.Port == 0 {
-		config.Notifications.Email.Port = 465
-	}
-	if config.Notifications.Email.Security == "" {
-		config.Notifications.Email.Security = "ssl"
-	}
-	if config.Notifications.Telegram.ProxyType == "" {
-		config.Notifications.Telegram.ProxyType = "none"
-	}
-	if config.Notifications.Webhook.Method == "" {
-		config.Notifications.Webhook.Method = "GET"
-	}
-	if config.Notifications.Webhook.Type == "" {
-		config.Notifications.Webhook.Type = "JSON"
-	}
-	if config.Notifications.Webhook.Provider == "" {
-		config.Notifications.Webhook.Provider = "generic"
+	for _, spec := range domain.NotificationChannelSpecs() {
+		if spec.ApplyDefaults != nil {
+			spec.ApplyDefaults(&config.Notifications)
+		}
 	}
 }
 
@@ -1152,11 +1300,11 @@ func validateCronPair(startCron, stopCron string) error {
 
 func scrubConfig(config *domain.Config) {
 	config.AdminPassword = ""
-	config.Notifications.Email.Password = ""
-	config.Notifications.Telegram.Token = ""
-	config.Notifications.Telegram.ProxyPass = ""
-	config.Notifications.Webhook.Headers = ""
-	config.Notifications.Webhook.Secret = ""
+	for _, spec := range domain.NotificationChannelSpecs() {
+		if spec.Scrub != nil {
+			spec.Scrub(&config.Notifications)
+		}
+	}
 	config.Backup.WebDAVPassword = ""
 	config.Backup.FTPPassword = ""
 	for index := range config.Accounts {
@@ -1245,9 +1393,13 @@ func (s *Server) updateAccountSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		shutdownMode = mode
 	}
+	caps := provider.CapabilitiesForAccount(account)
 	scheduleEnabled := account.ScheduleEnabled
 	if input.ScheduleEnabled != nil {
 		scheduleEnabled = *input.ScheduleEnabled
+	}
+	if !caps.ScheduledPower {
+		scheduleEnabled = false
 	}
 	mode := account.ScheduleMode
 	if input.ScheduleMode != nil {
@@ -1301,9 +1453,21 @@ func (s *Server) updateAccountSettings(w http.ResponseWriter, r *http.Request) {
 	if input.StopCron != nil {
 		stopCron = strings.TrimSpace(*input.StopCron)
 	}
+	// 能力闸门：不支持的厂商不得把残余值写回去（否则下次保存配置时
+	// 又会被当成「用户要求」，且前端/DDNS 也可能误用）。
+	if !caps.ScheduledPower {
+		scheduleEnabled = false
+		startCron, stopCron = "", ""
+	}
 	if err := validateCronPair(startCron, stopCron); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_cron", err.Error())
 		return
+	}
+	if !caps.SpotKeepAlive {
+		keepAlive = nil
+	}
+	if !provider.SupportsShutdownMode(account.Provider) {
+		shutdownMode = ""
 	}
 	if err := s.store.UpdateAccountSettingsWithScheduleMode(r.Context(), id, keepAlive, shutdownMode, scheduleEnabled, mode, startTime, stopTime, dailyReport, dailyReportTime, startCron, stopCron, true); err != nil {
 		writeError(w, http.StatusInternalServerError, "update_failed", err.Error())
@@ -1365,6 +1529,16 @@ func (s *Server) triggerDailyReport(w http.ResponseWriter, r *http.Request) {
 		Notifications *domain.NotificationConfig `json:"notifications"`
 	}
 	_ = decodeJSON(r, &body)
+	if body.AccountID > 0 {
+		account, err := s.store.GetAccount(r.Context(), body.AccountID)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "not_found", "实例不存在")
+			return
+		}
+		if !s.requireProviderEnabled(w, r, account.Provider) {
+			return
+		}
+	}
 	if body.Notifications != nil {
 		// Send unsaved credentials directly; never store them in jobs or the outbox.
 		ctx, cancel := context.WithTimeout(r.Context(), 28*time.Second)

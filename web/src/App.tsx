@@ -1,11 +1,12 @@
-import { Children, cloneElement, isValidElement, lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import type { CSSProperties, ReactElement } from 'react'
+/// <reference types="vite/client" />
+import { Children, cloneElement, isValidElement, lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { CSSProperties, ReactElement, RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import {
 	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, Blocks, CalendarClock, CalendarDays, Check, ChevronDown, ChevronRight, CircleDollarSign,
 	  Clock3, Cloud, Copy, Database, ExternalLink, Eye, EyeOff, FileClock, FileText, Fingerprint, Gauge,
-	  Globe2, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin, Waypoints,
-  Mail, Menu, Play, Plus, Power, RefreshCw, Save, Search, Server, Settings, ShieldCheck, SquareTerminal,
+	  Globe2, GripVertical, Heart, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin, Waypoints,
+  Mail, Menu, MessageSquare, BellRing, Bot, Building2, Play, Plus, Power, Radio, RefreshCw, Save, Search, Send, Server, Settings, ShieldCheck, SquareTerminal,
   Trash2, UserCog, Webhook, X, Zap,
 } from 'lucide-react'
 import { APIError, api, fetchLatestReleaseFromGitHub, waitForJob } from './api'
@@ -15,15 +16,33 @@ import { BackupSettings } from './BackupSettings'
 import { ExtensionsSettings, type ExtensionStatus } from './ExtensionsSettings'
 import { TerminalSettings } from './TerminalSettings'
 import { decodeCreationOptions, decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
-import { ElegantSelect, Field, Segmented, SelectField, ToggleRow, type SelectOption } from './controls'
+import { Field, Segmented, SelectField, ThresholdSlider, ToggleRow, type SelectOption } from './controls'
 import { OSIconGlyph, resolveOSIcon } from './osIcons'
 import { AnimatedNumber } from './motion/AnimatedNumber'
 import { Presence } from './motion/Presence'
 import { useSpotlight } from './motion/useSpotlight'
+import { usePrefersReducedMotion } from './motion/usePrefersReducedMotion'
 import {
   APIKeyRecord, Account, AccountSummary, Config, History, Job, LogEntry, PasskeyRecord,
-  StatusResponse, SystemInfo, defaultConfig, emptyAccount,
+  ProviderMeta, StatusResponse, SystemInfo, defaultConfig, emptyAccount,
 } from './types'
+import {
+  LIGHTSAIL_PROVIDER_ID, anyAccountSupports, capabilitiesOf, defaultProviders,
+  isLightsailEnabled, isProviderDisabled, providerMetaOf, providerOptions, regionOptions,
+} from './providers'
+import {
+  type LegacyMigrationChannelId,
+  type NotificationChannelId,
+  detectLegacyWebhookMigration,
+  getNotificationChannelMeta,
+  getNotificationChannelStatus,
+  getNotificationSummary,
+  getVisibleNotificationGroups,
+  normalizeNotifications,
+  parseLegacyWebhookForChannel,
+} from './notificationChannels'
+import './notifications.css'
+import donateQr from './assets/donate-qr.jpg'
 
 type Phase = 'loading' | 'setup' | 'login' | 'dashboard' | 'fatal'
 type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string; leaving?: boolean }
@@ -32,14 +51,6 @@ type PasskeyCeremony = { session_id: string; public_key: { publicKey: Record<str
 const HistoryChart = lazy(() => import('./HistoryChart'))
 const DDNSExtension = lazy(() => import('./DDNSExtension'))
 const TerminalModal = lazy(() => import('./TerminalModal'))
-
-const regions: SelectOption[] = [
-  ['cn-hongkong', '中国香港'], ['cn-hangzhou', '华东 1（杭州）'], ['cn-shanghai', '华东 2（上海）'],
-  ['cn-qingdao', '华北 1（青岛）'], ['cn-beijing', '华北 2（北京）'], ['cn-zhangjiakou', '华北 3（张家口）'],
-  ['cn-huhehaote', '华北 5（呼和浩特）'], ['cn-wulanchabu', '华北 6（乌兰察布）'], ['cn-shenzhen', '华南 1（深圳）'],
-  ['cn-heyuan', '华南 2（河源）'], ['cn-guangzhou', '华南 3（广州）'], ['cn-chengdu', '西南 1（成都）'],
-  ['ap-southeast-1', '新加坡'], ['ap-northeast-1', '日本（东京）'], ['ap-northeast-2', '韩国（首尔）'], ['us-west-1', '美国（硅谷）'], ['us-east-1', '美国（弗吉尼亚）'],
-].map(([value, label]) => ({ value, label, meta: value }))
 
 const refreshIntervals: SelectOption[] = [
   { value: '60', label: '1 分钟' }, { value: '300', label: '5 分钟' }, { value: '600', label: '10 分钟' },
@@ -51,6 +62,8 @@ export default function App() {
   const [phase, setPhase] = useState<Phase>('loading')
   const [status, setStatus] = useState<StatusResponse>({ accounts: [], system_last_run: '' })
   const [config, setConfig] = useState<Config | null>(null)
+  const [providers, setProviders] = useState<ProviderMeta[]>(defaultProviders)
+  const [extensionsRev, setExtensionsRev] = useState(0)
   const [fatal, setFatal] = useState('')
   const [toasts, setToasts] = useState<Toast[]>([])
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -68,13 +81,24 @@ export default function App() {
   }, [])
 
   const loadDashboard = useCallback(async () => {
-    const [nextStatus, nextConfig] = await Promise.all([
+    const [nextStatus, nextConfig, nextProviders] = await Promise.all([
       api<StatusResponse>('/api/v1/status'),
       api<Config>('/api/v1/config'),
+      api<{ providers: ProviderMeta[] }>('/api/v1/providers', { cache: 'no-store' }).catch(() => ({ providers: defaultProviders })),
     ])
     setStatus(nextStatus)
     setConfig(nextConfig)
+    if (Array.isArray(nextProviders?.providers) && nextProviders.providers.length > 0) setProviders(nextProviders.providers)
     setPhase('dashboard')
+  }, [])
+
+  const refreshProviders = useCallback(async () => {
+    try {
+      const next = await api<{ providers: ProviderMeta[] }>('/api/v1/providers', { cache: 'no-store' })
+      if (Array.isArray(next?.providers) && next.providers.length > 0) setProviders(next.providers)
+    } catch (error) {
+      if (error instanceof APIError && error.status === 401) setPhase('login')
+    }
   }, [])
 
   const refreshStatus = useCallback(async (fresh = false) => {
@@ -84,6 +108,11 @@ export default function App() {
       if (error instanceof APIError && error.status === 401) setPhase('login')
     }
   }, [])
+
+  const handleExtensionsChanged = useCallback(async () => {
+    setExtensionsRev((value) => value + 1)
+    await Promise.all([refreshProviders(), refreshStatus(true)])
+  }, [refreshProviders, refreshStatus])
 
   useEffect(() => {
     void (async () => {
@@ -122,6 +151,8 @@ export default function App() {
       <Dashboard
         status={status}
         config={config!}
+        providers={providers}
+        extensionsRev={extensionsRev}
         onRefresh={refreshStatus}
         onSettings={(tab) => { setSettingsTab(tab ?? 'general'); setSettingsOpen(true) }}
         onAdmin={() => setAdminOpen(true)}
@@ -135,8 +166,10 @@ export default function App() {
         <SettingsPanel
           initial={config}
           initialTab={settingsTab}
+          providers={providers}
           onClose={() => setSettingsOpen(false)}
           onSaved={(next) => { setConfig(next); setSettingsOpen(false); void refreshStatus(true) }}
+          onExtensionsChanged={handleExtensionsChanged}
           notify={notify}
         />
         )}
@@ -178,6 +211,8 @@ function FatalScreen({ message }: { message: string }) {
 function SetupWizard({ onComplete, notify }: { onComplete: () => Promise<void>; notify: (message: string, tone?: Toast['tone']) => void }) {
   const [step, setStep] = useState(0)
   const [config, setConfig] = useState<Config>(() => ({ ...defaultConfig(), accounts: [emptyAccount()] }))
+  const [providers, setProviders] = useState<ProviderMeta[]>(defaultProviders)
+  const [extensionsRev, setExtensionsRev] = useState(0)
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
   const [visible, setVisible] = useState(false)
@@ -185,6 +220,14 @@ function SetupWizard({ onComplete, notify }: { onComplete: () => Promise<void>; 
   const [error, setError] = useState('')
   const strength = Math.min(4, [password.length >= 10, /[A-Z]/.test(password), /[0-9]/.test(password), /[^A-Za-z0-9]/.test(password)].filter(Boolean).length)
   const setupIntervalPreset = refreshIntervals.map((option) => option.value).includes(String(config.api_interval))
+
+  useEffect(() => {
+    let cancelled = false
+    void api<{ providers: ProviderMeta[] }>('/api/v1/providers')
+      .then((res) => { if (!cancelled && Array.isArray(res?.providers) && res.providers.length > 0) setProviders(res.providers) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
 
   const next = () => {
     setError('')
@@ -228,7 +271,7 @@ function SetupWizard({ onComplete, notify }: { onComplete: () => Promise<void>; 
         )}
         {step === 1 && (
           <div className="form-grid">
-            <Field label="流量告警阈值"><input type="number" min={1} max={100} value={config.traffic_threshold} onChange={(event) => setConfig({ ...config, traffic_threshold: Number(event.target.value) })} /><span className="suffix">%</span></Field>
+            <Field label="流量告警阈值"><ThresholdSlider min={1} max={100} value={config.traffic_threshold} onChange={(value) => setConfig({ ...config, traffic_threshold: value })} /></Field>
             <SelectField label="状态刷新频率" value={setupIntervalPreset ? `${config.api_interval}` : 'custom'} options={[...refreshIntervals.slice(0, 4), { value: 'custom', label: '自定义' }]} onChange={(value) => setConfig({ ...config, api_interval: value === 'custom' ? minCustomAPIInterval : Number(value) })} />
             {!setupIntervalPreset && <Field label="自定义间隔"><input type="number" min={minCustomAPIInterval} max={86400} value={config.api_interval} onChange={(event) => setConfig({ ...config, api_interval: Math.max(minCustomAPIInterval, Math.min(86400, Number(event.target.value) || minCustomAPIInterval)) })} /><span className="suffix">秒</span></Field>}
             <div className="field field--wide"><label>停机模式</label><Segmented value={config.shutdown_mode} options={[['KeepCharging', '普通停机'], ['StopCharging', '节省停机']]} onChange={(value) => setConfig({ ...config, shutdown_mode: value as Config['shutdown_mode'] })} /></div>
@@ -237,7 +280,7 @@ function SetupWizard({ onComplete, notify }: { onComplete: () => Promise<void>; 
           </div>
         )}
         {step === 2 && (
-          <AccountFields account={config.accounts[0]} onChange={(account) => setConfig({ ...config, accounts: [account] })} compact />
+          <AccountFields account={config.accounts[0]} providers={providers} onChange={(account) => setConfig({ ...config, accounts: [account] })} compact />
         )}
 
         {error && <div className="inline-error"><AlertTriangle size={16} />{error}</div>}
@@ -296,6 +339,7 @@ function Login({ onComplete }: { onComplete: () => Promise<void> }) {
 function sumUniqueTrafficUsed(accounts: AccountSummary[]): number {
   const byScope = new Map<string, { used: number; ts: number }>()
   for (const account of accounts) {
+    if (account.extension_disabled) continue
     const scope = account.traffic_scope?.trim() || `account:${account.id}`
     const flowUsed = Number.isFinite(account.flow_used) ? account.flow_used : 0
     const parsedTs = account.last_updated ? Date.parse(account.last_updated) : 0
@@ -310,33 +354,157 @@ function sumUniqueTrafficUsed(accounts: AccountSummary[]): number {
   return Math.round(sum * 100) / 100
 }
 
-function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, onConfigChange, notify, onLogout }: {
-  status: StatusResponse; config: Config; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: (tab?: string) => void; onAdmin: () => void; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
+type DashboardSort = 'default' | 'traffic' | 'online'
+const DASHBOARD_SORT_KEY = 'cdt-dashboard-sort'
+const DASHBOARD_SORT_OPTIONS: readonly (readonly [DashboardSort, string])[] = [
+  ['default', '默认'],
+  ['traffic', '流量'],
+  ['online', '在线'],
+]
+const DASHBOARD_SORT_LABELS: Record<DashboardSort, string> = {
+  default: '默认顺序',
+  traffic: '流量使用率',
+  online: '在线优先',
+}
+
+function loadDashboardSort(): DashboardSort {
+  try {
+    const raw = window.localStorage.getItem(DASHBOARD_SORT_KEY)
+    if (raw === 'traffic' || raw === 'online' || raw === 'default') return raw
+  } catch { /* ignore storage errors */ }
+  return 'default'
+}
+
+function saveDashboardSort(mode: DashboardSort) {
+  try {
+    window.localStorage.setItem(DASHBOARD_SORT_KEY, mode)
+  } catch { /* ignore storage errors */ }
+}
+
+function getTrafficSortInfo(account: AccountSummary): { hasRatio: boolean; ratio: number; used: number } {
+  const total = Number.isFinite(account.flow_total) ? account.flow_total : 0
+  const used = Number.isFinite(account.flow_used) ? account.flow_used : 0
+  if (total <= 0) return { hasRatio: false, ratio: -1, used }
+  if (!account.last_updated && used === 0 && (!Number.isFinite(account.percentage) || account.percentage === 0)) {
+    return { hasRatio: false, ratio: -1, used }
+  }
+  const ratio = Number.isFinite(account.flow_used)
+    ? (used / total) * 100
+    : (Number.isFinite(account.percentage) ? account.percentage : -1)
+  if (ratio < 0) return { hasRatio: false, ratio: -1, used }
+  return { hasRatio: true, ratio, used }
+}
+
+function sortDashboardAccounts(accounts: AccountSummary[], mode: DashboardSort): AccountSummary[] {
+  if (mode === 'default' || accounts.length <= 1) return accounts
+  const indexed = accounts.map((account, index) => ({ account, index }))
+  if (mode === 'traffic') {
+    indexed.sort((a, b) => {
+      const ta = getTrafficSortInfo(a.account)
+      const tb = getTrafficSortInfo(b.account)
+      if (ta.hasRatio !== tb.hasRatio) return ta.hasRatio ? -1 : 1
+      if (ta.hasRatio && tb.hasRatio) {
+        if (Math.abs(ta.ratio - tb.ratio) > 1e-6) return tb.ratio - ta.ratio
+        if (Math.abs(ta.used - tb.used) > 1e-6) return tb.used - ta.used
+      }
+      return a.index - b.index
+    })
+  } else {
+    indexed.sort((a, b) => {
+      const oa = !a.account.extension_disabled && a.account.instance_status === 'Running' ? 1 : 0
+      const ob = !b.account.extension_disabled && b.account.instance_status === 'Running' ? 1 : 0
+      if (oa !== ob) return ob - oa
+      return a.index - b.index
+    })
+  }
+  return indexed.map((entry) => entry.account)
+}
+
+function Dashboard({ status, config, providers, extensionsRev = 0, onRefresh, onSettings, onAdmin, onHistory, onConfigChange, notify, onLogout }: {
+  status: StatusResponse; config: Config; providers: ProviderMeta[]; extensionsRev?: number; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: (tab?: string) => void; onAdmin: () => void; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
 }) {
   const [configuringAccount, setConfiguringAccount] = useState<Account | null>(null)
   const [ddnsMembership, setDDNSMembership] = useState<Record<string, { record_id: number; name: string; color: string }>>({})
   const [terminalEnabled, setTerminalEnabled] = useState(false)
   const [terminalAccount, setTerminalAccount] = useState<AccountSummary | null>(null)
+  const [sortMode, setSortMode] = useState<DashboardSort>(() => loadDashboardSort())
+  const [sortAnnouncement, setSortAnnouncement] = useState('')
+  const gridRef = useRef<HTMLElement>(null)
+  const pendingGridFlipRef = useRef<Map<number, { left: number; top: number }> | null>(null)
+  const prefersReducedMotion = usePrefersReducedMotion()
+  const sortedAccounts = useMemo(() => sortDashboardAccounts(status.accounts, sortMode), [status.accounts, sortMode])
+
+  const handleSortChange = (next: string) => {
+    const mode: DashboardSort = next === 'traffic' || next === 'online' ? next : 'default'
+    if (mode === sortMode) return
+    const grid = gridRef.current
+    if (grid && !prefersReducedMotion) {
+      const rects = new Map<number, { left: number; top: number }>()
+      Array.from(grid.children).forEach((child, index) => {
+        const acc = sortedAccounts[index]
+        if (!acc) return
+        const rect = (child as HTMLElement).getBoundingClientRect()
+        rects.set(acc.id, { left: rect.left, top: rect.top })
+      })
+      pendingGridFlipRef.current = rects
+    } else {
+      pendingGridFlipRef.current = null
+    }
+    saveDashboardSort(mode)
+    setSortMode(mode)
+    setSortAnnouncement(`已按${DASHBOARD_SORT_LABELS[mode]}排序，共 ${status.accounts.length} 个实例`)
+  }
+
+  useLayoutEffect(() => {
+    const prevRects = pendingGridFlipRef.current
+    if (!prevRects) return
+    pendingGridFlipRef.current = null
+    const grid = gridRef.current
+    if (!grid || prefersReducedMotion) return
+    Array.from(grid.children).forEach((child, index) => {
+      const acc = sortedAccounts[index]
+      if (!acc) return
+      const prev = prevRects.get(acc.id)
+      if (!prev) return
+      const el = child as HTMLElement
+      el.getAnimations().forEach((anim) => anim.cancel())
+      const next = el.getBoundingClientRect()
+      const dx = prev.left - next.left
+      const dy = prev.top - next.top
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return
+      el.animate(
+        [
+          { translate: `${dx}px ${dy}px`, opacity: 0.92 },
+          { translate: '0px 0px', opacity: 1 },
+        ],
+        { duration: 300, easing: 'cubic-bezier(.22, 1, .36, 1)' },
+      )
+    })
+  }, [sortMode, sortedAccounts, prefersReducedMotion])
   useEffect(() => {
     let cancelled = false
     api<{ extensions: ExtensionStatus[] }>('/api/v1/extensions')
       .then(async (res) => {
         if (cancelled || !Array.isArray(res?.extensions)) return
         setTerminalEnabled(res.extensions.some((ext) => ext.id === 'terminal' && ext.enabled))
-        if (!res.extensions.some((ext) => ext.id === 'ddns' && ext.enabled)) return
+        if (!res.extensions.some((ext) => ext.id === 'ddns' && ext.enabled)) {
+          setDDNSMembership({})
+          return
+        }
         const m = await api<{ membership: Record<string, { record_id: number; name: string; color: string }> }>('/api/v1/extensions/ddns/membership')
         if (!cancelled && m?.membership && typeof m.membership === 'object') setDDNSMembership(m.membership)
       })
       .catch(() => {})
     return () => { cancelled = true }
-  }, [])
+  }, [extensionsRev])
 	const [ipSelection, setIPSelection] = useState<{ account: AccountSummary; anchor: HTMLElement } | null>(null)
   const [busy, setBusy] = useState<Record<number, string>>({})
   const [mobileMenu, setMobileMenu] = useState(false)
   const [refreshingAll, setRefreshingAll] = useState(false)
   const metricSpotlight = useSpotlight<HTMLElement>()
-  const running = status.accounts.filter((account) => account.instance_status === 'Running').length
-  const warning = status.accounts.filter((account) => account.over_threshold).length
+  const disabledCount = status.accounts.filter((account) => account.extension_disabled).length
+  const running = status.accounts.filter((account) => !account.extension_disabled && account.instance_status === 'Running').length
+  const warning = status.accounts.filter((account) => !account.extension_disabled && account.over_threshold).length
   const used = typeof status.total_flow_used === 'number' && Number.isFinite(status.total_flow_used)
     ? status.total_flow_used
     : sumUniqueTrafficUsed(status.accounts)
@@ -364,6 +532,7 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
     } else {
       setConfiguringAccount({
         id: accountSummary.id,
+        provider: accountSummary.provider,
         access_key_id: '',
         secret_configured: true,
         region_id: accountSummary.region,
@@ -383,11 +552,25 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
     }
   }
 
-  const runAction = async (account: AccountSummary, action: 'start' | 'stop' | 'refresh') => {
+  const runAction = async (account: AccountSummary, action: 'start' | 'stop' | 'refresh' | 'rotate') => {
+    if (account.extension_disabled) {
+      notify(`${providerMetaOf(providers, account.provider).name} 扩展已停用，请先在「设置 → 扩展」中启用`, 'error')
+      return
+    }
+    const caps = capabilitiesOf(providers, account.provider, account.capabilities)
     const effectiveKeepAlive = account.keep_alive != null ? account.keep_alive : config.keep_alive
-    if (action === 'stop' && effectiveKeepAlive) { notify('保活启用时不能手动关机', 'error'); return }
+    if (action === 'stop' && effectiveKeepAlive && caps.spot_keep_alive) { notify('保活启用时不能手动关机', 'error'); return }
     setBusy((value) => ({ ...value, [account.id]: action }))
     try {
+      if (action === 'rotate') {
+        // 换 IP 内部是停机 + 启动 + 两次状态轮询，最坏约 45 秒；
+        // 前端轮询窗口给到 120 秒，与后端任务超时对齐。
+        const job = await api<Job>(`/api/v1/accounts/${account.id}/rotate-ip`, { method: 'POST', body: '{}' })
+        await waitForJob(job.id, undefined, 120_000)
+        await onRefresh(true)
+        notify('公网 IP 已更换', 'success')
+        return
+      }
       const path = action === 'refresh' ? `/api/v1/accounts/${account.id}/refresh` : `/api/v1/accounts/${account.id}/actions/${action}`
       const job = await api<Job>(path, { method: 'POST', body: '{}' })
       await waitForJob(job.id)
@@ -450,19 +633,31 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
         <Metric icon={<AlertTriangle />} label="阈值告警" value={warning} suffix="项" tone="amber" />
       </section>
 
-      <div className="section-heading"><div><p className="eyebrow">MANAGED INSTANCES</p><h2>实例与流量</h2></div><span>{status.accounts.length} 个配置</span></div>
+      <div className="section-heading">
+        <div><p className="eyebrow">MANAGED INSTANCES</p><h2>实例与流量</h2></div>
+        <div className="section-heading__tools">
+          <span>{status.accounts.length} 个配置{disabledCount > 0 ? ` · ${disabledCount} 个已停用` : ''}</span>
+          {status.accounts.length > 0 && (
+            <div className="account-sort" role="group" aria-label="实例排序">
+              <Segmented value={sortMode} options={DASHBOARD_SORT_OPTIONS} onChange={handleSortChange} />
+            </div>
+          )}
+        </div>
+      </div>
+      <p className="sr-only" role="status" aria-live="polite">{sortAnnouncement}</p>
       {status.accounts.length === 0 ? (
         <button className="empty-state" onClick={() => onSettings()}><Cloud /><h3>添加第一个云端实例</h3><p>进入设置完成 AccessKey 与实例信息配置</p><span>打开设置<ChevronRight size={16} /></span></button>
       ) : (
-        <section className="account-grid">
-				          {status.accounts.map((account, index) => <AccountCard key={account.id} account={account} index={index} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} terminalEntry={terminalEnabled} onTerminal={() => setTerminalAccount(account)} />)}
+        <section className="account-grid" ref={gridRef}>
+				          {sortedAccounts.map((account, index) => <AccountCard key={account.id} account={account} index={index} providers={providers} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} terminalEntry={terminalEnabled} onTerminal={() => setTerminalAccount(account)} />)}
         </section>
       )}
       <Presence show={Boolean(configuringAccount)}>
         {configuringAccount && (
         <InstanceSettingsModal
           account={configuringAccount}
-	          timezone={config.timezone}
+	          providers={providers}
+          timezone={config.timezone}
           onClose={() => setConfiguringAccount(null)}
           onSaved={(updated) => {
             const nextAccounts = config.accounts.map((a) => (a.id === updated.id ? { ...a, ...updated } : a))
@@ -475,7 +670,7 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
         )}
       </Presence>
       <Presence show={Boolean(ipSelection)}>
-        {ipSelection && <PublicIPModal account={ipSelection.account} anchor={ipSelection.anchor} instanceID={config.accounts.find((item) => item.id === ipSelection.account.id)?.instance_id || ''} onClose={() => setIPSelection(null)} />}
+        {ipSelection && <PublicIPModal account={ipSelection.account} anchor={ipSelection.anchor} instanceID={config.accounts.find((item) => item.id === ipSelection.account.id)?.instance_id || ''} instanceLabel={providerMetaOf(providers, ipSelection.account.provider).instance_label} onClose={() => setIPSelection(null)} />}
       </Presence>
       <Presence show={Boolean(terminalAccount)}>
         {terminalAccount && (
@@ -488,12 +683,38 @@ function Dashboard({ status, config, onRefresh, onSettings, onAdmin, onHistory, 
   )
 }
 
-function AccountCard({ account, index, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS, terminalEntry, onTerminal }: { account: AccountSummary; index: number; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void; terminalEntry?: boolean; onTerminal?: () => void }) {
+function AccountCard({ account, index, providers, sharedTraffic = false, busy, keepAlive, billingEnabled, onAction, onConfigure, onHistory, onIP, ddnsEntry, onDDNS, terminalEntry, onTerminal }: { account: AccountSummary; index: number; providers: ProviderMeta[]; sharedTraffic?: boolean; busy?: string; keepAlive: boolean; billingEnabled: boolean; onAction: (action: 'start' | 'stop' | 'refresh' | 'rotate') => void; onConfigure: () => void; onHistory: () => void; onIP: (anchor: HTMLElement) => void; ddnsEntry?: { record_id: number; name: string; color: string }; onDDNS?: () => void; terminalEntry?: boolean; onTerminal?: () => void }) {
+  const wantedProvider = (account.provider || '').trim() || 'aliyun_cdt'
+  const isLightsail = wantedProvider === LIGHTSAIL_PROVIDER_ID
+  const matchedProvider = providers.find((item) => item.id === wantedProvider)
+  const meta = providerMetaOf(providers, account.provider)
+  const providerLabel = isLightsail ? (matchedProvider?.name || 'AWS 光帆') : meta.name
+  const caps = capabilitiesOf(providers, account.provider, account.capabilities)
+  const extDisabled = Boolean(account.extension_disabled)
+  const extTipId = useId()
+  const extTipRef = useRef<HTMLDivElement>(null)
+  const [extTipOpen, setExtTipOpen] = useState(false)
+  const disabledWarning = `${providerLabel} 扩展已停用：后台轮询与超限自动停机保护已停止，超额流量计费将无人拦截。请在「设置 → 扩展」中重新启用。`
+  useEffect(() => {
+    const tip = extTipRef.current
+    if (!tip) return
+    const onToggle = (event: Event) => {
+      setExtTipOpen((event as Event & { newState?: string }).newState === 'open')
+    }
+    tip.addEventListener('toggle', onToggle)
+    return () => tip.removeEventListener('toggle', onToggle)
+  }, [extDisabled])
   const statusTone = statusClass(account.instance_status)
   const osIcon = resolveOSIcon(account.os_detected, account.os_name)
   const currency = account.currency === 'USD' ? '$' : '¥'
   const hasBilling = account.monthly_cost !== undefined || account.balance !== undefined
+  const showBilling = billingEnabled && caps.balance_query
   const effectiveKeepAlive = account.keep_alive != null ? account.keep_alive : keepAlive
+  // 只有能力矩阵里支持抢占式保活的厂商，保活启用才阻止手动关机；
+  // 光帆（spot_keep_alive=false）不受此限制。
+  const stopBlocked = effectiveKeepAlive && caps.spot_keep_alive
+  const splitInOut = caps.usage_split_in_out && (account.traffic_in !== undefined || account.traffic_out !== undefined)
+  const trafficLabel = sharedTraffic ? '本月流量 · 账号共享' : `本月流量 · ${caps.period_label}`
   const spotlight = useSpotlight<HTMLElement>()
   const cardStyle = { '--i': index } as CSSProperties
   const progress = Number.isFinite(account.percentage) ? Math.max(0, Math.min(100, account.percentage)) / 100 : 0
@@ -503,33 +724,35 @@ function AccountCard({ account, index, sharedTraffic = false, busy, keepAlive, b
     clipPath: `inset(0 ${100 - progress * 100}% 0 0 round 99px)`,
   } as CSSProperties
   return (
-    <article ref={spotlight.ref} onPointerMove={spotlight.onPointerMove} onPointerLeave={spotlight.onPointerLeave} style={cardStyle} className={`glass-card account-card ${account.over_threshold ? 'account-card--alert' : ''}`}>
+    <article ref={spotlight.ref} onPointerMove={spotlight.onPointerMove} onPointerLeave={spotlight.onPointerLeave} style={cardStyle} className={`glass-card account-card ${account.over_threshold && !extDisabled ? 'account-card--alert' : ''}`}>
 	      <header className="account-card__header">
         {osIcon ? <div className="status-icon" style={{ color: osIcon.color, background: osIcon.tint }} title={account.os_detected || account.os_name}><OSIconGlyph def={osIcon} /></div> : <div className={`status-icon ${statusTone}`}><Server size={20} /></div>}
-	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><Waypoints size={13} />DDNS<i style={{ background: ddnsEntry.color || '#64748b' }} /></button>}</div></div>
+	        <div className="account-title"><h3>{account.remark || account.account}</h3><div className="account-title__meta"><span className="account-region"><MapPin size={13} aria-hidden="true" /><span>{account.region_name}</span></span><button type="button" className="account-ip-button" onClick={(event) => { const anchor = event.currentTarget.closest('.account-card') as HTMLElement | null; if (anchor) onIP(anchor) }} aria-label="查看公网 IP"><Globe2 size={13} />IP</button>{ddnsEntry && <button type="button" className="account-ddns-button" onClick={onDDNS} aria-label={`DDNS 记录 ${ddnsEntry.name}`}><Waypoints size={13} />DDNS<i style={{ background: ddnsEntry.color || '#64748b' }} /></button>}{isLightsail && <span className="provider-chip" title={providerLabel}>{providerLabel}</span>}{account.static_ip && <span className="static-ip-chip" title="已绑定静态 IP">静态 IP</span>}{extDisabled && (<><button type="button" className="ext-disabled-chip" title={disabledWarning} aria-expanded={extTipOpen} aria-controls={extTipId} {...({ popovertarget: extTipId, popovertargetaction: 'toggle' } as Record<string, string>)}><AlertTriangle size={10} aria-hidden="true" />扩展已停用</button><div ref={extTipRef} id={extTipId} role="tooltip" className="ext-disabled-popover" {...({ popover: 'auto' } as Record<string, string>)}><div className="ext-disabled-popover__head"><AlertTriangle size={14} aria-hidden="true" /><strong>{providerLabel} 扩展已停用</strong></div><p>后台轮询与超限自动停机保护已停止，超额流量计费将无人拦截。请在「设置 → 扩展」中重新启用。</p></div></>)}</div></div>
         <div className="account-card__side">
           <div className={`status-pill ${statusTone}`}><i />{statusLabel(account.instance_status)}</div>
-          {billingEnabled && <div className="account-billing" aria-label="账单与余额"><div><span>本月费用</span><b><AnimatedNumber value={account.monthly_cost} decimals={2} prefix={currency} placeholder="待同步" /></b></div><div><span>账户余额</span><b><AnimatedNumber value={account.balance} decimals={2} prefix={currency} placeholder="待同步" /></b></div><small className={account.billing_error ? 'billing-error' : ''}>{account.billing_error || (hasBilling ? '已同步' : busy === 'refresh' ? <span className="shiny">同步中</span> : '待同步')}</small></div>}
+          {showBilling && <div className="account-billing" aria-label="账单与余额"><div><span>本月费用</span><b><AnimatedNumber value={account.monthly_cost} decimals={2} prefix={currency} placeholder="待同步" /></b></div><div><span>账户余额</span><b><AnimatedNumber value={account.balance} decimals={2} prefix={currency} placeholder="待同步" /></b></div><small className={account.billing_error ? 'billing-error' : ''}>{account.billing_error || (hasBilling ? '已同步' : busy === 'refresh' ? <span className="shiny">同步中</span> : '待同步')}</small></div>}
         </div>
       </header>
-      <div className="traffic-value"><div><span>{sharedTraffic ? '本月 CDT 流量 · 账号共享' : '本月 CDT 流量'}</span><strong><AnimatedNumber value={account.flow_used} decimals={2} /></strong><small> / {account.flow_total.toFixed(0)} GB</small></div><button className="mini-icon" onClick={onHistory} aria-label="查看历史流量"><HistoryIcon size={17} /></button></div>
+      <div className="traffic-value"><div><span>{trafficLabel}</span><strong><AnimatedNumber value={account.flow_used} decimals={2} /></strong><small>{account.flow_total <= 0 && meta.quota_mode === 'auto' ? ' / 待识别' : ` / ${account.flow_total.toFixed(0)} ${caps.quota_unit}`}</small>{splitInOut && <small className="traffic-split">↓ 入 {Number(account.traffic_in ?? 0).toFixed(2)} · ↑ 出 {Number(account.traffic_out ?? 0).toFixed(2)} {caps.quota_unit}</small>}{account.monitored_pool && <small className="traffic-split monitored-pool-note" title={account.monitored_pool}>{account.monitored_pool}</small>}</div><button className="mini-icon" onClick={onHistory} aria-label="查看历史流量"><HistoryIcon size={17} /></button></div>
       <div className="progress-track"><i style={progressStyle} className={account.over_threshold ? 'danger' : account.percentage >= account.threshold * .8 ? 'warning' : ''} /></div>
       <div className="progress-meta"><span><AnimatedNumber value={account.percentage} decimals={2} suffix="%"/> 已使用</span><span>阈值 {account.threshold}%</span></div>
       <footer className="account-card__footer">
-        <span className={account.stale ? 'stale' : ''}><Clock3 size={14} />{account.last_updated ? formatTime(account.last_updated) : '等待首次同步'}</span>
+        <span className={account.stale || extDisabled ? 'stale' : ''} title={extDisabled ? disabledWarning : undefined}><Clock3 size={14} />{account.last_updated ? formatTime(account.last_updated) : '等待首次同步'}</span>
         <div className="control-group">
           <IconButton label="实例设置" onClick={onConfigure}><Settings /></IconButton>
-          {terminalEntry && <IconButton label="在线终端" onClick={() => onTerminal?.()}><SquareTerminal /></IconButton>}
-          <IconButton label="刷新实例" disabled={!!busy} onClick={() => onAction('refresh')}>{busy === 'refresh' ? <LoaderCircle className="spin" /> : <RefreshCw />}</IconButton>
-          {account.instance_status === 'Stopped' && <IconButton label="开机" disabled={!!busy} tone="positive" onClick={() => onAction('start')}>{busy === 'start' ? <LoaderCircle className="spin" /> : <Play />}</IconButton>}
-          {account.instance_status === 'Running' && <IconButton label={effectiveKeepAlive ? '保活启用，不能关机' : '关机'} disabled={!!busy || effectiveKeepAlive} tone="danger" onClick={() => onAction('stop')}>{busy === 'stop' ? <LoaderCircle className="spin" /> : <Power />}</IconButton>}
+          {terminalEntry && <IconButton label="在线终端" title={extDisabled ? '扩展已停用，动态 IP 可能已失效，已禁用在线终端' : '在线终端'} disabled={extDisabled} onClick={() => onTerminal?.()}><SquareTerminal /></IconButton>}
+          <IconButton label="刷新实例" title={extDisabled ? '扩展已停用，已暂停刷新' : '刷新实例'} disabled={!!busy || extDisabled} onClick={() => onAction('refresh')}>{busy === 'refresh' ? <LoaderCircle className="spin" /> : <RefreshCw />}</IconButton>
+          {/* 换 IP：仅 ip_rotate 为真的厂商且非静态 IP、运行中时展示。 */}
+          {caps.ip_rotate && !account.static_ip && account.instance_status === 'Running' && <IconButton label="更换公网 IP" title={extDisabled ? '扩展已停用，已暂停更换公网 IP' : '更换公网 IP'} disabled={!!busy || extDisabled} onClick={() => onAction('rotate')}>{busy === 'rotate' ? <LoaderCircle className="spin" /> : <Zap />}</IconButton>}
+          {caps.instance_power && account.instance_status === 'Stopped' && <IconButton label="开机" title={extDisabled ? '扩展已停用，已暂停开机操作' : '开机'} disabled={!!busy || extDisabled} tone="positive" onClick={() => onAction('start')}>{busy === 'start' ? <LoaderCircle className="spin" /> : <Play />}</IconButton>}
+          {caps.instance_power && account.instance_status === 'Running' && <IconButton label={stopBlocked ? '保活启用，不能关机' : '关机'} title={extDisabled ? '扩展已停用，已暂停关机操作' : stopBlocked ? '保活启用，不能关机' : '关机'} disabled={!!busy || stopBlocked || extDisabled} tone="danger" onClick={() => onAction('stop')}>{busy === 'stop' ? <LoaderCircle className="spin" /> : <Power />}</IconButton>}
         </div>
       </footer>
     </article>
   )
 }
 
-function PublicIPModal({ account, anchor, instanceID, onClose }: { account: AccountSummary; anchor: HTMLElement; instanceID: string; onClose: () => void }) {
+function PublicIPModal({ account, anchor, instanceID, instanceLabel = '实例 ID', onClose }: { account: AccountSummary; anchor: HTMLElement; instanceID: string; instanceLabel?: string; onClose: () => void }) {
   const panelRef = useRef<HTMLElement>(null)
   const [position, setPosition] = useState({ left: 0, top: 0 })
   const addresses = [account.public_ip, account.public_ipv6].filter((value): value is string => Boolean(value))
@@ -566,7 +789,7 @@ function PublicIPModal({ account, anchor, instanceID, onClose }: { account: Acco
         <div className="public-ip-addresses">
           {addresses.length ? addresses.map((value) => { const version = value === account.public_ipv6 ? 'IPv6' : 'IPv4'; return <div className="public-ip-value" key={value}><div className="public-ip-value__copy"><span className="public-ip-value__type">{version}</span><strong>{value}</strong></div><IconButton className="public-ip-copy-button" label={`复制 ${version} 地址`} onClick={() => copyIP(value)}><Copy /></IconButton></div> }) : <div className="public-ip-empty"><Globe2 size={18} /><span>{account.ip_updated_at ? '未分配公网地址' : '等待首次同步'}</span></div>}
         </div>
-        {instanceID && <div className="public-ip-instance"><span>实例 ID</span><code>{instanceID}</code></div>}
+        {instanceID && <div className="public-ip-instance"><span>{instanceLabel}</span><code>{instanceID}</code></div>}
       </div>
     </section>
   </div>
@@ -574,17 +797,21 @@ function PublicIPModal({ account, anchor, instanceID, onClose }: { account: Acco
 
 function InstanceSettingsModal({
   account,
+  providers,
   timezone,
   onClose,
   onSaved,
   notify,
 }: {
   account: Account
+  providers: ProviderMeta[]
   timezone: string
   onClose: () => void
   onSaved: (account: Account) => void
   notify: (message: string, tone?: Toast['tone']) => void
 }) {
+  const meta = providerMetaOf(providers, account.provider)
+  const caps = meta.capabilities
   const [busy, setBusy] = useState(false)
   const [form, setForm] = useState<{
     keep_alive?: boolean | null
@@ -598,9 +825,11 @@ function InstanceSettingsModal({
     start_cron: string
     stop_cron: string
   }>({
-    keep_alive: account.keep_alive,
-    shutdown_mode: (account.shutdown_mode as '' | 'KeepCharging' | 'StopCharging') || '',
-    schedule_enabled: account.schedule_enabled,
+    // 能力矩阵不支持时强制关闭：老配置可能残留 schedule_enabled（如从阿里云改成光帆），
+    // 不归一化会在弹窗里呈现「已启用但看不到开关」的自相矛盾状态。
+    keep_alive: caps.spot_keep_alive ? account.keep_alive : null,
+    shutdown_mode: meta.shutdown_mode_enabled ? ((account.shutdown_mode as '' | 'KeepCharging' | 'StopCharging') || '') : '',
+    schedule_enabled: caps.scheduled_power && account.schedule_enabled,
 	    schedule_mode: account.schedule_mode || ((account.start_cron || account.stop_cron) ? 'advanced' : 'simple'),
     start_time: account.start_time || '08:00',
     stop_time: account.stop_time || '23:30',
@@ -614,10 +843,10 @@ function InstanceSettingsModal({
     setBusy(true)
     try {
       const payload = {
-        keep_alive: form.keep_alive,
-        shutdown_mode: form.shutdown_mode || 'default',
-        schedule_enabled: form.schedule_enabled,
-	        schedule_mode: form.schedule_mode,
+        keep_alive: caps.spot_keep_alive ? form.keep_alive : null,
+        shutdown_mode: meta.shutdown_mode_enabled ? (form.shutdown_mode || 'default') : '',
+        schedule_enabled: caps.scheduled_power ? form.schedule_enabled : false,
+        schedule_mode: form.schedule_mode,
         start_time: form.start_time,
         stop_time: form.stop_time,
         daily_report: form.daily_report,
@@ -650,11 +879,12 @@ function InstanceSettingsModal({
           <div>
             <p className="eyebrow">INSTANCE PREFERENCES</p>
             <h2>{account.remark || account.instance_id || '实例配置'}</h2>
+            <p className="public-ip-context">{meta.name}{caps.ip_rotate && <><span aria-hidden="true">·</span>{account.static_ip ? '静态 IP' : '动态 IP'}</>}</p>
           </div>
           <IconButton label="关闭" onClick={onClose}><X /></IconButton>
         </header>
         <div className="instance-settings-modal__body">
-          <div className="field">
+          {caps.spot_keep_alive ? <div className="field">
             <label>抢占式保活</label>
             <Segmented
               value={keepAliveVal}
@@ -665,8 +895,8 @@ function InstanceSettingsModal({
               ]}
               onChange={(val) => setForm({ ...form, keep_alive: val === 'default' ? null : val === 'enabled' })}
             />
-          </div>
-          <div className="field">
+          </div> : <div className="provider-note"><Info size={15} /><span>{meta.name} 不支持抢占式保活，已隐藏。</span></div>}
+          {meta.shutdown_mode_enabled && <div className="field">
             <label>默认停机方式</label>
             <Segmented
               value={shutdownVal}
@@ -677,8 +907,8 @@ function InstanceSettingsModal({
               ]}
               onChange={(val) => setForm({ ...form, shutdown_mode: val === 'default' ? '' : (val as '' | 'KeepCharging' | 'StopCharging') })}
             />
-          </div>
-	      <ScheduleOrchestrator enabled={form.schedule_enabled} mode={form.schedule_mode} startTime={form.start_time} stopTime={form.stop_time} startCron={form.start_cron} stopCron={form.stop_cron} timezone={timezone} onChange={(patch) => setForm((current) => ({ ...current, ...patch }))} />
+	      </div>}
+          {caps.scheduled_power ? <ScheduleOrchestrator enabled={form.schedule_enabled} mode={form.schedule_mode} startTime={form.start_time} stopTime={form.stop_time} startCron={form.start_cron} stopCron={form.stop_cron} timezone={timezone} onChange={(patch) => setForm((current) => ({ ...current, ...patch }))} /> : <div className="provider-note"><Info size={15} /><span>{meta.name} 不支持定时开关机（开关机会更换动态公网 IP），已隐藏。</span></div>}
           <div className="field">
             <label>参与日报推送</label>
             <Segmented
@@ -710,7 +940,7 @@ function InstanceSettingsModal({
   )
 }
 
-function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { initial: Config; initialTab?: string; onClose: () => void; onSaved: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
+function SettingsPanel({ initial, initialTab, providers, onClose, onSaved, onExtensionsChanged, notify }: { initial: Config; initialTab?: string; providers: ProviderMeta[]; onClose: () => void; onSaved: (config: Config) => void; onExtensionsChanged?: () => Promise<void> | void; notify: (message: string, tone?: Toast['tone']) => void }) {
   const [tab, setTab] = useState<'general' | 'accounts' | 'notify' | 'keys' | 'backup' | 'extensions' | 'ddns' | 'terminal' | 'logs' | 'about'>((initialTab as 'general' | undefined) || 'general')
   const [config, setConfig] = useState<Config>(() => structuredClone(initial))
   const [busy, setBusy] = useState(false)
@@ -740,10 +970,19 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
     try {
       await api('/api/v1/config', { method: 'PUT', body: JSON.stringify(config) })
       if (config.enable_billing && !initial.enable_billing) {
-        const refreshes = config.accounts.filter((account) => account.id > 0).map((account) => api(`/api/v1/accounts/${account.id}/refresh`, { method: 'POST', body: '{}' }))
-        const results = await Promise.allSettled(refreshes)
-        if (results.some((result) => result.status === 'fulfilled')) notify('配置已保存，账单同步已开始', 'success')
-        else notify('配置已保存，账单将在下次同步时更新', 'info')
+        const refreshTargets = config.accounts.filter((account) => {
+          if (account.id <= 0) return false
+          if (isProviderDisabled(providers, account.provider)) return false
+          return capabilitiesOf(providers, account.provider).balance_query
+        })
+        if (refreshTargets.length === 0) {
+          notify('配置已安全保存', 'success')
+        } else {
+          const refreshes = refreshTargets.map((account) => api(`/api/v1/accounts/${account.id}/refresh`, { method: 'POST', body: '{}' }))
+          const results = await Promise.allSettled(refreshes)
+          if (results.some((result) => result.status === 'fulfilled')) notify('配置已保存，账单同步已开始', 'success')
+          else notify('配置已保存，账单将在下次同步时更新', 'info')
+        }
       } else {
         notify('配置已安全保存', 'success')
       }
@@ -770,8 +1009,8 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
         <header><div><p className="eyebrow">SYSTEM PREFERENCES</p><h2>控制台设置</h2></div><IconButton label="关闭" onClick={onClose}><X /></IconButton></header>
         <nav className="settings-tabs">{tabs.map(([value, icon, label]) => <button key={value} className={tab === value ? 'active' : ''} onClick={() => setTab(value)}>{icon}{label}</button>)}</nav>
         <div className="settings-content" key={tab} data-motion-tab>
-          {tab === 'general' && <GeneralSettings config={config} onChange={setConfig} />}
-          {tab === 'accounts' && <AccountSettings config={config} onChange={setConfig} />}
+          {tab === 'general' && <GeneralSettings config={config} providers={providers} onChange={setConfig} />}
+          {tab === 'accounts' && <AccountSettings config={config} providers={providers} onChange={setConfig} />}
           {tab === 'notify' && <NotificationSettings config={config} onChange={setConfig} notify={notify} />}
           {tab === 'keys' && <APIKeySettings notify={notify} />}
           {tab === 'backup' && <BackupSettings config={config} onChange={setConfig} notify={notify} />}
@@ -779,6 +1018,7 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
             <ExtensionsSettings
               notify={notify}
               onStatusChange={syncEnabledExtensions}
+              onToggled={() => onExtensionsChanged?.()}
               onOpenExtension={(id) => { if (id === 'ddns') setTab('ddns'); if (id === 'terminal') setTab('terminal') }}
             />
           )}
@@ -797,35 +1037,187 @@ function SettingsPanel({ initial, initialTab, onClose, onSaved, notify }: { init
   )
 }
 
-function GeneralSettings({ config, onChange }: { config: Config; onChange: (config: Config) => void }) {
+function GeneralSettings({ config, providers, onChange }: { config: Config; providers: ProviderMeta[]; onChange: (config: Config) => void }) {
   const presetIntervals = refreshIntervals.map((option) => option.value)
   const intervalValue = presetIntervals.includes(String(config.api_interval)) ? String(config.api_interval) : 'custom'
+  // 全局开关按已配置账号的能力矩阵决定是否展示：
+  // 只要有一个账号支持就展示（应用内会按账号级能力再过滤）。
+  const anyKeepAlive = anyAccountSupports(providers, config.accounts, (caps) => caps.spot_keep_alive)
+  const anyScheduled = anyAccountSupports(providers, config.accounts, (caps) => caps.scheduled_power)
+  const anyBalance = anyAccountSupports(providers, config.accounts, (caps) => caps.balance_query)
+  const anyShutdownMode = config.accounts.some((account) => providerMetaOf(providers, account.provider).shutdown_mode_enabled)
+  const hasAccounts = config.accounts.length > 0
   const updateInterval = (value: string) => {
     onChange({ ...config, api_interval: value === 'custom' ? minCustomAPIInterval : Number(value) })
   }
   return <div className="settings-section"><SectionTitle icon={<Gauge />} title="监控策略" subtitle="AUTOMATION POLICY" />
     <div className="form-grid settings-form">
-      <Field label="告警阈值"><input type="number" min={1} max={100} value={config.traffic_threshold} onChange={(event) => onChange({ ...config, traffic_threshold: Number(event.target.value) })} /><span className="suffix">%</span></Field>
+      <Field label="告警阈值"><ThresholdSlider min={1} max={100} value={config.traffic_threshold} onChange={(value) => onChange({ ...config, traffic_threshold: value })} /></Field>
       <SelectField label="API 刷新间隔" value={intervalValue} options={[...refreshIntervals, { value: 'custom', label: '自定义' }]} onChange={updateInterval} />
       {intervalValue === 'custom' && <Field label="自定义间隔"><input type="number" min={minCustomAPIInterval} max={86400} step={1} value={config.api_interval} onChange={(event) => onChange({ ...config, api_interval: Math.max(minCustomAPIInterval, Math.min(86400, Number(event.target.value) || minCustomAPIInterval)) })} /><span className="suffix">秒</span></Field>}
       <Field label="系统时区"><input value={config.timezone} onChange={(event) => onChange({ ...config, timezone: event.target.value })} /></Field>
       <div className="field"><label>阈值动作</label><Segmented value={config.threshold_action} options={[['stop_and_notify', '停机并通知'], ['notify_only', '仅通知']]} onChange={(value) => onChange({ ...config, threshold_action: value as Config['threshold_action'] })} /></div>
-      <div className="field field--wide"><label>停机模式</label><Segmented value={config.shutdown_mode} options={[['KeepCharging', '普通停机'], ['StopCharging', '节省停机']]} onChange={(value) => onChange({ ...config, shutdown_mode: value as Config['shutdown_mode'] })} /></div>
+      {(!hasAccounts || anyShutdownMode) && <div className="field field--wide"><label>停机模式</label><Segmented value={config.shutdown_mode} options={[['KeepCharging', '普通停机'], ['StopCharging', '节省停机']]} onChange={(value) => onChange({ ...config, shutdown_mode: value as Config['shutdown_mode'] })} /></div>}
     </div>
     <div className="toggle-list">
-      <ToggleRow title="抢占式实例保活" icon={<Activity />} checked={config.keep_alive} onChange={(checked) => onChange({ ...config, keep_alive: checked })} />
-      <ToggleRow title="定时任务通知" icon={<Bell />} checked={config.enable_schedule_notification} onChange={(checked) => onChange({ ...config, enable_schedule_notification: checked })} />
+      {(!hasAccounts || anyKeepAlive) && <ToggleRow title="抢占式实例保活" icon={<Activity />} checked={config.keep_alive} onChange={(checked) => onChange({ ...config, keep_alive: checked })} />}
+      {(!hasAccounts || anyScheduled) && <ToggleRow title="定时任务通知" icon={<Bell />} checked={config.enable_schedule_notification} onChange={(checked) => onChange({ ...config, enable_schedule_notification: checked })} />}
       <ToggleRow title="每日消费与流量日报" icon={<FileText />} checked={config.enable_daily_report} onChange={(checked) => onChange({ ...config, enable_daily_report: checked })} />
-      <ToggleRow title="账单与余额" icon={<CircleDollarSign />} checked={config.enable_billing} onChange={(checked) => onChange({ ...config, enable_billing: checked })} />
+      {(!hasAccounts || anyBalance) && <ToggleRow title="账单与余额" icon={<CircleDollarSign />} checked={config.enable_billing} onChange={(checked) => onChange({ ...config, enable_billing: checked })} />}
     </div>
   </div>
 }
 
-function AccountSettings({ config, onChange }: { config: Config; onChange: (config: Config) => void }) {
-  const update = (index: number, account: Account) => { const accounts = [...config.accounts]; accounts[index] = account; onChange({ ...config, accounts }) }
-  const remove = (index: number) => onChange({ ...config, accounts: config.accounts.filter((_, current) => current !== index) })
+function AccountSettings({ config, providers, onChange }: { config: Config; providers: ProviderMeta[]; onChange: (config: Config) => void }) {
+  const prefersReducedMotion = usePrefersReducedMotion()
+  const listRef = useRef<HTMLDivElement>(null)
+  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+  const handleRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
+  const nextNewIdRef = useRef(1)
+  const [localKeys, setLocalKeys] = useState<string[]>(() =>
+    config.accounts.map((acc) => (acc.id > 0 ? `id:${acc.id}` : `new:${nextNewIdRef.current++}`)),
+  )
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {}
+    config.accounts.forEach((acc, i) => {
+      if (acc.id <= 0) initial[localKeys[i]] = true
+    })
+    return initial
+  })
+  const [dragState, setDragState] = useState<{ fromIndex: number; insertSlot: number; offsetY: number; dropTop: number | null } | null>(null)
+  const [announcement, setAnnouncement] = useState('')
+  const pendingFlipRef = useRef<Map<string, number> | null>(null)
+  const pendingScrollKeyRef = useRef<string | null>(null)
+  const pendingFocusKeyRef = useRef<string | null>(null)
+  const dragRef = useRef<{
+    pointerId: number
+    fromIndex: number
+    insertSlot: number
+    startY: number
+    lastClientY: number
+    startScrollTop: number
+    midpoints: number[]
+    scrollEl: HTMLElement | null
+    handleEl: HTMLButtonElement
+    rafId: number | null
+    lastFrameTime: number
+    dropTop: number | null
+    cleanup: () => void
+  } | null>(null)
+
+  const itemKeys = localKeys.length === config.accounts.length
+    ? localKeys
+    : config.accounts.map((acc, i) => (acc.id > 0 ? `id:${acc.id}` : localKeys[i] || `new-fallback:${i}`))
+
+  const accountsRef = useRef(config.accounts)
+  const itemKeysRef = useRef(itemKeys)
+  const onChangeRef = useRef(onChange)
+  const configRef = useRef(config)
+  accountsRef.current = config.accounts
+  itemKeysRef.current = itemKeys
+  onChangeRef.current = onChange
+  configRef.current = config
+
+  const recordCardTops = useCallback((keys: string[]) => {
+    const map = new Map<string, number>()
+    keys.forEach((key) => {
+      const el = cardRefs.current.get(key)
+      if (!el) return
+      el.getAnimations().forEach((anim) => anim.finish())
+      map.set(key, el.getBoundingClientRect().top)
+    })
+    return map
+  }, [])
+
+  const applyReorder = useCallback((fromIndex: number, toIndex: number, options?: { focusKey?: string; preserveVisualTop?: Map<string, number> }) => {
+    const currentAccounts = accountsRef.current
+    const currentKeys = itemKeysRef.current
+    if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0 || fromIndex >= currentAccounts.length || toIndex >= currentAccounts.length) return
+    pendingFlipRef.current = options?.preserveVisualTop ?? (!prefersReducedMotion ? recordCardTops(currentKeys) : null)
+    const nextAccounts = [...currentAccounts]
+    const nextKeys = [...currentKeys]
+    const [movedAccount] = nextAccounts.splice(fromIndex, 1)
+    const [movedKey] = nextKeys.splice(fromIndex, 1)
+    nextAccounts.splice(toIndex, 0, movedAccount)
+    nextKeys.splice(toIndex, 0, movedKey)
+    if (options?.focusKey) pendingFocusKeyRef.current = options.focusKey
+    setLocalKeys(nextKeys)
+    onChangeRef.current({ ...configRef.current, accounts: nextAccounts })
+    const name = movedAccount.remark || `实例 ${toIndex + 1}`
+    setAnnouncement(`已将「${name}」移动到第 ${toIndex + 1} 位`)
+  }, [prefersReducedMotion, recordCardTops])
+
+  useLayoutEffect(() => {
+    const prevTops = pendingFlipRef.current
+    if (prevTops) {
+      pendingFlipRef.current = null
+      if (!prefersReducedMotion) {
+        itemKeys.forEach((key) => {
+          const prevTop = prevTops.get(key)
+          const el = cardRefs.current.get(key)
+          if (prevTop === undefined || !el) return
+          const nextTop = el.getBoundingClientRect().top
+          const dy = prevTop - nextTop
+          if (Math.abs(dy) < 1) return
+          el.animate(
+            [
+              { translate: `0px ${dy}px` },
+              { translate: '0px 0px' },
+            ],
+            { duration: 240, easing: 'cubic-bezier(.22, 1, .36, 1)' },
+          )
+        })
+      }
+    }
+    if (pendingFocusKeyRef.current) {
+      const key = pendingFocusKeyRef.current
+      pendingFocusKeyRef.current = null
+      const handle = handleRefs.current.get(key)
+      if (handle) {
+        cardRefs.current.get(key)?.scrollIntoView({ block: 'nearest' })
+        handle.focus({ preventScroll: true })
+      }
+    }
+    if (pendingScrollKeyRef.current) {
+      const key = pendingScrollKeyRef.current
+      pendingScrollKeyRef.current = null
+      const el = cardRefs.current.get(key)
+      if (el) window.requestAnimationFrame(() => el.scrollIntoView({ block: 'nearest', behavior: prefersReducedMotion ? 'auto' : 'smooth' }))
+    }
+  }, [itemKeys, prefersReducedMotion])
+
+  useEffect(() => () => {
+    dragRef.current?.cleanup()
+  }, [])
+
+  const update = (index: number, account: Account) => {
+    const accounts = [...config.accounts]
+    accounts[index] = account
+    onChange({ ...config, accounts })
+  }
+  const add = () => {
+    const newKey = `new:${nextNewIdRef.current++}`
+    pendingScrollKeyRef.current = newKey
+    setLocalKeys([...itemKeys, newKey])
+    setExpandedKeys((prev) => ({ ...prev, [newKey]: true }))
+    onChange({ ...config, accounts: [...config.accounts, emptyAccount()] })
+  }
+  const remove = (index: number) => {
+    const removedKey = itemKeys[index]
+    setLocalKeys(itemKeys.filter((_, current) => current !== index))
+    if (removedKey) {
+      setExpandedKeys((prev) => {
+        if (!(removedKey in prev)) return prev
+        const next = { ...prev }
+        delete next[removedKey]
+        return next
+      })
+    }
+    onChange({ ...config, accounts: config.accounts.filter((_, current) => current !== index) })
+  }
   const clone = (index: number) => {
     const source = config.accounts[index]
+    if (isProviderDisabled(providers, source.provider)) return
     const copy: Account = {
       ...source,
       id: 0,
@@ -835,52 +1227,443 @@ function AccountSettings({ config, onChange }: { config: Config; onChange: (conf
       access_key_secret: source.access_key_secret || '',
       daily_report_time: source.daily_report_time || '00:00',
     }
-    const accounts = [...config.accounts]
-    accounts.splice(index + 1, 0, copy)
-    onChange({ ...config, accounts })
+    const newKey = `new:${nextNewIdRef.current++}`
+    const nextAccounts = [...config.accounts]
+    nextAccounts.splice(index + 1, 0, copy)
+    const nextKeys = [...itemKeys]
+    nextKeys.splice(index + 1, 0, newKey)
+    pendingScrollKeyRef.current = newKey
+    setLocalKeys(nextKeys)
+    setExpandedKeys((prev) => ({ ...prev, [newKey]: true }))
+    onChange({ ...config, accounts: nextAccounts })
   }
-  return <div className="settings-section"><div className="section-title-row"><SectionTitle icon={<Server />} title="云端实例" subtitle="ALIYUN ACCOUNTS" /><button className="button button--secondary button--small" onClick={() => onChange({ ...config, accounts: [...config.accounts, emptyAccount()] })}><Plus />添加实例</button></div>
-	    <div className="account-settings-list">{config.accounts.length === 0 && <div className="subtle-empty"><Database />尚未配置实例</div>}{config.accounts.map((account, index) => <div className="account-editor" key={account.id || `new-${index}`}><div className="account-editor__head"><span>{account.remark || `实例 ${index + 1}`}</span><div className="account-editor__actions"><IconButton label="复制" onClick={() => clone(index)}><Copy /></IconButton><IconButton label="删除" tone="danger" onClick={() => remove(index)}><Trash2 /></IconButton></div></div><AccountFields account={account} timezone={config.timezone} onChange={(next) => update(index, next)} /></div>)}</div>
+  const toggleExpanded = (key: string) => {
+    setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }))
+  }
+
+  const computeDropSlot = (clientY: number, d: NonNullable<typeof dragRef.current>) => {
+    const scrollTop = d.scrollEl?.scrollTop ?? 0
+    const y = clientY + scrollTop
+    let slot = d.midpoints.length
+    for (let i = 0; i < d.midpoints.length; i += 1) {
+      if (y < d.midpoints[i]) {
+        slot = i
+        break
+      }
+    }
+    const isNoOp = slot === d.fromIndex || slot === d.fromIndex + 1
+    let dropTop: number | null = null
+    if (!isNoOp) {
+      const keys = itemKeysRef.current
+      const prevEl = slot > 0 ? cardRefs.current.get(keys[slot - 1]) : undefined
+      const nextEl = slot < keys.length ? cardRefs.current.get(keys[slot]) : undefined
+      if (prevEl && nextEl) {
+        dropTop = (prevEl.offsetTop + prevEl.offsetHeight + nextEl.offsetTop) / 2
+      } else if (nextEl) {
+        dropTop = Math.max(0, nextEl.offsetTop - 7)
+      } else if (prevEl) {
+        dropTop = prevEl.offsetTop + prevEl.offsetHeight + 7
+      }
+    }
+    return { slot, dropTop }
+  }
+
+  const startDrag = (event: React.PointerEvent<HTMLButtonElement>, fromIndex: number) => {
+    if (event.button !== 0 || dragRef.current || config.accounts.length < 2) return
+    const listEl = listRef.current
+    if (!listEl) return
+    event.preventDefault()
+    event.stopPropagation()
+
+    const handleEl = event.currentTarget
+    const pointerId = event.pointerId
+    const scrollEl = listEl.closest('.settings-content') as HTMLElement | null
+    const startScrollTop = scrollEl?.scrollTop ?? 0
+    const midpoints = itemKeys.map((key) => {
+      const el = cardRefs.current.get(key)
+      if (!el) return Infinity
+      const rect = el.getBoundingClientRect()
+      return rect.top + startScrollTop + rect.height / 2
+    })
+
+    const updateFromPointer = (clientY: number) => {
+      const d = dragRef.current
+      if (!d) return
+      d.lastClientY = clientY
+      const scrollDelta = (d.scrollEl?.scrollTop ?? 0) - d.startScrollTop
+      const offsetY = clientY - d.startY + scrollDelta
+      const { slot, dropTop } = computeDropSlot(clientY, d)
+      d.insertSlot = slot
+      d.dropTop = dropTop
+      setDragState({ fromIndex: d.fromIndex, insertSlot: slot, offsetY, dropTop })
+    }
+
+    const stopAutoScroll = () => {
+      const d = dragRef.current
+      if (d?.rafId != null) {
+        window.cancelAnimationFrame(d.rafId)
+        d.rafId = null
+      }
+    }
+
+    const finishDrag = (commit: boolean) => {
+      const d = dragRef.current
+      if (!d) return
+      let visualTops: Map<string, number> | undefined
+      if (!prefersReducedMotion) {
+        visualTops = new Map<string, number>()
+        itemKeysRef.current.forEach((key) => {
+          const el = cardRefs.current.get(key)
+          if (el) visualTops!.set(key, el.getBoundingClientRect().top)
+        })
+      }
+      const { fromIndex: startIdx, insertSlot, pointerId: activePointerId, handleEl: activeHandle } = d
+      d.cleanup()
+      dragRef.current = null
+      try {
+        if (activeHandle.hasPointerCapture(activePointerId)) {
+          activeHandle.releasePointerCapture(activePointerId)
+        }
+      } catch { /* ignore synthetic events */ }
+      setDragState(null)
+
+      if (!commit) {
+        const name = accountsRef.current[startIdx]?.remark || `实例 ${startIdx + 1}`
+        setAnnouncement(`已取消拖动「${name}」`)
+        if (visualTops) {
+          const draggedKey = itemKeysRef.current[startIdx]
+          const el = draggedKey ? cardRefs.current.get(draggedKey) : undefined
+          const prevTop = draggedKey ? visualTops.get(draggedKey) : undefined
+          if (el && prevTop !== undefined) {
+            const nextTop = el.getBoundingClientRect().top
+            const dy = prevTop - nextTop
+            if (Math.abs(dy) >= 1) {
+              el.animate(
+                [{ translate: `0px ${dy}px` }, { translate: '0px 0px' }],
+                { duration: 220, easing: 'cubic-bezier(.22, 1, .36, 1)' },
+              )
+            }
+          }
+        }
+        return
+      }
+
+      const isNoOp = insertSlot === startIdx || insertSlot === startIdx + 1
+      if (!isNoOp) {
+        const toIndex = insertSlot > startIdx ? insertSlot - 1 : insertSlot
+        applyReorder(startIdx, toIndex, { preserveVisualTop: visualTops })
+      }
+    }
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      if (!dragRef.current || moveEvent.pointerId !== pointerId) return
+      moveEvent.preventDefault()
+      updateFromPointer(moveEvent.clientY)
+    }
+    const onPointerUp = (upEvent: PointerEvent) => {
+      if (!dragRef.current || upEvent.pointerId !== pointerId) return
+      finishDrag(true)
+    }
+    const onPointerCancel = (cancelEvent: PointerEvent) => {
+      if (!dragRef.current || cancelEvent.pointerId !== pointerId) return
+      finishDrag(false)
+    }
+    const onKeyDown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key === 'Escape') {
+        keyEvent.preventDefault()
+        finishDrag(false)
+      }
+    }
+    const onWindowBlur = () => finishDrag(false)
+
+    const cleanup = () => {
+      stopAutoScroll()
+      document.body.classList.remove('is-dragging-account')
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerCancel)
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('blur', onWindowBlur)
+    }
+
+    dragRef.current = {
+      pointerId,
+      fromIndex,
+      insertSlot: fromIndex,
+      startY: event.clientY,
+      lastClientY: event.clientY,
+      startScrollTop,
+      midpoints,
+      scrollEl,
+      handleEl,
+      rafId: null,
+      lastFrameTime: performance.now(),
+      dropTop: null,
+      cleanup,
+    }
+
+    try {
+      handleEl.setPointerCapture(pointerId)
+    } catch { /* ignore synthetic events */ }
+    document.body.classList.add('is-dragging-account')
+    window.addEventListener('pointermove', onPointerMove, { passive: false })
+    window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerCancel)
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('blur', onWindowBlur)
+    setDragState({ fromIndex, insertSlot: fromIndex, offsetY: 0, dropTop: null })
+
+    const tick = (now: number) => {
+      const d = dragRef.current
+      if (!d) return
+      const dt = Math.min(48, Math.max(0, now - d.lastFrameTime)) / 1000
+      d.lastFrameTime = now
+      if (d.scrollEl) {
+        const rect = d.scrollEl.getBoundingClientRect()
+        const zone = Math.min(64, rect.height / 3)
+        let speed = 0
+        if (d.lastClientY < rect.top + zone) {
+          const depth = Math.min(1.5, (rect.top + zone - d.lastClientY) / zone)
+          speed = -420 * depth
+        } else if (d.lastClientY > rect.bottom - zone) {
+          const depth = Math.min(1.5, (d.lastClientY - (rect.bottom - zone)) / zone)
+          speed = 420 * depth
+        }
+        if (speed !== 0) {
+          const prevScroll = d.scrollEl.scrollTop
+          d.scrollEl.scrollTop = prevScroll + speed * dt
+          if (d.scrollEl.scrollTop !== prevScroll) {
+            updateFromPointer(d.lastClientY)
+          }
+        }
+      }
+      d.rafId = window.requestAnimationFrame(tick)
+    }
+    dragRef.current.rafId = window.requestAnimationFrame(tick)
+  }
+
+  const handleReorderKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number, key: string) => {
+    if (!event.altKey) return
+    if (event.key === 'ArrowUp' && index > 0) {
+      event.preventDefault()
+      applyReorder(index, index - 1, { focusKey: key })
+    } else if (event.key === 'ArrowDown' && index < config.accounts.length - 1) {
+      event.preventDefault()
+      applyReorder(index, index + 1, { focusKey: key })
+    }
+  }
+
+  const dropStyle = dragState && dragState.dropTop !== null
+    ? ({ '--drop-top': `${dragState.dropTop}px` } as CSSProperties)
+    : undefined
+
+  return <div className="settings-section"><div className="section-title-row"><SectionTitle icon={<Server />} title="云端实例" subtitle="CLOUD INSTANCES" /><button className="button button--secondary button--small" onClick={add}><Plus />添加实例</button></div>
+    <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
+    <div
+      ref={listRef}
+      className={`account-settings-list${dragState ? ' is-dragging' : ''}`}
+      data-drop={dragState && dragState.dropTop !== null ? 'active' : undefined}
+      style={dropStyle}
+    >
+      {config.accounts.length === 0 && <div className="subtle-empty"><Database />尚未配置实例</div>}
+      {config.accounts.map((account, index) => {
+        const key = itemKeys[index]
+        const disabled = isProviderDisabled(providers, account.provider)
+        const meta = providerMetaOf(providers, account.provider)
+        const regionLabel = meta.regions.find((item) => item.value === account.region_id)?.label || account.region_id || '未选地域'
+        const hasCredential = Boolean(account.access_key_id.trim() || account.secret_configured)
+        const expanded = Boolean(expandedKeys[key])
+        const isDragging = dragState?.fromIndex === index
+        const displayName = account.remark || `实例 ${index + 1}`
+        const cardStyle = isDragging ? ({ transform: `translateY(${dragState.offsetY}px)` } as CSSProperties) : undefined
+        const bodyId = `account-editor-body-${key.replace(/[^a-zA-Z0-9_-]/g, '-')}`
+
+        return (
+          <div
+            key={key}
+            ref={(el) => {
+              if (el) cardRefs.current.set(key, el)
+              else cardRefs.current.delete(key)
+            }}
+            data-account-key={key}
+            className={`account-editor${expanded ? ' is-expanded' : ''}${isDragging ? ' is-dragging' : ''}`}
+            style={cardStyle}
+          >
+            <div className="account-editor__head">
+              <button
+                type="button"
+                ref={(el) => {
+                  if (el) handleRefs.current.set(key, el)
+                  else handleRefs.current.delete(key)
+                }}
+                className="account-editor__handle"
+                aria-label={`拖动排序 ${displayName}`}
+                title="拖动排序（Alt+↑/↓ 调整顺序）"
+                disabled={config.accounts.length < 2}
+                onPointerDown={(event) => startDrag(event, index)}
+                onKeyDown={(event) => handleReorderKeyDown(event, index, key)}
+              >
+                <GripVertical size={16} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="account-editor__toggle"
+                aria-expanded={expanded}
+                aria-controls={bodyId}
+                onClick={() => toggleExpanded(key)}
+              >
+                <div className="account-editor__summary">
+                  <span className="account-editor__name">{displayName}</span>
+                  <div className="account-editor__meta">
+                    <span className="account-editor__chip">{meta.name}</span>
+                    <span className="account-editor__chip">{regionLabel}</span>
+                    {disabled ? (
+                      <span className="account-editor__chip account-editor__chip--warn">扩展已停用</span>
+                    ) : hasCredential ? (
+                      <span className="account-editor__chip account-editor__chip--ok"><i aria-hidden="true" />已配置</span>
+                    ) : (
+                      <span className="account-editor__chip">待配置</span>
+                    )}
+                    {!disabled && account.schedule_enabled && (
+                      <span className="account-editor__chip">定时</span>
+                    )}
+                  </div>
+                </div>
+                <ChevronDown className="account-editor__chevron" size={16} aria-hidden="true" />
+              </button>
+              <div className="account-editor__actions">
+                <IconButton label="复制" title={disabled ? `${meta.name} 扩展已停用，已禁用复制` : '复制'} disabled={disabled} onClick={() => clone(index)}><Copy /></IconButton>
+                <IconButton label="删除" tone="danger" onClick={() => remove(index)}><Trash2 /></IconButton>
+              </div>
+            </div>
+            <div
+              id={bodyId}
+              className={`account-editor__body${expanded ? ' is-open' : ''}`}
+              aria-hidden={!expanded}
+              {...(!expanded ? ({ inert: '' } as Record<string, string>) : {})}
+            >
+              <div className="account-editor__body-inner">
+                <AccountFields account={account} providers={providers} timezone={config.timezone} onChange={(next) => update(index, next)} />
+              </div>
+            </div>
+          </div>
+        )
+      })}
+    </div>
   </div>
 }
 
-function AccountFields({ account, timezone = 'Asia/Shanghai', onChange, compact = false }: { account: Account; timezone?: string; onChange: (account: Account) => void; compact?: boolean }) {
-  return <div className={`form-grid account-fields ${compact ? 'compact' : ''}`}>
-    <Field label="AccessKey ID"><input autoComplete="off" value={account.access_key_id} onChange={(event) => onChange({ ...account, access_key_id: event.target.value })} placeholder="LTAI5t…" /></Field>
-    <Field label={`AccessKey Secret${account.secret_configured ? ' · 已配置' : ''}`}><input type="password" autoComplete="new-password" value={account.access_key_secret || ''} onChange={(event) => onChange({ ...account, access_key_secret: event.target.value })} placeholder={account.secret_configured ? '留空保持不变' : '输入 Secret'} /></Field>
-    <Field label="实例 ID"><input value={account.instance_id} onChange={(event) => onChange({ ...account, instance_id: event.target.value })} placeholder="i-bp…" /></Field>
-    <SelectField label="地域" value={account.region_id} options={regions} searchable searchPlaceholder="搜索地域名称或代码" onChange={(value) => onChange({ ...account, region_id: value })} />
-    <Field label="流量额度"><input type="number" min={1} value={account.max_traffic} onChange={(event) => onChange({ ...account, max_traffic: Number(event.target.value) })} /><span className="suffix">GB</span></Field>
-    <SelectField label="站点类型" value={account.site_type} options={[{ value: 'china', label: '中国站', meta: 'CNY' }, { value: 'international', label: '国际站', meta: 'USD' }]} onChange={(value) => onChange({ ...account, site_type: value as Account['site_type'] })} />
+function AccountFields({ account, timezone = 'Asia/Shanghai', onChange, compact = false, providers }: { account: Account; timezone?: string; onChange: (account: Account) => void; compact?: boolean; providers: ProviderMeta[] }) {
+  const wantedProvider = (account.provider || '').trim() || 'aliyun_cdt'
+  const isLightsail = wantedProvider === LIGHTSAIL_PROVIDER_ID
+  const matchedProvider = providers.find((item) => item.id === wantedProvider)
+  const providerDisabled = isProviderDisabled(providers, account.provider)
+  const showProviderSelect = isLightsailEnabled(providers) || (!compact && isLightsail)
+  const meta = providerMetaOf(providers, account.provider)
+  const caps = meta.capabilities
+  const fields = meta.credentials
+  const regionOpts = regionOptions(meta)
+  const disabledProviderName = matchedProvider ? matchedProvider.name : (isLightsail ? 'AWS 光帆' : wantedProvider)
+  const providerSelectOptions = providerDisabled
+    ? [{ value: wantedProvider, label: `${disabledProviderName}（扩展已停用）`, meta: wantedProvider }]
+    : providerOptions(providers)
+  const credentialField = (key: string): ReactElement => {
+    const spec = fields.find((item) => item.key === key)
+    const label = spec?.label || key
+    const placeholder = spec?.placeholder || ''
+    if (spec?.secret) {
+      return <Field key={key} label={`${label}${account.secret_configured ? ' · 已配置' : ''}`}><input type="password" autoComplete="new-password" value={account.access_key_secret || ''} onChange={(event) => onChange({ ...account, access_key_secret: event.target.value })} placeholder={account.secret_configured ? '留空保持不变' : placeholder || '输入 Secret'} /></Field>
+    }
+    return <Field key={key} label={label}><input autoComplete="off" value={account.access_key_id} onChange={(event) => onChange({ ...account, access_key_id: event.target.value })} placeholder={placeholder} /></Field>
+  }
+  const credentialKeys = fields.map((item) => item.key)
+  return <div className={`form-grid account-fields ${compact ? 'compact' : ''}`} data-provider={providerDisabled ? wantedProvider : meta.id}>
+    {showProviderSelect && <SelectField label="云厂商" value={providerDisabled ? wantedProvider : meta.id} options={providerSelectOptions} disabled={providerDisabled} onChange={(value) => {
+      if (value === meta.id) return
+      const next = providerMetaOf(providers, value)
+      // 切厂商时重置与旧厂商绑定的字段与已存凭据状态，避免跨厂商沿用 Secret 或带入无效地域 / 实例名。
+      onChange({
+        ...account,
+        provider: value,
+        access_key_secret: '',
+        secret_configured: false,
+        region_id: next.regions[0]?.value || '',
+        instance_id: '',
+        max_traffic: next.quota_mode === 'auto' ? 0 : (account.max_traffic > 0 ? account.max_traffic : 200),
+        schedule_enabled: next.capabilities.scheduled_power ? account.schedule_enabled : false,
+        keep_alive: next.capabilities.spot_keep_alive ? account.keep_alive : null,
+        shutdown_mode: next.shutdown_mode_enabled ? account.shutdown_mode : '',
+        site_type: next.site_type_enabled ? account.site_type : 'international',
+      })
+    }} />}
+    {credentialKeys.includes('access_key_id') && credentialField('access_key_id')}
+    {credentialKeys.includes('access_key_secret') && credentialField('access_key_secret')}    <Field label={meta.instance_label}><input value={account.instance_id} onChange={(event) => onChange({ ...account, instance_id: event.target.value })} placeholder={meta.instance_placeholder} /></Field>
+    <SelectField label="地域" value={account.region_id} options={regionOpts} searchable searchPlaceholder="搜索地域名称或代码" onChange={(value) => onChange({ ...account, region_id: value })} />
+    {meta.quota_mode === 'auto' ? (
+      <Field label={account.max_traffic > 0 ? '流量额度（手动覆盖）' : '流量额度（自动识别）'}>
+        {/* 0 表示「留空」：受控 number 输入框无法渲染空串，
+            直接展示 0 会让人以为额度真的为 0 而不是自动识别。 */}
+        <input
+          type="number"
+          min={0}
+          value={account.max_traffic > 0 ? account.max_traffic : ''}
+          onChange={(event) => onChange({ ...account, max_traffic: Number(event.target.value) || 0 })}
+          placeholder={caps.quota_scope === 'instance' ? '自动识别套餐额度' : ''}
+        />
+        <span className="suffix">{caps.quota_unit}</span>
+      </Field>
+    ) : (
+      <Field label="流量额度"><input type="number" min={1} value={account.max_traffic} onChange={(event) => onChange({ ...account, max_traffic: Number(event.target.value) })} /><span className="suffix">{caps.quota_unit}</span></Field>
+    )}
+    {meta.site_type_enabled && <SelectField label="站点类型" value={account.site_type} options={[{ value: 'china', label: '中国站', meta: 'CNY' }, { value: 'international', label: '国际站', meta: 'USD' }]} onChange={(value) => onChange({ ...account, site_type: value as Account['site_type'] })} />}
     <Field label="备注"><input value={account.remark} onChange={(event) => onChange({ ...account, remark: event.target.value })} placeholder="香港主节点" /></Field>
-	    {compact ? <>
-	      <ToggleRow title="每日定时开关机" icon={<Clock3 />} checked={account.schedule_enabled} onChange={(checked) => onChange({ ...account, schedule_enabled: checked })} />
-	      {account.schedule_enabled && <><TimePicker label="开机时间" value={account.start_time} onChange={(value) => onChange({ ...account, start_time: value })} /><TimePicker label="关机时间" value={account.stop_time} onChange={(value) => onChange({ ...account, stop_time: value })} /></>}
-	    </> : <div className="account-fields__full"><ScheduleOrchestrator enabled={account.schedule_enabled} mode={account.schedule_mode || ((account.start_cron || account.stop_cron) ? 'advanced' : 'simple')} startTime={account.start_time} stopTime={account.stop_time} startCron={account.start_cron || ''} stopCron={account.stop_cron || ''} timezone={timezone} onChange={(patch) => onChange({ ...account, ...patch })} />
-        <div className="field">
-          <label>参与日报推送</label>
-          <Segmented
-            value={account.daily_report == null ? 'default' : account.daily_report ? 'enabled' : 'disabled'}
-            options={[
-              ['default', '跟随全局'],
-              ['enabled', '单独开启'],
-              ['disabled', '单独关闭'],
-            ]}
-            onChange={(val) => onChange({
-              ...account,
-              daily_report: val === 'default' ? null : val === 'enabled',
-            })}
-          />
-          {account.schedule_enabled && account.schedule_mode !== 'advanced' && <ScheduleReportNote stopTime={account.stop_time} />}
-        </div>
-	        {(!account.schedule_enabled || account.schedule_mode === 'advanced') && (
-          <div>
-            <TimePicker label="日报推送时间" value={account.daily_report_time || '00:00'} onChange={(value) => onChange({ ...account, daily_report_time: value })} />
-            <DailyReportNote time={account.daily_report_time} />
-          </div>
-        )}
+    {!caps.scheduled_power && <div className="field field--wide provider-note"><Info size={15} /><span>{meta.name} 不支持定时开关机（开关机会更换动态公网 IP），已自动隐藏该选项。</span></div>}
+    {!caps.spot_keep_alive && <div className="field field--wide provider-note"><Info size={15} /><span>{meta.name} 不支持抢占式保活，已自动隐藏该选项。</span></div>}
+    {caps.scheduled_power && (compact ? <>
+      <ToggleRow title="每日定时开关机" icon={<Clock3 />} checked={account.schedule_enabled} onChange={(checked) => onChange({ ...account, schedule_enabled: checked })} />
+      {account.schedule_enabled && <><TimePicker label="开机时间" value={account.start_time} onChange={(value) => onChange({ ...account, start_time: value })} /><TimePicker label="关机时间" value={account.stop_time} onChange={(value) => onChange({ ...account, stop_time: value })} /></>}
+    </> : <div className="account-fields__full"><ScheduleOrchestrator enabled={account.schedule_enabled} mode={account.schedule_mode || ((account.start_cron || account.stop_cron) ? 'advanced' : 'simple')} startTime={account.start_time} stopTime={account.stop_time} startCron={account.start_cron || ''} stopCron={account.stop_cron || ''} timezone={timezone} onChange={(patch) => onChange({ ...account, ...patch })} />
+      <div className="field">
+        <label>参与日报推送</label>
+        <Segmented
+          value={account.daily_report == null ? 'default' : account.daily_report ? 'enabled' : 'disabled'}
+          options={[
+            ['default', '跟随全局'],
+            ['enabled', '单独开启'],
+            ['disabled', '单独关闭'],
+          ]}
+          onChange={(val) => onChange({
+            ...account,
+            daily_report: val === 'default' ? null : val === 'enabled',
+          })}
+        />
+        {account.schedule_enabled && account.schedule_mode !== 'advanced' && <ScheduleReportNote stopTime={account.stop_time} />}
       </div>
-	    }
+      {(!account.schedule_enabled || account.schedule_mode === 'advanced') && (
+        <div>
+          <TimePicker label="日报推送时间" value={account.daily_report_time || '00:00'} onChange={(value) => onChange({ ...account, daily_report_time: value })} />
+          <DailyReportNote time={account.daily_report_time} />
+        </div>
+      )}
+    </div>)}
+    {!caps.scheduled_power && !compact && <div className="account-fields__full"><div className="field">
+      <label>参与日报推送</label>
+      <Segmented
+        value={account.daily_report == null ? 'default' : account.daily_report ? 'enabled' : 'disabled'}
+        options={[
+          ['default', '跟随全局'],
+          ['enabled', '单独开启'],
+          ['disabled', '单独关闭'],
+        ]}
+        onChange={(val) => onChange({
+          ...account,
+          daily_report: val === 'default' ? null : val === 'enabled',
+        })}
+      />
+    </div>
+    <TimePicker label="日报推送时间" value={account.daily_report_time || '00:00'} onChange={(value) => onChange({ ...account, daily_report_time: value })} />
+    <DailyReportNote time={account.daily_report_time} />
+    </div>}
   </div>
 }
 
@@ -1060,16 +1843,140 @@ function DailyReportNote({ time }: { time?: string }) {
   return <p className="report-time-note"><Info size={15} aria-hidden="true" /><span>每日 <strong>{time || '00:00'}</strong> 推送前 24 小时的流量与账单；同一时间的普通日报合并发送。</span></p>
 }
 
+const gotifyPriorityOptions: SelectOption[] = [
+  { value: '', label: '使用应用默认' },
+  { value: '0', label: '0', meta: '无通知' },
+  { value: '1', label: '1' },
+  { value: '2', label: '2' },
+  { value: '3', label: '3' },
+  { value: '4', label: '4', meta: '响铃' },
+  { value: '5', label: '5', meta: '响铃' },
+  { value: '6', label: '6', meta: '响铃' },
+  { value: '7', label: '7', meta: '响铃' },
+  { value: '8', label: '8', meta: '响铃+振动' },
+  { value: '9', label: '9', meta: '响铃+振动' },
+  { value: '10', label: '10', meta: '响铃+振动' },
+]
+
+const barkLevelOptions: SelectOption[] = [
+  { value: '', label: '默认' },
+  { value: 'active', label: '主动', meta: 'active' },
+  { value: 'timeSensitive', label: '时效性', meta: 'timeSensitive' },
+  { value: 'passive', label: '被动', meta: 'passive' },
+]
+
+function notificationChannelIcon(id: NotificationChannelId) {
+  if (id === 'email') return <Mail size={18} aria-hidden="true" />
+  if (id === 'telegram') return <Zap size={18} aria-hidden="true" />
+  if (id === 'gotify') return <Radio size={18} aria-hidden="true" />
+  if (id === 'bark') return <BellRing size={18} aria-hidden="true" />
+  if (id === 'wxpusher') return <MessageSquare size={18} aria-hidden="true" />
+  if (id === 'dingtalk') return <Bot size={18} aria-hidden="true" />
+  if (id === 'wecom') return <Building2 size={18} aria-hidden="true" />
+  return <Webhook size={18} aria-hidden="true" />
+}
+
 function NotificationSettings({ config, onChange, notify }: { config: Config; onChange: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void }) {
-  const [channel, setChannel] = useState<'email' | 'telegram' | 'webhook'>('email')
-  const [testing, setTesting] = useState(false)
+  const [channel, setChannel] = useState<NotificationChannelId>('email')
+  const [mobileView, setMobileView] = useState<'list' | 'detail'>('list')
+  const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 640px)').matches)
+  const [testingByChannel, setTestingByChannel] = useState<Partial<Record<NotificationChannelId, boolean>>>({})
   const [testingDaily, setTestingDaily] = useState(false)
+  const webhookBodyRef = useRef<HTMLTextAreaElement>(null)
+  const detailHeadingRef = useRef<HTMLHeadingElement>(null)
+  const channelButtonRefs = useRef<Partial<Record<NotificationChannelId, HTMLButtonElement | null>>>({})
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 640px)')
+    const sync = () => setIsMobile(mq.matches)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [])
+
+  const n = normalizeNotifications(config.notifications)
+  const visibleGroups = getVisibleNotificationGroups()
+  const summary = getNotificationSummary(n)
+  const activeMeta = getNotificationChannelMeta(channel)
+  const activeStatus = getNotificationChannelStatus(activeMeta, n)
+  const legacyMigration = detectLegacyWebhookMigration(n)
+  const legacyMeta = legacyMigration ? getNotificationChannelMeta(legacyMigration) : null
+  const showMigrationBanner = Boolean(legacyMigration && (channel === 'webhook' || channel === legacyMigration))
+  const dailyDisabled = testingDaily || summary.readyCount === 0
+  const dailySubtext = summary.readyCount > 0
+    ? `将发往：${summary.readyChannels.map((item) => item.label).join('、')}`
+    : '请先启用至少一个配置完整的通道'
+
+  const updateChannel = <K extends NotificationChannelId>(id: K, patch: Partial<Config['notifications'][K]>) => {
+    onChange({
+      ...config,
+      notifications: {
+        ...n,
+        [id]: { ...n[id], ...patch },
+      },
+    })
+  }
+  const updateWebhook = (patch: Partial<typeof n.webhook>) => updateChannel('webhook', patch)
+  const updateGotify = (patch: Partial<typeof n.gotify>) => updateChannel('gotify', patch)
+  const updateBark = (patch: Partial<typeof n.bark>) => updateChannel('bark', patch)
+  const updateWxPusher = (patch: Partial<typeof n.wxpusher>) => updateChannel('wxpusher', patch)
+  const updateDingTalk = (patch: Partial<typeof n.dingtalk>) => updateChannel('dingtalk', patch)
+  const updateWeCom = (patch: Partial<typeof n.wecom>) => updateChannel('wecom', patch)
+
+  const selectChannel = (id: NotificationChannelId) => {
+    setChannel(id)
+    if (isMobile) {
+      setMobileView('detail')
+      window.requestAnimationFrame(() => detailHeadingRef.current?.focus())
+    }
+  }
+  const prefillLegacyMigration = (target: LegacyMigrationChannelId) => {
+    const targetMeta = getNotificationChannelMeta(target)
+    const parsed = parseLegacyWebhookForChannel(target, n.webhook)
+    if (parsed.ok) {
+      if (parsed.channel === 'bark') updateBark(parsed.patch)
+      else if (parsed.channel === 'dingtalk') updateDingTalk(parsed.patch)
+      else if (parsed.channel === 'wxpusher') updateWxPusher({ ...parsed.patch, mode: 'app' })
+      else updateWeCom(parsed.patch)
+    } else if (target === 'wxpusher') {
+      updateWxPusher({ mode: 'app' })
+    }
+    selectChannel(target)
+    if (!parsed.ok) {
+      notify(
+        target === 'wxpusher'
+          ? '未能自动解析旧版 WxPusher Webhook 配置，已切换到应用推送模式，请手动填写'
+          : `未能自动解析旧版 ${targetMeta.label} Webhook 配置，请手动填写`,
+        'info',
+      )
+      return
+    }
+    if (parsed.channel === 'wxpusher') {
+      const missingAppToken = !parsed.patch.app_token && !n.wxpusher.app_token_configured
+      const missingUIDs = !parsed.patch.uids
+      if (missingAppToken || missingUIDs) {
+        const missingLabel = [missingAppToken && 'App Token', missingUIDs && 'UID 列表'].filter(Boolean).join('、')
+        notify(`已切换到 WxPusher 应用推送模式并预填可解析字段；${missingLabel}未能自动提取，请手动填写`, 'info')
+        return
+      }
+    }
+    if (parsed.channel === 'dingtalk' && n.webhook.secret_configured && !parsed.patch.secret) {
+      notify('已预填钉钉 Access Token；原加签密钥已加密保存无法读取，请手动补填后核对并测试', 'info')
+      return
+    }
+    notify(`已预填 ${targetMeta.label} 字段（未保存、未关闭旧 Webhook），请核对参数并测试后再保存`, 'info')
+  }
+  const backToList = () => {
+    setMobileView('list')
+    window.requestAnimationFrame(() => channelButtonRefs.current[channel]?.focus())
+  }
+
   const testDailyReport = async () => {
     setTestingDaily(true)
     try {
       await api('/api/v1/notifications/daily-report', {
         method: 'POST',
-        body: JSON.stringify({ notifications: config.notifications }),
+        body: JSON.stringify({ notifications: n }),
       })
       notify('日报测试已发送至已启用的通知渠道', 'success')
     } catch (error) {
@@ -1078,73 +1985,492 @@ function NotificationSettings({ config, onChange, notify }: { config: Config; on
       setTestingDaily(false)
     }
   }
-  const [template, setTemplate] = useState('')
-  const [modal, setModal] = useState<{ provider: string; name: string } | null>(null)
-  const [form, setForm] = useState({ key: '', appToken: '', uid: '', token: '', secret: '' })
-  const test = async () => {
-    setTesting(true)
+
+  const testChannel = async (target: NotificationChannelId) => {
+    const meta = getNotificationChannelMeta(target)
+    setTestingByChannel((current) => ({ ...current, [target]: true }))
     try {
       // Send the unsaved form; do not enqueue preview credentials into a persistent job.
-      await api(`/api/v1/notifications/test/${channel}`, {
+      await api(`/api/v1/notifications/test/${target}`, {
         method: 'POST',
-        body: JSON.stringify({ notifications: { [channel]: config.notifications[channel] } }),
+        body: JSON.stringify({ notifications: { [target]: n[target] } }),
       })
-      notify('测试通知已送达', 'success')
+      notify(meta.testAcceptedHint, 'success')
+    } catch (error) {
+      notify(error instanceof Error ? `${meta.label} 测试失败：${error.message}` : `${meta.label} 测试失败`, 'error')
+    } finally {
+      setTestingByChannel((current) => ({ ...current, [target]: false }))
     }
-    catch (error) { notify(error instanceof Error ? error.message : '测试失败', 'error') }
-    finally { setTesting(false) }
   }
-  const n = config.notifications
-  const updateWebhook = (patch: Partial<typeof n.webhook>) => onChange({ ...config, notifications: { ...n, webhook: { ...n.webhook, ...patch } } })
-  const openTemplate = (provider: string) => {
-    if (!provider) return
-    const names: Record<string, string> = { bark: 'Bark', wxpusher: 'WxPusher', dingtalk: '钉钉群机器人', wecom: '微信群机器人' }
-    setForm({ key: '', appToken: '', uid: '', token: '', secret: '' })
-    setModal({ provider, name: names[provider] })
-    setTemplate('')
-  }
-  const applyTemplate = () => {
-    if (!modal) return
-    const { provider } = modal
-    if ((provider === 'bark' || provider === 'wecom') && !form.key) return notify('请填写 Key', 'error')
-    if (provider === 'wxpusher' && (!form.appToken || !form.uid)) return notify('请填写 AppToken 和 UID', 'error')
-    if (provider === 'dingtalk' && !form.token) return notify('请填写机器人 Access Token', 'error')
-    const common = { enabled: true, provider, secret: form.secret || '' }
-    if (provider === 'bark') updateWebhook({ ...common, method: 'GET', request_type: 'JSON', headers: '', url: `https://api.day.app/${encodeURIComponent(form.key)}/#TITLE#/#MSG#`, body: '' })
-    if (provider === 'wxpusher') updateWebhook({ ...common, method: 'POST', request_type: 'JSON', headers: '', url: 'https://wxpusher.zjiecode.com/api/send/message', body: JSON.stringify({ appToken: form.appToken, content: '#MSG#', summary: '#TITLE#', contentType: 1, uids: [form.uid] }, null, 2) })
-    if (provider === 'dingtalk') updateWebhook({ ...common, method: 'POST', request_type: 'JSON', headers: '', url: `https://oapi.dingtalk.com/robot/send?access_token=${encodeURIComponent(form.token)}`, body: JSON.stringify({ msgtype: 'text', text: { content: '#MSG#' } }, null, 2) })
-    if (provider === 'wecom') updateWebhook({ ...common, method: 'POST', request_type: 'JSON', headers: '', url: `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=${encodeURIComponent(form.key)}`, body: JSON.stringify({ msgtype: 'text', text: { content: '#MSG#' } }, null, 2) })
-    setChannel('webhook'); setModal(null); notify(`${modal.name} 模板已生成，请检查后保存`, 'success')
-  }
-  return <div className="settings-section"><SectionTitle icon={<Bell />} title="通知通道" subtitle="DELIVERY CHANNELS" />
-    <div className="channel-tabs"><button className={channel === 'email' ? 'active' : ''} onClick={() => setChannel('email')}><Mail />Email</button><button className={channel === 'telegram' ? 'active' : ''} onClick={() => setChannel('telegram')}><Zap />Telegram</button><button className={channel === 'webhook' ? 'active' : ''} onClick={() => setChannel('webhook')}><Webhook />Webhook</button></div>
-    {channel === 'webhook' && <><WebhookVariablePicker body={n.webhook.body} onBodyChange={(body) => updateWebhook({ body })} /><div className="webhook-template-bar"><div><b>快速生成 Webhook</b><small>选择渠道后填写关键配置</small></div><ElegantSelect id="webhook-template" value={template} options={[{ value: '', label: '手工配置' }, { value: 'bark', label: 'Bark' }, { value: 'wxpusher', label: 'WxPusher' }, { value: 'dingtalk', label: '钉钉群机器人' }, { value: 'wecom', label: '微信群机器人' }]} onChange={openTemplate} searchable={false} searchPlaceholder="" /></div></>}
-    {channel === 'email' && <div className="form-grid settings-form"><ToggleRow title="启用 Email" icon={<Mail />} checked={n.email.enabled} onChange={(enabled) => onChange({ ...config, notifications: { ...n, email: { ...n.email, enabled } } })} /><Field label="接收邮箱"><input type="email" value={n.email.to} onChange={(event) => onChange({ ...config, notifications: { ...n, email: { ...n.email, to: event.target.value } } })} /></Field><Field label="SMTP Host"><input value={n.email.host} onChange={(event) => onChange({ ...config, notifications: { ...n, email: { ...n.email, host: event.target.value } } })} /></Field><Field label="端口"><input type="number" value={n.email.port} onChange={(event) => onChange({ ...config, notifications: { ...n, email: { ...n.email, port: Number(event.target.value) } } })} /></Field><SelectField label="安全模式" value={n.email.security} options={[{ value: 'ssl', label: 'SSL' }, { value: 'tls', label: 'STARTTLS' }, { value: 'none', label: '无' }]} onChange={(value) => onChange({ ...config, notifications: { ...n, email: { ...n.email, security: value } } })} /><Field label="用户名"><input value={n.email.username} onChange={(event) => onChange({ ...config, notifications: { ...n, email: { ...n.email, username: event.target.value } } })} /></Field><Field label={`密码${n.email.password_configured ? ' · 已配置' : ''}`}><input type="password" value={n.email.password || ''} placeholder={n.email.password_configured ? '留空保持不变' : ''} onChange={(event) => onChange({ ...config, notifications: { ...n, email: { ...n.email, password: event.target.value } } })} /></Field></div>}
-    {channel === 'telegram' && <div className="form-grid settings-form"><ToggleRow title="启用 Telegram" icon={<Zap />} checked={n.telegram.enabled} onChange={(enabled) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, enabled } } })} /><Field label={`Bot Token${n.telegram.token_configured ? ' · 已配置' : ''}`}><input type="password" value={n.telegram.token || ''} placeholder={n.telegram.token_configured ? '留空保持不变' : ''} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, token: event.target.value } } })} /></Field><Field label="Chat ID"><input value={n.telegram.chat_id} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, chat_id: event.target.value } } })} /></Field><SelectField label="代理类型" value={n.telegram.proxy_type} options={[{ value: 'none', label: '直连' }, { value: 'custom', label: '自定义反代' }, { value: 'socks5', label: 'SOCKS5' }]} onChange={(value) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, proxy_type: value } } })} />{n.telegram.proxy_type === 'custom' && <Field label="反代 URL"><input value={n.telegram.proxy_url} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, proxy_url: event.target.value } } })} /></Field>}{n.telegram.proxy_type === 'socks5' && <><Field label="代理 IP"><input value={n.telegram.proxy_ip} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, proxy_ip: event.target.value } } })} /></Field><Field label="代理端口"><input value={n.telegram.proxy_port} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, proxy_port: event.target.value } } })} /></Field><Field label="代理账号"><input value={n.telegram.proxy_user} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, proxy_user: event.target.value } } })} /></Field><Field label={`代理密码${n.telegram.proxy_password_configured ? ' · 已配置' : ''}`}><input type="password" value={n.telegram.proxy_pass || ''} onChange={(event) => onChange({ ...config, notifications: { ...n, telegram: { ...n.telegram, proxy_pass: event.target.value } } })} /></Field></>}</div>}
-    {channel === 'webhook' && <div className="form-grid settings-form"><ToggleRow title="启用 Webhook" icon={<Webhook />} checked={n.webhook.enabled} onChange={(enabled) => updateWebhook({ enabled })} /><Field label="Webhook URL"><input value={n.webhook.url} onChange={(event) => updateWebhook({ url: event.target.value })} /></Field>{n.webhook.provider === 'dingtalk' && <Field label={`钉钉加签密钥${n.webhook.secret_configured ? ' · 已配置' : ''}`}><input type="password" value={n.webhook.secret || ''} placeholder={n.webhook.secret_configured ? '留空保持不变' : '可选'} onChange={(event) => updateWebhook({ secret: event.target.value })} /></Field>}<SelectField label="请求方式" value={n.webhook.method} options={[{ value: 'GET', label: 'GET' }, { value: 'POST', label: 'POST' }]} onChange={(value) => updateWebhook({ method: value })} /><SelectField label="请求类型" value={n.webhook.request_type} options={[{ value: 'JSON', label: 'JSON' }, { value: 'FORM', label: 'FORM' }]} onChange={(value) => updateWebhook({ request_type: value })} /><Field label="自定义 Headers"><textarea value={n.webhook.headers || ''} onChange={(event) => updateWebhook({ headers: event.target.value })} placeholder='{"Authorization":"Bearer …"}' /></Field><Field label="Body 模板"><textarea value={n.webhook.body} onChange={(event) => updateWebhook({ body: event.target.value })} placeholder='{"title":"#TITLE#","message":"#MSG#"}' /></Field></div>}
-    <div className="notification-action-row">
-      <button className="button button--secondary" disabled={testing} onClick={() => void test()}>{testing ? <LoaderCircle className="spin" /> : <Bell />}发送测试</button>
-      <button className="button button--secondary" disabled={testingDaily} onClick={() => void testDailyReport()}>{testingDaily ? <LoaderCircle className="spin" /> : <FileText />}发送日报测试</button>
+
+  const activeTesting = Boolean(testingByChannel[activeMeta.id])
+  const wxPusherMode = n.wxpusher.mode === 'app' ? 'app' : 'spt'
+  const gotifyPriorityValue = n.gotify.priority === undefined || n.gotify.priority === null ? '' : String(n.gotify.priority)
+  const dailyButton = (
+    <button type="button" className="button button--secondary button--small" disabled={dailyDisabled} onClick={() => void testDailyReport()}>
+      {testingDaily ? <LoaderCircle className="spin" aria-hidden="true" /> : <FileText aria-hidden="true" />}
+      <span>发送日报测试</span>
+    </button>
+  )
+
+  return (
+    <div className="settings-section notify-section" data-mobile-view={mobileView}>
+      <header className="notify-header">
+        <div className="notify-header__main">
+          <SectionTitle icon={<Bell />} title="通知通道" subtitle="DELIVERY CHANNELS" />
+          <p className="notify-summary" aria-live="polite">
+            {summary.readyCount === 0 && summary.incompleteCount === 0 ? (
+              <span className="notify-summary__item notify-summary__item--muted"><i className="notify-dot" aria-hidden="true" />0 就绪 · 尚未启用通道</span>
+            ) : (
+              <>
+                <span className="notify-summary__item notify-summary__item--ready"><i className="notify-dot notify-dot--ready" aria-hidden="true" />{summary.readyCount} 就绪</span>
+                {summary.incompleteCount > 0 && (
+                  <>
+                    <span className="notify-summary__sep" aria-hidden="true">·</span>
+                    <span className="notify-summary__item notify-summary__item--incomplete"><i className="notify-dot notify-dot--incomplete" aria-hidden="true" />{summary.incompleteCount} 缺配置</span>
+                  </>
+                )}
+              </>
+            )}
+          </p>
+        </div>
+        <div className="notify-header__daily">
+          {dailyButton}
+          <p className="notify-header__daily-note">{dailySubtext}</p>
+        </div>
+      </header>
+
+      <div className="notify-layout" data-mobile-view={mobileView}>
+        <nav className="notify-sidebar" aria-label="通知通道列表">
+          {visibleGroups.map(({ group, channels }) => (
+            <div className="notify-group" key={group.id}>
+              {group.dividerBefore && <div className="notify-group__divider" role="separator" />}
+              {group.label && <p className="notify-group__label">{group.label}</p>}
+              {channels.map((meta) => {
+                const status = getNotificationChannelStatus(meta, n)
+                const active = meta.id === channel
+                return (
+                  <button
+                    type="button"
+                    key={meta.id}
+                    ref={(element) => { channelButtonRefs.current[meta.id] = element }}
+                    className={`notify-channel-item ${active ? 'is-active' : ''}`}
+                    aria-current={active && !isMobile ? 'true' : undefined}
+                    onClick={() => selectChannel(meta.id)}
+                  >
+                    <i className={`notify-dot notify-dot--${status.tone}`} aria-hidden="true" />
+                    <span className="notify-channel-item__main">
+                      <strong>{meta.label}</strong>
+                      <span className={`notify-channel-item__status notify-channel-item__status--${status.tone}`}>{status.label}</span>
+                    </span>
+                    <ChevronRight size={15} className="notify-channel-item__arrow" aria-hidden="true" />
+                  </button>
+                )
+              })}
+            </div>
+          ))}
+          <div className="notify-mobile-daily">
+            {dailyButton}
+            <p>{dailySubtext}</p>
+          </div>
+        </nav>
+
+        <section className="notify-detail" aria-label={`${activeMeta.label} 配置`}>
+          <header className="notify-detail__head">
+            <button type="button" className="notify-back-btn" onClick={backToList}>
+              <ArrowLeft size={16} aria-hidden="true" />
+              <span>全部通道</span>
+            </button>
+            <div className="notify-detail__identity">
+              <span className="notify-detail__icon">{notificationChannelIcon(activeMeta.id)}</span>
+              <div className="notify-detail__title">
+                <div className="notify-detail__name-row">
+                  <h3 ref={detailHeadingRef} tabIndex={-1}>{activeMeta.label}</h3>
+                  <span className={`notify-status-badge notify-status-badge--${activeStatus.tone}`}>
+                    <i className={`notify-dot notify-dot--${activeStatus.tone}`} aria-hidden="true" />
+                    {activeStatus.label}
+                  </span>
+                </div>
+                <p>{activeMeta.description}</p>
+              </div>
+            </div>
+            <label className="schedule-enabled notify-detail__toggle">
+              <span>启用</span>
+              <input
+                type="checkbox"
+                checked={activeStatus.isEnabled}
+                aria-label={`启用 ${activeMeta.label}`}
+                onChange={(event) => updateChannel(activeMeta.id, { enabled: event.target.checked })}
+              />
+              <i><em /></i>
+            </label>
+          </header>
+
+          <div className="notify-detail__body" key={channel} data-motion-tab>
+            {showMigrationBanner && legacyMigration && legacyMeta && (
+              <div className="notify-migration-banner" role="note">
+                <div className="notify-migration-banner__main">
+                  <AlertTriangle size={16} aria-hidden="true" />
+                  <div className="notify-migration-banner__copy">
+                    <p className="notify-migration-banner__text">
+                      检测到旧版 {legacyMeta.label} Webhook，凭据以明文存放在 URL/Body 中。建议迁移到独立渠道，获得加密保存与受理校验。
+                    </p>
+                    <p className="notify-migration-banner__steps">
+                      后续步骤：核对参数 → 发送测试确认收件 → 保存更改 → 手动关闭并清空旧 Webhook，并请轮换曾明文存放的令牌。
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="button button--secondary button--small notify-migration-banner__action"
+                  onClick={() => prefillLegacyMigration(legacyMigration)}
+                >
+                  <span>预填到 {legacyMeta.label}</span>
+                  {channel === 'webhook' && <ArrowRight size={14} aria-hidden="true" />}
+                </button>
+              </div>
+            )}
+
+            {channel === 'email' && (
+              <div className="form-grid settings-form">
+                <Field label="接收邮箱"><input type="email" autoComplete="email" value={n.email.to} onChange={(event) => updateChannel('email', { to: event.target.value })} /></Field>
+                <Field label="SMTP Host"><input autoComplete="off" spellCheck={false} value={n.email.host} onChange={(event) => updateChannel('email', { host: event.target.value })} /></Field>
+                <Field label="端口"><input type="number" value={n.email.port} onChange={(event) => updateChannel('email', { port: Number(event.target.value) })} /></Field>
+                <SelectField label="安全模式" value={n.email.security} options={[{ value: 'ssl', label: 'SSL' }, { value: 'tls', label: 'STARTTLS' }, { value: 'none', label: '无' }]} onChange={(value) => updateChannel('email', { security: value })} />
+                <Field label="用户名"><input autoComplete="username" spellCheck={false} value={n.email.username} onChange={(event) => updateChannel('email', { username: event.target.value })} /></Field>
+                <Field label={`密码${n.email.password_configured ? ' · 已配置' : ''}`}><input type="password" autoComplete="new-password" value={n.email.password || ''} placeholder={n.email.password_configured ? '留空保持不变' : ''} onChange={(event) => updateChannel('email', { password: event.target.value })} /></Field>
+              </div>
+            )}
+
+            {channel === 'telegram' && (
+              <div className="form-grid settings-form">
+                <Field label={`Bot Token${n.telegram.token_configured ? ' · 已配置' : ''}`}><input type="password" autoComplete="new-password" value={n.telegram.token || ''} placeholder={n.telegram.token_configured ? '留空保持不变' : ''} onChange={(event) => updateChannel('telegram', { token: event.target.value })} /></Field>
+                <Field label="Chat ID"><input autoComplete="off" spellCheck={false} value={n.telegram.chat_id} onChange={(event) => updateChannel('telegram', { chat_id: event.target.value })} /></Field>
+                <SelectField label="代理类型" value={n.telegram.proxy_type} options={[{ value: 'none', label: '直连' }, { value: 'custom', label: '自定义反代' }, { value: 'socks5', label: 'SOCKS5' }]} onChange={(value) => updateChannel('telegram', { proxy_type: value })} />
+                {n.telegram.proxy_type === 'custom' && (
+                  <Field label="反代 URL"><input type="url" autoComplete="off" spellCheck={false} value={n.telegram.proxy_url} onChange={(event) => updateChannel('telegram', { proxy_url: event.target.value })} /></Field>
+                )}
+                {n.telegram.proxy_type === 'socks5' && (
+                  <>
+                    <Field label="代理 IP"><input autoComplete="off" spellCheck={false} value={n.telegram.proxy_ip} onChange={(event) => updateChannel('telegram', { proxy_ip: event.target.value })} /></Field>
+                    <Field label="代理端口"><input autoComplete="off" inputMode="numeric" value={n.telegram.proxy_port} onChange={(event) => updateChannel('telegram', { proxy_port: event.target.value })} /></Field>
+                    <Field label="代理账号"><input autoComplete="off" spellCheck={false} value={n.telegram.proxy_user} onChange={(event) => updateChannel('telegram', { proxy_user: event.target.value })} /></Field>
+                    <Field label={`代理密码${n.telegram.proxy_password_configured ? ' · 已配置' : ''}`}><input type="password" autoComplete="new-password" value={n.telegram.proxy_pass || ''} placeholder={n.telegram.proxy_password_configured ? '留空保持不变' : '可选'} onChange={(event) => updateChannel('telegram', { proxy_pass: event.target.value })} /></Field>
+                  </>
+                )}
+              </div>
+            )}
+
+            {channel === 'gotify' && (
+              <>
+                <div className="form-grid settings-form">
+                  <Field
+                    label="服务器地址"
+                    className="field--wide"
+                    note="支持自建与内网 http 地址，例如 http://192.168.1.10:8080"
+                  >
+                    <input
+                      type="url"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={n.gotify.server_url}
+                      placeholder="https://gotify.example.com"
+                      onChange={(event) => updateGotify({ server_url: event.target.value })}
+                    />
+                  </Field>
+                  <Field label={`应用令牌${n.gotify.token_configured ? ' · 已配置' : ''}`}>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={n.gotify.token || ''}
+                      placeholder={n.gotify.token_configured ? '留空保持不变' : '输入 Gotify 应用令牌'}
+                      onChange={(event) => updateGotify({ token: event.target.value })}
+                    />
+                  </Field>
+                  <SelectField
+                    label="优先级"
+                    value={gotifyPriorityValue}
+                    options={gotifyPriorityOptions}
+                    onChange={(value) => updateGotify({ priority: value === '' ? undefined : Number(value) })}
+                  />
+                </div>
+                <p className="report-time-note">
+                  <Info size={15} aria-hidden="true" />
+                  <span>应用令牌通过 <strong>X-Gotify-Key</strong> 请求头发送，不会进入 URL 或日志；优先级 0 无通知、4–7 响铃、8–10 响铃+振动，留空使用应用默认。</span>
+                </p>
+              </>
+            )}
+
+            {channel === 'bark' && (
+              <>
+                <div className="form-grid settings-form">
+                  <Field
+                    label="服务器地址"
+                    className="field--wide"
+                    note="留空使用官方服务，自托管可填内网 http 地址，例如 http://192.168.1.10:8080"
+                  >
+                    <input
+                      type="url"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={n.bark.server_url}
+                      placeholder="https://api.day.app"
+                      onChange={(event) => updateBark({ server_url: event.target.value })}
+                    />
+                  </Field>
+                  <Field label={`Device Key${n.bark.device_key_configured ? ' · 已配置' : ''}`} className="field--wide">
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={n.bark.device_key || ''}
+                      placeholder={n.bark.device_key_configured ? '留空保持不变' : '输入 Bark Device Key'}
+                      onChange={(event) => updateBark({ device_key: event.target.value })}
+                    />
+                  </Field>
+                  <Field label="分组">
+                    <input
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={n.bark.group}
+                      placeholder="CDT Monitor"
+                      onChange={(event) => updateBark({ group: event.target.value })}
+                    />
+                  </Field>
+                  <Field label="提示音">
+                    <input
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={n.bark.sound}
+                      placeholder="可选，例如 alarm"
+                      onChange={(event) => updateBark({ sound: event.target.value })}
+                    />
+                  </Field>
+                  <SelectField
+                    label="通知级别"
+                    value={n.bark.level}
+                    options={barkLevelOptions}
+                    onChange={(value) => updateBark({ level: value })}
+                  />
+                </div>
+                <p className="report-time-note">
+                  <Info size={15} aria-hidden="true" />
+                  <span>正文超长时将自动截断以适配推送限制；通知级别选择「默认」时不传 level 参数；测试显示已受理后请在客户端核对收件。</span>
+                </p>
+              </>
+            )}
+
+            {channel === 'wxpusher' && (
+              <>
+                <div className="notify-mode-switch">
+                  <Segmented
+                    value={wxPusherMode}
+                    options={[['spt', '个人推送 SPT'], ['app', '应用推送 AppToken']]}
+                    onChange={(value) => updateWxPusher({ mode: value === 'app' ? 'app' : 'spt' })}
+                  />
+                </div>
+                {wxPusherMode === 'spt' ? (
+                  <div className="form-grid settings-form">
+                    <Field label={`个人推送令牌 SPT${n.wxpusher.spt_configured ? ' · 已配置' : ''}`} className="field--wide">
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={n.wxpusher.spt || ''}
+                        placeholder={n.wxpusher.spt_configured ? '留空保持不变' : '在 WxPusher 客户端获取 SPT'}
+                        onChange={(event) => updateWxPusher({ spt: event.target.value })}
+                      />
+                    </Field>
+                  </div>
+                ) : (
+                  <div className="form-grid settings-form">
+                    <Field
+                      label={`App Token${n.wxpusher.app_token_configured ? ' · 已配置' : ''}`}
+                      className="field--wide"
+                      note="AT_ 开头，在 WxPusher 应用后台获取"
+                    >
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={n.wxpusher.app_token || ''}
+                        placeholder={n.wxpusher.app_token_configured ? '留空保持不变' : '输入 AT_ 开头的 App Token'}
+                        onChange={(event) => updateWxPusher({ app_token: event.target.value })}
+                      />
+                    </Field>
+                    <Field
+                      label="UID 列表"
+                      className="field--wide"
+                      note="每行一个 UID_ 开头，也支持逗号分隔"
+                    >
+                      <textarea
+                        rows={4}
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={n.wxpusher.uids || ''}
+                        placeholder={'UID_xxxxxxxx\nUID_yyyyyyyy'}
+                        onChange={(event) => updateWxPusher({ uids: event.target.value })}
+                      />
+                    </Field>
+                  </div>
+                )}
+                <p className="report-time-note">
+                  <Info size={15} aria-hidden="true" />
+                  <span>
+                    {wxPusherMode === 'app'
+                      ? '应用推送适合多收件人场景，个人推送免建应用；切换模式不会清空另一侧已填字段。测试显示已受理后请在客户端核对收件。'
+                      : '个人推送免建应用，适合单人极简接收；应用推送适合多收件人场景。切换模式不会清空另一侧已填字段，测试显示已受理后请在客户端核对收件。'}
+                  </span>
+                </p>
+              </>
+            )}
+
+            {channel === 'dingtalk' && (
+              <>
+                <div className="form-grid settings-form">
+                  <Field label={`Access Token${n.dingtalk.access_token_configured ? ' · 已配置' : ''}`} className="field--wide">
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={n.dingtalk.access_token || ''}
+                      placeholder={n.dingtalk.access_token_configured ? '留空保持不变' : '输入钉钉机器人 Access Token'}
+                      onChange={(event) => updateDingTalk({ access_token: event.target.value })}
+                    />
+                  </Field>
+                  <Field label={`加签密钥 Secret${n.dingtalk.secret_configured ? ' · 已配置' : ''}`} className="field--wide">
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={n.dingtalk.secret || ''}
+                      placeholder={n.dingtalk.secret_configured ? '留空保持不变' : '可选，例如 SEC…'}
+                      onChange={(event) => updateDingTalk({ secret: event.target.value })}
+                    />
+                  </Field>
+                </div>
+                <p className="report-time-note">
+                  <Info size={15} aria-hidden="true" />
+                  <span>未填加签密钥时，钉钉安全设置需选 IP 白名单或添加关键词 <strong>CDT</strong>；限频 20 条/分钟，测试显示已受理后请在群聊核对收件。</span>
+                </p>
+              </>
+            )}
+
+            {channel === 'wecom' && (
+              <>
+                <div className="form-grid settings-form">
+                  <Field label={`Webhook Key${n.wecom.key_configured ? ' · 已配置' : ''}`} className="field--wide">
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={n.wecom.key || ''}
+                      placeholder={n.wecom.key_configured ? '留空保持不变' : '输入企业微信群机器人 Key'}
+                      onChange={(event) => updateWeCom({ key: event.target.value })}
+                    />
+                  </Field>
+                </div>
+                <p className="report-time-note">
+                  <Info size={15} aria-hidden="true" />
+                  <span>文本上限 2048 字节，日报超长自动截断，完整内容看控制台/邮件；限频 20 条/分钟，测试显示已受理后请在群聊核对收件。</span>
+                </p>
+              </>
+            )}
+
+            {channel === 'webhook' && (
+              <div className="form-grid settings-form">
+                  <Field label="Webhook URL" className="field--wide">
+                    <input type="url" autoComplete="off" spellCheck={false} value={n.webhook.url} onChange={(event) => updateWebhook({ url: event.target.value })} />
+                  </Field>
+                  {n.webhook.provider === 'dingtalk' && (
+                    <Field label={`钉钉加签密钥${n.webhook.secret_configured ? ' · 已配置' : ''}`} className="field--wide">
+                      <input type="password" autoComplete="new-password" value={n.webhook.secret || ''} placeholder={n.webhook.secret_configured ? '留空保持不变' : '可选'} onChange={(event) => updateWebhook({ secret: event.target.value })} />
+                    </Field>
+                  )}
+                  <SelectField label="请求方式" value={n.webhook.method} options={[{ value: 'GET', label: 'GET' }, { value: 'POST', label: 'POST' }]} onChange={(value) => updateWebhook({ method: value })} />
+                  <SelectField label="请求类型" value={n.webhook.request_type} options={[{ value: 'JSON', label: 'JSON' }, { value: 'FORM', label: 'FORM' }]} onChange={(value) => updateWebhook({ request_type: value })} />
+                  <Field label="自定义 Headers" className="field--wide">
+                    <textarea value={n.webhook.headers || ''} onChange={(event) => updateWebhook({ headers: event.target.value })} placeholder='{"Authorization":"Bearer …"}' />
+                  </Field>
+                  <div className="webhook-body-group field--wide">
+                    <WebhookVariablePicker
+                      method={n.webhook.method}
+                      textareaRef={webhookBodyRef}
+                      body={n.webhook.body}
+                      onBodyChange={(body) => updateWebhook({ body })}
+                    />
+                    <Field label="Body 模板" className="field--wide">
+                      <textarea ref={webhookBodyRef} value={n.webhook.body} onChange={(event) => updateWebhook({ body: event.target.value })} placeholder='{"title":"#TITLE#","message":"#MSG#"}' />
+                    </Field>
+                  </div>
+              </div>
+            )}
+
+            {activeStatus.tone === 'incomplete' && (
+              <p className="notify-missing-note" role="status">
+                <AlertTriangle size={15} aria-hidden="true" />
+                <span>已启用，但仍需填写：<strong>{activeStatus.missing.join('、')}</strong></span>
+              </p>
+            )}
+          </div>
+
+          <footer className="notify-detail__footer">
+            <span className="notify-detail__hint">使用当前未保存配置</span>
+            <button type="button" className="button button--secondary button--small" disabled={activeTesting} onClick={() => void testChannel(activeMeta.id)}>
+              {activeTesting ? <LoaderCircle className="spin" aria-hidden="true" /> : <Send size={15} aria-hidden="true" />}
+              <span>测试 {activeMeta.label}</span>
+            </button>
+          </footer>
+        </section>
+      </div>
     </div>
-    <Presence show={Boolean(modal)}>
-      {modal && <WebhookTemplateModal name={modal.name} provider={modal.provider} form={form} onChange={setForm} onClose={() => setModal(null)} onApply={applyTemplate} />}
-    </Presence>
-  </div>
+  )
 }
 
-function WebhookVariablePicker({ body, onBodyChange }: { body: string; onBodyChange: (body: string) => void }) {
+function WebhookVariablePicker({ method, textareaRef, body, onBodyChange }: { method: string; textareaRef: RefObject<HTMLTextAreaElement>; body: string; onBodyChange: (body: string) => void }) {
+  if (method.toUpperCase() === 'GET') {
+    return (
+      <p className="webhook-variables--muted">
+        GET 请求不使用 Body；如需传参，可将 <code>#TITLE#</code>、<code>#MSG#</code> 等变量直接写入 URL 查询参数。
+      </p>
+    )
+  }
   const variables = [
     ['#TITLE#', '标题'], ['#MSG#', '消息'], ['#ACCOUNT#', '账号 ID'], ['#TRAFFIC#', '流量 GB'],
     ['#MAX_TRAFFIC#', '阈值 %'], ['#INSTANCE#', '实例 ID'], ['#STATUS#', '实例状态'], ['#TYPE#', '事件类型'],
     ['#CREATED_AT#', 'UTC 时间'],
   ]
-  const insert = (value: string) => onBodyChange(body + (body && !body.endsWith('\n') ? '\n' : '') + value)
-  return <div className="webhook-variables"><div className="webhook-variables__head"><span>可用变量</span><small>点击插入到 Body 末尾，也可直接写入 URL</small></div><div className="webhook-variables__list">{variables.map(([value, label]) => <button type="button" key={value} onClick={() => insert(value)} title={`插入 ${value}`}><code>{value}</code><span>{label}</span></button>)}</div></div>
-}
-
-function WebhookTemplateModal({ name, provider, form, onChange, onClose, onApply }: { name: string; provider: string; form: { key: string; appToken: string; uid: string; token: string; secret: string }; onChange: (value: typeof form) => void; onClose: () => void; onApply: () => void }) {
-  const field = (key: keyof typeof form, label: string, type = 'text', placeholder = '') => <Field label={label}><input type={type} value={form[key]} placeholder={placeholder} onChange={(event) => onChange({ ...form, [key]: event.target.value })} /></Field>
-  return <div className="modal-layer modal-layer--nested" role="dialog" aria-modal="true" aria-label={`${name} 模板配置`}><div className="modal-scrim" onClick={onClose} /><section className="glass-card webhook-template-modal"><header><div><p className="eyebrow">WEBHOOK TEMPLATE</p><h2>配置 {name}</h2></div><IconButton label="关闭" onClick={onClose}><X /></IconButton></header><p className="muted">填写渠道关键配置后，系统会自动生成 URL、Headers 和 Body。</p><div className="form-grid settings-form">{provider === 'bark' && field('key', 'Bark Key', 'text', '设备 Key')}{provider === 'wxpusher' && <>{field('appToken', 'AppToken', 'text', 'AT_…')}{field('uid', 'UID', 'text', 'UID_…')}</>}{provider === 'dingtalk' && <>{field('token', '机器人 Access Token', 'text', 'access_token')}{field('secret', '加签密钥（可选）', 'password', 'SEC…')}</>}{provider === 'wecom' && field('key', '微信群机器人 Key', 'text', 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx')}</div><footer className="settings-footer"><button className="button button--secondary" onClick={onClose}>取消</button><button className="button button--primary" onClick={onApply}><Check />生成 Webhook</button></footer></section></div>
+  const insert = (value: string) => {
+    const textarea = textareaRef.current
+    const hasRange = textarea && typeof textarea.selectionStart === 'number' && typeof textarea.selectionEnd === 'number'
+    const start = hasRange ? Math.max(0, Math.min(body.length, textarea.selectionStart)) : body.length
+    const end = hasRange ? Math.max(start, Math.min(body.length, textarea.selectionEnd)) : body.length
+    const next = body.slice(0, start) + value + body.slice(end)
+    onBodyChange(next)
+    const caret = start + value.length
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(caret, caret)
+    })
+  }
+  return (
+    <div className="webhook-variables">
+      <div className="webhook-variables__head">
+        <span>可用变量</span>
+        <small>点击插入到光标位置，也可直接写入 URL</small>
+      </div>
+      <div className="webhook-variables__list">
+        {variables.map(([value, label]) => (
+          <button
+            type="button"
+            key={value}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => insert(value)}
+            title={`插入 ${value}`}
+          >
+            <code>{value}</code>
+            <span>{label}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  )
 }
 
 function APIKeySettings({ notify }: { notify: (message: string, tone?: Toast['tone']) => void }) {
@@ -1285,7 +2611,172 @@ function AboutSettings({ notify }: { notify: (message: string, tone?: Toast['ton
       setChecking(false)
     }
   }
-  return <div className="settings-section about-section"><SectionTitle icon={<Info />} title="关于 CDT Monitor" subtitle="PROJECT INFORMATION" /><div className="about-version"><div><span>当前版本</span><b>{info?.version || '加载中...'}</b><small>{info?.commit && info.commit !== 'unknown' ? `${info.commit} · ${info.built_at}` : '构建信息未知'}</small></div><button className="button button--secondary button--small" onClick={() => void checkVersion()} disabled={checking}>{checking ? <LoaderCircle className="spin" /> : <RefreshCw />}检查更新</button></div>{info?.latest_version && <p className="inline-hint">GitHub 最新版本：{info.latest_version}{info.latest_version === info.version ? '，当前已是最新版本' : '，请查看发布页获取更新'}</p>}<div className="about-links"><a href="https://github.com/wang4386/CDT-Monitor" target="_blank" rel="noreferrer"><SiteFavicon domain="github.com" label="GitHub" /><span><b>GitHub 仓库</b><small>源代码、Issue 与 Release</small></span><ExternalLink /></a><a href="https://qninq.cn" target="_blank" rel="noreferrer"><SiteFavicon domain="qninq.cn" label="qninq.cn" /><span><b>作者博客</b><small>qninq.cn</small></span><ExternalLink /></a><a href="https://www.nodeseek.com/" target="_blank" rel="noreferrer"><SiteFavicon domain="nodeseek.com" label="NodeSeek" /><span><b>NodeSeek</b><small>社区交流</small></span><ExternalLink /></a><a href="https://linux.do/" target="_blank" rel="noreferrer"><SiteFavicon domain="linux.do" label="linux.do" /><span><b>Linux.do</b><small>技术社区交流</small></span><ExternalLink /></a></div></div>
+  return <div className="settings-section about-section"><SectionTitle icon={<Info />} title="关于 CDT Monitor" subtitle="PROJECT INFORMATION" /><div className="about-version"><div><span>当前版本</span><b>{info?.version || '加载中...'}</b><small>{info?.commit && info.commit !== 'unknown' ? `${info.commit} · ${info.built_at}` : '构建信息未知'}</small></div><button className="button button--secondary button--small" onClick={() => void checkVersion()} disabled={checking}>{checking ? <LoaderCircle className="spin" /> : <RefreshCw />}检查更新</button></div>{info?.latest_version && <p className="inline-hint">GitHub 最新版本：{info.latest_version}{info.latest_version === info.version ? '，当前已是最新版本' : '，请查看发布页获取更新'}</p>}<div className="about-links"><a href="https://github.com/wang4386/CDT-Monitor" target="_blank" rel="noreferrer"><SiteFavicon domain="github.com" label="GitHub" /><span><b>GitHub 仓库</b><small>源代码、Issue 与 Release</small></span><ExternalLink /></a><a href="https://qninq.cn" target="_blank" rel="noreferrer"><SiteFavicon domain="qninq.cn" label="qninq.cn" /><span><b>作者博客</b><small>qninq.cn</small></span><ExternalLink /></a><a href="https://www.nodeseek.com/" target="_blank" rel="noreferrer"><SiteFavicon domain="nodeseek.com" label="NodeSeek" /><span><b>NodeSeek</b><small>社区交流</small></span><ExternalLink /></a><a href="https://linux.do/" target="_blank" rel="noreferrer"><SiteFavicon domain="linux.do" label="linux.do" /><span><b>Linux.do</b><small>技术社区交流</small></span><ExternalLink /></a></div><AboutDonateBanner /></div>
+}
+
+function AboutDonateBanner() {
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const previewRef = useRef<HTMLDivElement | null>(null)
+  const closeTimerRef = useRef<number | null>(null)
+  const previewId = useId()
+  const [hovered, setHovered] = useState(false)
+  const [pinned, setPinned] = useState(false)
+  const [previewStyle, setPreviewStyle] = useState<CSSProperties | null>(null)
+  const open = hovered || pinned
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
+    }
+  }, [])
+
+  const updatePosition = useCallback(() => {
+    const trigger = triggerRef.current
+    if (!trigger) return
+    const rect = trigger.getBoundingClientRect()
+    const viewportW = window.innerWidth
+    const viewportH = window.innerHeight
+    if (rect.bottom < 0 || rect.top > viewportH || rect.right < 0 || rect.left > viewportW) {
+      setHovered(false)
+      setPinned(false)
+      return
+    }
+    const margin = 16
+    const cardWidth = Math.min(228, viewportW - margin * 2)
+    const cardHeight = cardWidth + 28
+    const centerX = rect.left + rect.width / 2
+    const centerY = rect.top + rect.height / 2
+    const left = Math.min(Math.max(centerX - cardWidth / 2, margin), viewportW - cardWidth - margin)
+    const top = Math.min(Math.max(centerY - cardHeight / 2, margin), viewportH - cardHeight - margin)
+    const originX = Math.max(0, Math.min(cardWidth, centerX - left))
+    const originY = Math.max(0, Math.min(cardHeight, centerY - top))
+    setPreviewStyle({
+      width: `${cardWidth}px`,
+      left: `${Math.round(left)}px`,
+      top: `${Math.round(top)}px`,
+      transformOrigin: `${Math.round(originX)}px ${Math.round(originY)}px`,
+    })
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    updatePosition()
+  }, [open, updatePosition])
+
+  useEffect(() => {
+    if (!open) return
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null
+      if (!target) return
+      if (triggerRef.current?.contains(target) || previewRef.current?.contains(target)) return
+      clearCloseTimer()
+      setHovered(false)
+      setPinned(false)
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.stopPropagation()
+      clearCloseTimer()
+      setHovered(false)
+      setPinned(false)
+      triggerRef.current?.focus({ preventScroll: true })
+    }
+    const handleReposition = () => updatePosition()
+    document.addEventListener('pointerdown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown, true)
+    window.addEventListener('resize', handleReposition)
+    window.addEventListener('scroll', handleReposition, true)
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown, true)
+      window.removeEventListener('resize', handleReposition)
+      window.removeEventListener('scroll', handleReposition, true)
+    }
+  }, [open, clearCloseTimer, updatePosition])
+
+  useEffect(() => () => clearCloseTimer(), [clearCloseTimer])
+
+  const scheduleHoverClose = () => {
+    clearCloseTimer()
+    closeTimerRef.current = window.setTimeout(() => {
+      setHovered(false)
+      closeTimerRef.current = null
+    }, 80)
+  }
+
+  return (
+    <section className="about-donate" aria-label="支持这个项目">
+      <div className="about-donate__copy">
+        <h4 className="about-donate__title">
+          <Heart className="about-donate__heart" aria-hidden="true" />
+          <span>支持这个项目</span>
+        </h4>
+        <p>CDT-Monitor 免费开源。如果它帮到了你，欢迎请作者喝杯咖啡，微信扫码随意赞赏。</p>
+      </div>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`about-donate__qr${open ? ' is-zoomed' : ''}`}
+        aria-label={open ? '微信赞赏码（已放大预览，点击或按 Esc 收起）' : '微信赞赏码（悬停或点击放大预览）'}
+        aria-expanded={open}
+        aria-controls={previewId}
+        onPointerEnter={(event) => {
+          if (event.pointerType === 'touch') return
+          clearCloseTimer()
+          updatePosition()
+          setHovered(true)
+        }}
+        onPointerLeave={(event) => {
+          if (event.pointerType === 'touch') return
+          scheduleHoverClose()
+        }}
+        onClick={(event) => {
+          event.stopPropagation()
+          clearCloseTimer()
+          updatePosition()
+          setPinned((prev) => {
+            const next = !prev
+            if (!next) setHovered(false)
+            return next
+          })
+        }}
+      >
+        <img src={donateQr} alt="微信赞赏码" />
+      </button>
+      {createPortal(
+        <div
+          ref={previewRef}
+          id={previewId}
+          className={`about-donate__preview${open ? ' is-open' : ''}`}
+          style={previewStyle ?? undefined}
+          role="dialog"
+          aria-modal="false"
+          aria-label="微信赞赏码放大预览"
+          aria-hidden={!open}
+          onPointerEnter={(event) => {
+            if (event.pointerType === 'touch' || !open) return
+            clearCloseTimer()
+            setHovered(true)
+          }}
+          onPointerLeave={(event) => {
+            if (event.pointerType === 'touch') return
+            scheduleHoverClose()
+          }}
+          onClick={() => {
+            if (!pinned) return
+            clearCloseTimer()
+            setHovered(false)
+            setPinned(false)
+          }}
+        >
+          <img src={donateQr} alt="微信赞赏码" />
+          <span>微信扫一扫，随意赞赏</span>
+        </div>,
+        document.body,
+      )}
+    </section>
+  )
 }
 
 function SiteFavicon({ domain, label }: { domain: string; label: string }) {

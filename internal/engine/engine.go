@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -15,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wang4386/CDT-Monitor/internal/aliyun"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/notify"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/scheduler"
 	"github.com/wang4386/CDT-Monitor/internal/security"
 	"github.com/wang4386/CDT-Monitor/internal/store"
@@ -27,6 +26,7 @@ const (
 	JobMonitorAccount  = "monitor_account"
 	JobRefreshAccount  = "refresh_account"
 	JobControlInstance = "control_instance"
+	JobRotateIP        = "rotate_ip"
 	JobTestNotify      = "test_notification"
 	JobDailyReport     = "daily_report"
 )
@@ -48,27 +48,79 @@ func resolveShutdownMode(account domain.Account, config domain.Config) string {
 	return "KeepCharging"
 }
 
+// effectiveQuota 返回账号生效的月度额度（GiB）：手动 max_traffic 优先，为 0 时用自动推导额度。
+func effectiveQuota(account domain.Account) float64 {
+	if account.MaxTraffic > 0 {
+		return account.MaxTraffic
+	}
+	if account.AutoQuota > 0 {
+		return account.AutoQuota
+	}
+	return 0
+}
+
+func clampActionForCapability(account domain.Account, action string) string {
+	if action == "stop_and_notify" && !provider.CapabilitiesForAccount(account).ThresholdStop {
+		return "notify_only"
+	}
+	return action
+}
+
+func unsupportedError(providerID, what string) error {
+	return fmt.Errorf("%s 不支持%s", provider.DisplayName(providerID), what)
+}
+
 type Engine struct {
-	store        *store.Store
-	provider     aliyun.Provider
-	notify       *notify.Service
-	logger       *slog.Logger
-	owner        string
-	wake         chan struct{}
-	workers      int
-	started      sync.Once
-	accountLocks sync.Map
-	now          func() time.Time
+	store             *store.Store
+	providers         *provider.Registry
+	notify            *notify.Service
+	logger            *slog.Logger
+	owner             string
+	wake              chan struct{}
+	workers           int
+	started           sync.Once
+	accountLocks      sync.Map
+	heartbeatThrottle sync.Map
+	now               func() time.Time
 }
 
 var ErrMonitorBusy = errors.New("monitor scheduler lease is held by another process")
 
-func New(st *store.Store, provider aliyun.Provider, notifier *notify.Service, logger *slog.Logger, workers int) *Engine {
+func New(st *store.Store, registry *provider.Registry, notifier *notify.Service, logger *slog.Logger, workers int) *Engine {
 	if workers < 1 {
 		workers = 4
 	}
 	owner, _ := security.NewToken(12)
-	return &Engine{store: st, provider: provider, notify: notifier, logger: logger, owner: owner, wake: make(chan struct{}, 1), workers: workers, now: time.Now}
+	return &Engine{store: st, providers: registry, notify: notifier, logger: logger, owner: owner, wake: make(chan struct{}, 1), workers: workers, now: time.Now}
+}
+
+// IsProviderEnabled 判断指定厂商扩展是否启用。
+// 若注入了 Registry，则以 Registry 为唯一真相源；否则直读 store（未配置 store 时仅启用阿里云）。
+func (e *Engine) IsProviderEnabled(ctx context.Context, providerID string) (bool, error) {
+	if e.providers != nil {
+		return e.providers.IsEnabled(ctx, providerID)
+	}
+	if e.store != nil {
+		return e.store.IsProviderEnabled(ctx, providerID)
+	}
+	return provider.NormalizeProvider(providerID) == domain.ProviderAliyunCDT, nil
+}
+
+func (e *Engine) clientFor(ctx context.Context, account domain.Account) (provider.Client, error) {
+	if e.providers == nil {
+		return nil, errors.New("未配置云厂商客户端")
+	}
+	return e.providers.Lookup(ctx, account)
+}
+
+func (e *Engine) shouldLogDisabledHeartbeat(accountID int64, now time.Time) bool {
+	if prev, ok := e.heartbeatThrottle.Load(accountID); ok {
+		if last, ok := prev.(time.Time); ok && now.Sub(last) < 10*time.Minute {
+			return false
+		}
+	}
+	e.heartbeatThrottle.Store(accountID, now)
+	return true
 }
 
 func (e *Engine) Start(ctx context.Context) {
@@ -83,10 +135,14 @@ func (e *Engine) Start(ctx context.Context) {
 
 func (e *Engine) Enqueue(ctx context.Context, jobType string, accountID int64, payload, uniqueKey string) (domain.Job, error) {
 	maxAttempts := 3
-	if jobType == JobDailyReport {
+	switch jobType {
+	case JobDailyReport:
 		// A transient traffic API outage at shutdown must not exhaust the
 		// report job in only a few seconds.
 		maxAttempts = 12
+	case JobRotateIP:
+		// 换 IP 内部执行停机与开机，失败时不得自动重试，避免反复重启实例。
+		maxAttempts = 1
 	}
 	job, err := e.store.EnqueueJob(ctx, jobType, accountID, payload, uniqueKey, maxAttempts)
 	if err == nil {
@@ -103,6 +159,13 @@ func (e *Engine) EnqueueRefreshAll(ctx context.Context) ([]domain.Job, error) {
 	minute := time.Now().UTC().Format("200601021504")
 	jobs := make([]domain.Job, 0, len(accounts))
 	for _, account := range accounts {
+		enabled, enErr := e.IsProviderEnabled(ctx, account.Provider)
+		if enErr != nil {
+			return jobs, enErr
+		}
+		if !enabled {
+			continue
+		}
 		job, enqueueErr := e.Enqueue(ctx, JobRefreshAccount, account.ID, `{}`, JobUniqueKey(JobRefreshAccount, account.ID, minute))
 		if enqueueErr != nil {
 			return jobs, enqueueErr
@@ -150,6 +213,13 @@ func (e *Engine) enqueueMonitorCycle(ctx context.Context, now time.Time) error {
 	}
 	minute := now.UTC().Format("200601021504")
 	for _, account := range accounts {
+		enabled, enErr := e.IsProviderEnabled(ctx, account.Provider)
+		if enErr != nil {
+			return enErr
+		}
+		if !enabled {
+			continue
+		}
 		uniqueKey := fmt.Sprintf("monitor:%d:%s", account.ID, minute)
 		if _, err = e.Enqueue(ctx, JobMonitorAccount, account.ID, `{}`, uniqueKey); err != nil {
 			return err
@@ -180,7 +250,11 @@ func (e *Engine) worker(ctx context.Context, index int) {
 			result, runErr := e.runJob(ctx, job)
 			if runErr != nil {
 				e.logger.Warn("job failed", "job_id", job.ID, "type", job.Type, "error", runErr)
-				_ = e.store.FailJob(ctx, job, runErr)
+				if errors.Is(runErr, provider.ErrDisabled) {
+					_ = e.store.FailJobTerminal(ctx, job.ID, runErr)
+				} else {
+					_ = e.store.FailJob(ctx, job, runErr)
+				}
 				continue
 			}
 			_ = e.store.CompleteJob(ctx, job.ID, result)
@@ -189,7 +263,13 @@ func (e *Engine) worker(ctx context.Context, index int) {
 }
 
 func (e *Engine) runJob(ctx context.Context, job domain.Job) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 55*time.Second)
+	timeout := 55 * time.Second
+	if job.Type == JobRotateIP {
+		// 换 IP 内部是停机 -> 启动 + 两次状态轮询，最坏约 45 秒，
+		// 给足余量避免被超时中断。
+		timeout = 120 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	switch job.Type {
 	case JobMonitorAccount:
@@ -205,6 +285,8 @@ func (e *Engine) runJob(ctx context.Context, job domain.Job) (string, error) {
 			return "", err
 		}
 		return e.control(ctx, job.AccountID, payload.Action, payload.Source)
+	case JobRotateIP:
+		return e.rotateIP(ctx, job.AccountID)
 	case JobTestNotify:
 		var payload struct {
 			Channel string `json:"channel"`
@@ -251,28 +333,11 @@ func (e *Engine) SendDailyReportPreview(ctx context.Context, accountID int64, no
 
 // Empty secret fields mean "keep the stored credential", consistent with SaveConfig.
 func applyNotificationPreview(current domain.Config, channel string, preview domain.NotificationConfig) domain.Config {
-	switch channel {
-	case "email":
-		if preview.Email.Password == "" {
-			preview.Email.Password = current.Notifications.Email.Password
+	for _, spec := range domain.NotificationChannelSpecs() {
+		if spec.ID == channel && spec.MergePreview != nil {
+			spec.MergePreview(&current.Notifications, preview)
+			break
 		}
-		current.Notifications.Email = preview.Email
-	case "telegram":
-		if preview.Telegram.Token == "" {
-			preview.Telegram.Token = current.Notifications.Telegram.Token
-		}
-		if preview.Telegram.ProxyPass == "" {
-			preview.Telegram.ProxyPass = current.Notifications.Telegram.ProxyPass
-		}
-		current.Notifications.Telegram = preview.Telegram
-	case "webhook":
-		if preview.Webhook.Headers == "" {
-			preview.Webhook.Headers = current.Notifications.Webhook.Headers
-		}
-		if preview.Webhook.Secret == "" {
-			preview.Webhook.Secret = current.Notifications.Webhook.Secret
-		}
-		current.Notifications.Webhook = preview.Webhook
 	}
 	return current
 }
@@ -288,6 +353,21 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 	account, err := e.store.GetAccount(ctx, accountID)
 	if err != nil {
 		return "", err
+	}
+	// 早退闸门：解密 Secret、调度、网络与阈值判断之前先确认扩展启用状态。
+	enabled, enErr := e.IsProviderEnabled(ctx, account.Provider)
+	if enErr != nil {
+		return "", enErr
+	}
+	if !enabled {
+		if force {
+			return "", fmt.Errorf("%w: %s 扩展已停用", provider.ErrDisabled, provider.DisplayName(account.Provider))
+		}
+		msg := fmt.Sprintf("[%s] 扩展（%s）已停用，跳过本轮监控", masked(account.AccessKeyID), provider.DisplayName(account.Provider))
+		if e.shouldLogDisabledHeartbeat(account.ID, time.Now()) {
+			_ = e.store.AddLog(ctx, "heartbeat", msg)
+		}
+		return msg, nil
 	}
 	secret, err := e.store.AccountSecret(ctx, accountID)
 	if err != nil {
@@ -308,12 +388,16 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 			mode = "advanced"
 		}
 	}
-	dailyStartDue := account.ScheduleEnabled && mode == "simple" && dueWithin(now, account.StartTime, 10*time.Minute)
-	dailyStopDue := account.ScheduleEnabled && mode == "simple" && dueWithin(now, account.StopTime, 10*time.Minute)
+	// 能力闸门：不支持定时开关机的厂商（如 AWS 光帆）必须在调度前拦截，
+	// 不记录动作事件、不发任何网络请求。
+	caps := provider.CapabilitiesForAccount(account)
+	scheduledAllowed := account.ScheduleEnabled && caps.ScheduledPower
+	dailyStartDue := scheduledAllowed && mode == "simple" && dueWithin(now, account.StartTime, 10*time.Minute)
+	dailyStopDue := scheduledAllowed && mode == "simple" && dueWithin(now, account.StopTime, 10*time.Minute)
 	cronStartAt, cronStartDue := scheduler.LastOccurrenceWithin(account.StartCron, now, 10*time.Minute)
 	cronStopAt, cronStopDue := scheduler.LastOccurrenceWithin(account.StopCron, now, 10*time.Minute)
-	cronStartDue = account.ScheduleEnabled && mode == "advanced" && cronStartDue
-	cronStopDue = account.ScheduleEnabled && mode == "advanced" && cronStopDue
+	cronStartDue = scheduledAllowed && mode == "advanced" && cronStartDue
+	cronStopDue = scheduledAllowed && mode == "advanced" && cronStopDue
 	scheduledAction, cronSchedule := "", false
 	var cronOccurrence time.Time
 	var cronExpression string
@@ -360,56 +444,110 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 	due := force || account.UpdatedAt.IsZero() || elapsed >= interval || elapsed < -time.Minute || now.Minute() == 0 || statusChangedBySchedule
 	traffic, status := account.TrafficUsed, account.InstanceStatus
 	trafficUpdatedAt := account.UpdatedAt
-	type trafficAtProvider interface {
-		GetTrafficAt(ctx context.Context, account domain.Account, secret string) (float64, time.Time, error)
-	}
-	fetchTraffic := func() (float64, time.Time, error) {
-		if tp, ok := e.provider.(trafficAtProvider); ok {
-			val, at, err := tp.GetTrafficAt(ctx, account, secret)
-			if err == nil && at.IsZero() {
-				at = time.Now().UTC()
-			}
-			return val, at, err
+	var trafficIn, trafficOut float64 = account.TrafficIn, account.TrafficOut
+	quota := effectiveQuota(account)
+	var autoQuota, staticIP = account.AutoQuota, account.StaticIP
+	bundleID := account.BundleID
+	var client provider.Client
+	fetchTraffic := func(c provider.Client) (domain.UsageReading, error) {
+		if c == nil {
+			return domain.UsageReading{}, errors.New("未配置云厂商客户端")
 		}
-		startedAt := time.Now().UTC()
-		val, err := e.provider.GetTraffic(ctx, account, secret)
-		if err == nil && !sameCDTBillingMonthCST(startedAt, time.Now()) {
-			return 0, time.Time{}, errors.New("CDT traffic query straddled billing month boundary")
+		// 仅实例级配额厂商（AWS 光帆）需要回填近 24 小时小时桶，且只在
+		// 首次接入 / 强制刷新 / 距上次回填超过 1 小时时拉取，避免每轮重复请求小时指标。
+		includeHourly := false
+		if caps.QuotaScope == "instance" {
+			gap, gapErr := e.store.ShouldBackfillHourly(ctx, account.ID, time.Now())
+			includeHourly = force || (gapErr == nil && gap)
 		}
-		return val, startedAt, err
+		reading, err := c.GetUsage(ctx, account, secret, provider.UsageOptions{IncludeHourly: includeHourly})
+		if err != nil {
+			return domain.UsageReading{}, err
+		}
+		if reading.At.IsZero() {
+			reading.At = time.Now().UTC()
+		}
+		if !provider.SameBillingMonth(account.Provider, reading.At, time.Now()) {
+			return domain.UsageReading{}, errors.New("流量查询跨越账期月边界")
+		}
+		if ledgerErr := e.validateDailyLedger(ctx, account, reading); ledgerErr != nil {
+			return domain.UsageReading{}, ledgerErr
+		}
+		return reading, nil
 	}
 	if due {
+		var lookupErr error
+		client, lookupErr = e.clientFor(ctx, account)
+		if errors.Is(lookupErr, provider.ErrDisabled) {
+			if force {
+				return "", lookupErr
+			}
+			msg := fmt.Sprintf("[%s] 扩展（%s）已停用，跳过本轮监控", masked(account.AccessKeyID), provider.DisplayName(account.Provider))
+			if e.shouldLogDisabledHeartbeat(account.ID, time.Now()) {
+				_ = e.store.AddLog(ctx, "heartbeat", msg)
+			}
+			return msg, nil
+		}
+		if lookupErr != nil && e.providers != nil {
+			return "", lookupErr
+		}
 		var trafficErr, statusErr, detailsErr error
-		var details aliyun.InstanceDetails
-		var trafficFetchedAt time.Time
+		var details domain.InstanceDetails
+		var reading domain.UsageReading
 		var wait sync.WaitGroup
 		wait.Add(2)
 		go func() {
 			defer wait.Done()
-			traffic, trafficFetchedAt, trafficErr = fetchTraffic()
+			reading, trafficErr = fetchTraffic(client)
 		}()
 		go func() {
 			defer wait.Done()
-			if account.InstanceID == "" {
-				status, statusErr = e.provider.GetInstanceStatus(ctx, account, secret)
+			if client == nil {
+				statusErr = errors.New("未配置云厂商客户端")
 				return
 			}
-			details, detailsErr = e.provider.GetInstanceDetails(ctx, account, secret)
+			if account.InstanceID == "" {
+				status, statusErr = client.GetInstanceStatus(ctx, account, secret)
+				return
+			}
+			details, detailsErr = client.GetInstanceDetails(ctx, account, secret)
 			if detailsErr == nil {
 				status = details.Status
 			}
 		}()
 		wait.Wait()
+		if trafficErr == nil {
+			traffic = reading.UsedGB
+			trafficIn, trafficOut = reading.InGB, reading.OutGB
+			if !reading.At.IsZero() {
+				trafficUpdatedAt = reading.At
+			}
+			if reading.QuotaGB != nil {
+				autoQuota = *reading.QuotaGB
+				if account.MaxTraffic <= 0 {
+					quota = autoQuota
+				}
+			}
+		} else {
+			traffic = account.TrafficUsed
+			_ = e.store.AddLog(ctx, "error", fmt.Sprintf("流量查询失败 [%s]: %v", masked(account.AccessKeyID), trafficErr))
+		}
+		if detailsErr == nil {
+			staticIP = details.StaticIP
+			if details.BundleID != "" {
+				bundleID = details.BundleID
+			}
+			if details.QuotaGB != nil && *details.QuotaGB > 0 {
+				autoQuota = *details.QuotaGB
+				if account.MaxTraffic <= 0 {
+					quota = autoQuota
+				}
+			}
+		}
 		if details.IPv6Error != nil {
 			_ = e.store.AddLog(ctx, "warning", fmt.Sprintf("IPv6 补充查询失败 [%s]（需 ecs:DescribeNetworkInterfaces 权限）: %v", masked(account.AccessKeyID), details.IPv6Error))
 			// Keep the last address on lookup failure; a successful empty result clears it.
 			details.PublicIPv6 = account.PublicIPv6
-		}
-		if trafficErr != nil {
-			traffic = account.TrafficUsed
-			_ = e.store.AddLog(ctx, "error", fmt.Sprintf("流量查询失败 [%s]: %v", masked(account.AccessKeyID), trafficErr))
-		} else {
-			trafficUpdatedAt = trafficFetchedAt
 		}
 		if statusErr != nil || detailsErr != nil || status == "" {
 			status = account.InstanceStatus
@@ -451,8 +589,22 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 				return "account scope changed; skipped stale write", nil
 			}
 		}
+		// 持久化由 API 推导的运行期字段（额度、静态 IP、入/出向、套餐规格），供 Summary 使用。
+		_, _ = e.store.UpdateAccountRuntimeDerived(ctx, account.ID, account.Provider, account.AccessKeyID, account.RegionID, account.InstanceID, autoQuota, staticIP, trafficIn, trafficOut, bundleID)
 		if trafficErr == nil {
-			_, _ = e.store.AddTrafficStatsForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, now)
+			// 实例级配额（AWS 光帆）的日桶来自 UTC 日账本，这里只补小时桶；
+			// 否则会与账本的 UTC 日键混出同一天两条记录。
+			if provider.CapabilitiesForAccount(account).QuotaScope == "instance" {
+				_, _ = e.store.AddTrafficHourlyForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, now)
+			} else {
+				_, _ = e.store.AddTrafficStatsForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, now)
+			}
+			if len(reading.Daily) > 0 || len(reading.Hourly) > 0 {
+				// 实例级厂商（AWS 光帆）：用月度/小时累计序列回写历史图表。
+				if wrote, historyErr := e.store.ReplaceHistoryForAccount(ctx, account.ID, account.Provider, account.AccessKeyID, account.RegionID, account.InstanceID, reading.Daily, reading.Hourly); historyErr == nil && wrote && len(reading.Hourly) > 0 {
+					_, _ = e.store.MarkHourlyBackfilled(ctx, account.ID, account.Provider, account.AccessKeyID, account.RegionID, account.InstanceID, now)
+				}
+			}
 		}
 		if statusChangedBySchedule {
 			if slices.Contains(actions, "scheduled_start") && trafficErr == nil {
@@ -476,9 +628,9 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 		}
 	}
 
-	percentage := usagePercent(traffic, account.MaxTraffic)
+	percentage := usagePercent(traffic, quota)
 	overThreshold := percentage >= float64(config.TrafficThreshold)
-	sameMonthSample := !trafficUpdatedAt.IsZero() && sameCDTBillingMonthCST(trafficUpdatedAt, time.Now())
+	sameMonthSample := !trafficUpdatedAt.IsZero() && provider.SameBillingMonth(account.Provider, trafficUpdatedAt, time.Now())
 	thresholdKey := fmt.Sprintf("threshold:%d:active", account.ID)
 	if !overThreshold {
 		_ = e.store.DeleteActionEvent(ctx, thresholdKey)
@@ -490,13 +642,37 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 			return "", recordErr
 		}
 		if recorded {
-			if config.ThresholdAction == "stop_and_notify" && status != domain.StatusStopped && status != domain.StatusStopping {
+			action := clampActionForCapability(account, config.ThresholdAction)
+			if action == "stop_and_notify" && status != domain.StatusStopped && status != domain.StatusStopping {
 				effectiveShutdownMode := resolveShutdownMode(account, config)
-				if err = e.provider.ControlInstance(ctx, account, secret, "stop", effectiveShutdownMode); err != nil {
+				// 阈值停机前二次确认厂商扩展仍处于启用状态。
+				stopClient, stopLookupErr := e.clientFor(ctx, account)
+				if stopLookupErr != nil {
 					_ = e.store.DeleteActionEvent(ctx, key)
-					return "", err
+					if errors.Is(stopLookupErr, provider.ErrDisabled) {
+						msg := fmt.Sprintf("[%s] 阈值停机前检测到扩展（%s）已停用，已跳过停机", masked(account.AccessKeyID), provider.DisplayName(account.Provider))
+						_ = e.store.AddLog(ctx, "warning", msg)
+						return msg, nil
+					}
+					return "", stopLookupErr
 				}
-				status = domain.StatusStopping
+				if pr, ok := stopClient.(provider.PowerResultClient); ok {
+					details, stopErr := pr.ControlInstanceWithDetails(ctx, account, secret, "stop", effectiveShutdownMode)
+					if stopErr != nil {
+						_ = e.store.DeleteActionEvent(ctx, key)
+						return "", stopErr
+					}
+					status = domain.StatusStopping
+					if details.Status != "" {
+						status = details.Status
+					}
+				} else {
+					if err = stopClient.ControlInstance(ctx, account, secret, "stop", effectiveShutdownMode); err != nil {
+						_ = e.store.DeleteActionEvent(ctx, key)
+						return "", err
+					}
+					status = domain.StatusStopping
+				}
 				_, _ = e.store.UpdateRuntimeForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, status, trafficUpdatedAt)
 				actions = append(actions, "threshold_stop")
 			}
@@ -508,7 +684,7 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 		}
 	}
 
-	effectiveKeepAlive := resolveKeepAlive(account, config)
+	effectiveKeepAlive := resolveKeepAlive(account, config) && caps.SpotKeepAlive
 	if effectiveKeepAlive && !overThreshold && !statusChangedBySchedule && status == domain.StatusStopped && inKeepAliveWindow(account, e.now().In(location)) {
 		key := fmt.Sprintf("keepalive:%d:%s", account.ID, now.Format("200601021504"))
 		fresh, recordErr := e.store.RecordActionEvent(ctx, key, account.ID, "keepalive", "attempting", "")
@@ -519,7 +695,11 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 			_ = e.store.DeleteActionEvent(ctx, key)
 		} else if fresh {
 			effectiveShutdownMode := resolveShutdownMode(account, config)
-			if err = e.provider.ControlInstance(ctx, account, secret, "start", effectiveShutdownMode); err != nil {
+			if client == nil {
+				_ = e.store.DeleteActionEvent(ctx, key)
+				return "", errors.New("未配置云厂商客户端")
+			}
+			if err = client.ControlInstance(ctx, account, secret, "start", effectiveShutdownMode); err != nil {
 				_ = e.store.DeleteActionEvent(ctx, key)
 				return "", err
 			}
@@ -533,12 +713,13 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 		}
 	}
 
-	if config.EnableBilling {
-		var balance aliyun.BillingBalance
+	// 账单与余额：仅能力矩阵 balance_query 为真的厂商（阿里云）才查询。
+	if config.EnableBilling && caps.BalanceQuery {
+		var balance domain.BillingBalance
 		balanceCached, _ := e.store.BillingCache(ctx, account.ID, "balance", "", 6*time.Hour, &balance)
 		billCached := true
 		if account.InstanceID != "" {
-			var bill aliyun.BillingBill
+			var bill domain.BillingBill
 			billCached, _ = e.store.BillingCache(ctx, account.ID, "instance_bill", now.Format("2006-01"), 6*time.Hour, &bill)
 		}
 		if force || now.Hour()%6 == 0 || !balanceCached || !billCached {
@@ -547,7 +728,7 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 			}
 		}
 	}
-	message := fmt.Sprintf("[%s] 流量 %.2fGB / %.2fGB (%.2f%%) · 状态 %s", masked(account.AccessKeyID), traffic, account.MaxTraffic, percentage, status)
+	message := fmt.Sprintf("[%s] 流量 %.2fGB / %.2fGB (%.2f%%) · 状态 %s", masked(account.AccessKeyID), traffic, quota, percentage, status)
 	if len(actions) > 0 {
 		message += " · 动作 " + strings.Join(actions, ",")
 	}
@@ -556,13 +737,20 @@ func (e *Engine) processAccount(ctx context.Context, accountID int64, force bool
 }
 
 func (e *Engine) executeScheduledAction(ctx context.Context, config domain.Config, account domain.Account, secret, action string, now time.Time) (bool, error) {
+	if !provider.CapabilitiesForAccount(account).ScheduledPower {
+		return false, unsupportedError(account.Provider, "定时开关机")
+	}
+	client, err := e.clientFor(ctx, account)
+	if err != nil {
+		return false, err
+	}
 	key := scheduleActionKey(account, scheduleCycleDate(now, account.StartTime, account.StopTime), action)
 	fresh, err := e.store.RecordActionEvent(ctx, key, account.ID, "schedule_"+action, "attempting", "")
 	if err != nil || !fresh {
 		return false, err
 	}
 	effectiveShutdownMode := resolveShutdownMode(account, config)
-	if err = e.provider.ControlInstance(ctx, account, secret, action, effectiveShutdownMode); err != nil {
+	if err = client.ControlInstance(ctx, account, secret, action, effectiveShutdownMode); err != nil {
 		_ = e.store.DeleteActionEvent(ctx, key)
 		return false, err
 	}
@@ -580,12 +768,19 @@ func (e *Engine) executeScheduledAction(ctx context.Context, config domain.Confi
 }
 
 func (e *Engine) executeCronScheduledAction(ctx context.Context, config domain.Config, account domain.Account, secret, action, expression string, occurrence time.Time) (bool, error) {
+	if !provider.CapabilitiesForAccount(account).ScheduledPower {
+		return false, unsupportedError(account.Provider, "定时开关机")
+	}
+	client, err := e.clientFor(ctx, account)
+	if err != nil {
+		return false, err
+	}
 	key := fmt.Sprintf("cron_schedule:%d:%s:%s", account.ID, occurrence.Format("200601021504"), action)
 	fresh, err := e.store.RecordActionEvent(ctx, key, account.ID, "cron_schedule_"+action, "attempting", expression)
 	if err != nil || !fresh {
 		return false, err
 	}
-	if err = e.provider.ControlInstance(ctx, account, secret, action, resolveShutdownMode(account, config)); err != nil {
+	if err = client.ControlInstance(ctx, account, secret, action, resolveShutdownMode(account, config)); err != nil {
 		_ = e.store.DeleteActionEvent(ctx, key)
 		return false, err
 	}
@@ -610,6 +805,14 @@ func (e *Engine) control(ctx context.Context, accountID int64, action, source st
 	if err != nil {
 		return "", err
 	}
+	caps := provider.CapabilitiesForAccount(account)
+	if !caps.InstancePower {
+		return "", unsupportedError(account.Provider, "开机 / 停机")
+	}
+	client, err := e.clientFor(ctx, account)
+	if err != nil {
+		return "", err
+	}
 	config, err := e.store.GetConfig(ctx)
 	if err != nil {
 		return "", err
@@ -621,7 +824,7 @@ func (e *Engine) control(ctx context.Context, accountID int64, action, source st
 	if transient(account.InstanceStatus) {
 		return "", fmt.Errorf("instance is currently %s", account.InstanceStatus)
 	}
-	if resolveKeepAlive(account, config) && action == "stop" {
+	if resolveKeepAlive(account, config) && caps.SpotKeepAlive && action == "stop" {
 		return "", errors.New("manual shutdown is disabled while keep-alive is enabled")
 	}
 	secret, err := e.store.AccountSecret(ctx, accountID)
@@ -629,14 +832,45 @@ func (e *Engine) control(ctx context.Context, accountID int64, action, source st
 		return "", err
 	}
 	effectiveShutdownMode := resolveShutdownMode(account, config)
-	if err = e.provider.ControlInstance(ctx, account, secret, action, effectiveShutdownMode); err != nil {
-		return "", err
-	}
 	status := domain.StatusStarting
 	if action == "stop" {
 		status = domain.StatusStopping
 	}
-	if updated, writeErr := e.store.UpdateRuntimeForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, account.TrafficUsed, status, account.UpdatedAt); writeErr != nil {
+	var syncedDetails *domain.InstanceDetails
+	if pr, ok := client.(provider.PowerResultClient); ok {
+		details, ctrlErr := pr.ControlInstanceWithDetails(ctx, account, secret, action, effectiveShutdownMode)
+		if ctrlErr != nil {
+			return "", ctrlErr
+		}
+		if details.Status != "" {
+			status = details.Status
+		}
+		syncedDetails = &details
+	} else {
+		if err = client.ControlInstance(ctx, account, secret, action, effectiveShutdownMode); err != nil {
+			return "", err
+		}
+	}
+	if syncedDetails != nil && account.InstanceID != "" && (status == domain.StatusRunning || status == domain.StatusStopped) {
+		ipv6 := syncedDetails.PublicIPv6
+		if syncedDetails.IPv6Error != nil {
+			ipv6 = account.PublicIPv6
+		}
+		if updated, writeErr := e.store.UpdateRuntimeWithIPsForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, account.TrafficUsed, status, syncedDetails.PublicIP, ipv6, syncedDetails.IPv6Error == nil, time.Now().UTC(), account.UpdatedAt, syncedDetails.OSName); writeErr != nil {
+			return "", writeErr
+		} else if !updated {
+			return "account configuration changed concurrently; skipped stale write", nil
+		}
+		autoQuota := account.AutoQuota
+		if syncedDetails.QuotaGB != nil && *syncedDetails.QuotaGB > 0 {
+			autoQuota = *syncedDetails.QuotaGB
+		}
+		bundleID := account.BundleID
+		if syncedDetails.BundleID != "" {
+			bundleID = syncedDetails.BundleID
+		}
+		_, _ = e.store.UpdateAccountRuntimeDerived(ctx, account.ID, account.Provider, account.AccessKeyID, account.RegionID, account.InstanceID, autoQuota, syncedDetails.StaticIP, account.TrafficIn, account.TrafficOut, bundleID)
+	} else if updated, writeErr := e.store.UpdateRuntimeForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, account.TrafficUsed, status, account.UpdatedAt); writeErr != nil {
 		return "", writeErr
 	} else if !updated {
 		return "account configuration changed concurrently; skipped stale write", nil
@@ -646,20 +880,83 @@ func (e *Engine) control(ctx context.Context, accountID int64, action, source st
 	return message, nil
 }
 
+// rotateIP 执行一次公网 IP 更换（仅能力矩阵 ip_rotate 为真的厂商）。
+//
+// 与手工控制同样持账号锁，避免与定时开关机 / 保活互相踩踏。
+func (e *Engine) rotateIP(ctx context.Context, accountID int64) (string, error) {
+	lock := e.accountLock(accountID)
+	lock.Lock()
+	defer lock.Unlock()
+	account, err := e.store.GetAccount(ctx, accountID)
+	if err != nil {
+		return "", err
+	}
+	caps := provider.CapabilitiesForAccount(account)
+	if !caps.IPRotate {
+		return "", unsupportedError(account.Provider, "更换公网 IP")
+	}
+	client, err := e.clientFor(ctx, account)
+	if err != nil {
+		return "", err
+	}
+	if account.StaticIP {
+		return "", errors.New("实例已绑定静态 IP，无法通过重启更换公网 IP")
+	}
+	if account.InstanceStatus != domain.StatusRunning {
+		return "", errors.New("仅运行中的实例支持更换公网 IP")
+	}
+	secret, err := e.store.AccountSecret(ctx, accountID)
+	if err != nil {
+		return "", err
+	}
+	rotated, err := client.RotateIP(ctx, account, secret)
+	if err != nil {
+		return "", err
+	}
+	// 换 IP 后写回新地址；流量读数与状态由下一轮监控刷新。
+	if rotated.NewIP != "" {
+		updated, err := e.store.UpdatePublicIP(ctx, account.ID, account.Provider, account.AccessKeyID, account.RegionID, account.InstanceID, rotated.NewIP, time.Now().UTC())
+		if err != nil {
+			return "", err
+		}
+		if !updated {
+			return "account configuration changed concurrently; skipped stale IP write", nil
+		}
+	}
+	message := fmt.Sprintf("更换公网 IP [%s]：%s -> %s", masked(account.AccessKeyID), rotated.OldIP, rotated.NewIP)
+	_ = e.store.AddLog(ctx, "audit", message)
+	config, configErr := e.store.GetConfig(ctx)
+	if configErr == nil {
+		event := newEvent("rotate_ip", "公网 IP 已更换", message, account.ID, map[string]string{
+			"账号": masked(account.AccessKeyID), "实例": account.InstanceID, "旧 IP": rotated.OldIP, "新 IP": rotated.NewIP,
+		})
+		_ = e.store.AddOutbox(ctx, event, notify.EnabledChannels(config))
+	}
+	return message, nil
+}
+
 func (e *Engine) accountLock(accountID int64) *sync.Mutex {
 	value, _ := e.accountLocks.LoadOrStore(accountID, &sync.Mutex{})
 	return value.(*sync.Mutex)
 }
 
 func (e *Engine) refreshBilling(ctx context.Context, account domain.Account, secret string, now time.Time) error {
+	// 能力闸门：不支持余额查询的厂商（如 AWS 光帆）不得发请求。
+	if !provider.CapabilitiesForAccount(account).BalanceQuery {
+		return unsupportedError(account.Provider, "账户余额查询")
+	}
+	client, err := e.clientFor(ctx, account)
+	if err != nil {
+		return err
+	}
 	cycle := now.Format("2006-01")
 	setBillingError := func(err error) {
 		_ = e.store.SetBillingCache(ctx, account.ID, "error", "", map[string]string{"message": err.Error()})
 	}
-	var balance aliyun.BillingBalance
+	var balance domain.BillingBalance
 	cached, _ := e.store.BillingCache(ctx, account.ID, "balance", "", 6*time.Hour, &balance)
 	if !cached {
-		value, err := e.provider.GetAccountBalance(ctx, account, secret)
+		value, err := client.GetAccountBalance(ctx, account, secret)
 		if err != nil {
 			setBillingError(err)
 			return err
@@ -668,10 +965,10 @@ func (e *Engine) refreshBilling(ctx context.Context, account domain.Account, sec
 		_ = e.store.SetBillingCache(ctx, account.ID, "balance", "", balance)
 	}
 	if account.InstanceID != "" {
-		var bill aliyun.BillingBill
+		var bill domain.BillingBill
 		cached, _ = e.store.BillingCache(ctx, account.ID, "instance_bill", cycle, 6*time.Hour, &bill)
 		if !cached {
-			value, err := e.provider.GetInstanceBill(ctx, account, secret, cycle)
+			value, err := client.GetInstanceBill(ctx, account, secret, cycle)
 			if err != nil {
 				setBillingError(err)
 				return err
@@ -888,6 +1185,11 @@ func (e *Engine) Summary(ctx context.Context) ([]domain.AccountSummary, time.Tim
 	}
 	result := make([]domain.AccountSummary, 0, len(config.Accounts))
 	for _, account := range config.Accounts {
+		enabled, enErr := e.IsProviderEnabled(ctx, account.Provider)
+		if enErr != nil {
+			return nil, time.Time{}, enErr
+		}
+		extDisabled := !enabled
 		mode := account.ScheduleMode
 		if mode == "" {
 			mode = "simple"
@@ -895,47 +1197,128 @@ func (e *Engine) Summary(ctx context.Context) ([]domain.AccountSummary, time.Tim
 				mode = "advanced"
 			}
 		}
-		percentage := usagePercent(account.TrafficUsed, account.MaxTraffic)
+		quota := effectiveQuota(account)
+		percentage := usagePercent(account.TrafficUsed, quota)
 		item := domain.AccountSummary{
-			ID: account.ID, Account: masked(account.AccessKeyID), TrafficScope: trafficScopeKey(account.AccessKeyID, account.RegionID), Remark: account.Remark, Region: account.RegionID, RegionName: RegionName(account.RegionID),
-			FlowTotal: finiteTrafficValue(account.MaxTraffic), FlowUsed: roundTwoDecimals(account.TrafficUsed), Percentage: percentage, Threshold: config.TrafficThreshold,
+			ID: account.ID, Provider: provider.NormalizeProvider(account.Provider), Capabilities: provider.CapabilitiesForAccount(account),
+			Account: masked(account.AccessKeyID), TrafficScope: provider.TrafficScopeKey(account), Remark: account.Remark, Region: account.RegionID, RegionName: provider.RegionName(account.Provider, account.RegionID),
+			FlowTotal: finiteTrafficValue(quota), FlowUsed: roundTwoDecimals(account.TrafficUsed),
+			TrafficIn: roundTwoDecimals(account.TrafficIn), TrafficOut: roundTwoDecimals(account.TrafficOut), StaticIP: account.StaticIP,
+			Percentage: percentage, Threshold: config.TrafficThreshold,
 			OverThreshold: percentage >= float64(config.TrafficThreshold), InstanceStatus: account.InstanceStatus, PublicIP: account.PublicIP, PublicIPv6: account.PublicIPv6, OSName: account.OSName, OSDetected: account.OSDetected, LastUpdated: account.UpdatedAt,
-			Stale:     account.UpdatedAt.IsZero() || time.Since(account.UpdatedAt) > time.Duration(max(config.APIInterval*2, 180))*time.Second,
-			KeepAlive: account.KeepAlive, ShutdownMode: account.ShutdownMode, ScheduleEnabled: account.ScheduleEnabled, ScheduleMode: mode, StartTime: account.StartTime, StopTime: account.StopTime, DailyReport: account.DailyReport, DailyReportTime: account.DailyReportTime,
+			Stale:             extDisabled || account.UpdatedAt.IsZero() || time.Since(account.UpdatedAt) > time.Duration(max(config.APIInterval*2, 180))*time.Second,
+			ExtensionDisabled: extDisabled,
+			KeepAlive:         account.KeepAlive, ShutdownMode: account.ShutdownMode, ScheduleEnabled: account.ScheduleEnabled, ScheduleMode: mode, StartTime: account.StartTime, StopTime: account.StopTime, DailyReport: account.DailyReport, DailyReportTime: account.DailyReportTime,
 		}
 		if !account.PublicIPUpdatedAt.IsZero() {
 			ipUpdatedAt := account.PublicIPUpdatedAt
 			item.IPUpdatedAt = &ipUpdatedAt
 		}
-		if config.EnableBilling {
+		// 账单与余额：仅启用且 balance_query 为真的厂商展示（阿里云）。
+		if !extDisabled && config.EnableBilling && item.Capabilities.BalanceQuery {
 			var billingError struct {
 				Message string `json:"message"`
 			}
 			if ok, _ := e.store.BillingCache(ctx, account.ID, "error", "", 7*24*time.Hour, &billingError); ok {
 				item.BillingError = strings.TrimSpace(billingError.Message)
 			}
-			var balance aliyun.BillingBalance
+			var balance domain.BillingBalance
 			if ok, _ := e.store.BillingCache(ctx, account.ID, "balance", "", 7*24*time.Hour, &balance); ok {
 				item.Balance, item.Currency = &balance.Amount, balance.Currency
 			}
-			var bill aliyun.BillingBill
+			var bill domain.BillingBill
 			if ok, _ := e.store.BillingCache(ctx, account.ID, "instance_bill", time.Now().Format("2006-01"), 7*24*time.Hour, &bill); ok {
 				item.MonthlyCost = &bill.TotalCost
 			}
 		}
 		result = append(result, item)
 	}
+	annotateMonitoredPools(config.Accounts, result)
 	return result, lastRun, nil
 }
 
-func trafficScopeKey(accessKeyID, regionID string) string {
-	ak := strings.TrimSpace(accessKeyID)
-	if ak == "" {
-		return ""
+func normalizePoolBundle(bundleID string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(bundleID)), "_ipv6_", "_")
+}
+
+func formatPoolTraffic(gb float64) string {
+	gb = finiteTrafficValue(gb)
+	if gb < 0 {
+		gb = 0
 	}
-	class := aliyun.TrafficClass(strings.TrimSpace(regionID))
-	sum := sha256.Sum256([]byte(ak + "\x00" + class))
-	return fmt.Sprintf("%s:%x", class, sum[:8])
+	if gb >= 1024 {
+		return fmt.Sprintf("%.2f TB", gb/1024)
+	}
+	return fmt.Sprintf("%.2f GB", gb)
+}
+
+// annotateMonitoredPools 为已接入的同区同套餐 AWS 光帆实例填充合计展示标签。
+// 分组键仅在内存中使用真实 (AccessKeyID, RegionID, 归一化 BundleID)，真实 AK 不得出现在输出中。
+func annotateMonitoredPools(accounts []domain.Account, summaries []domain.AccountSummary) {
+	if len(accounts) != len(summaries) {
+		return
+	}
+	type poolKey struct {
+		accessKeyID string
+		regionID    string
+		bundle      string
+	}
+	type poolMember struct {
+		flowUsed  float64
+		flowTotal float64
+		updatedAt time.Time
+	}
+	type poolGroup struct {
+		indices    []int
+		byInstance map[string]poolMember
+	}
+	groups := make(map[poolKey]*poolGroup)
+	for i, account := range accounts {
+		summary := summaries[i]
+		if provider.NormalizeProvider(account.Provider) != domain.ProviderAWSLightsail {
+			continue
+		}
+		if summary.ExtensionDisabled || summary.Stale {
+			continue
+		}
+		bundle := normalizePoolBundle(account.BundleID)
+		ak := strings.TrimSpace(account.AccessKeyID)
+		region := strings.ToLower(strings.TrimSpace(account.RegionID))
+		instanceID := strings.TrimSpace(account.InstanceID)
+		if bundle == "" || ak == "" || region == "" || instanceID == "" {
+			continue
+		}
+		key := poolKey{accessKeyID: ak, regionID: region, bundle: bundle}
+		group := groups[key]
+		if group == nil {
+			group = &poolGroup{byInstance: make(map[string]poolMember)}
+			groups[key] = group
+		}
+		group.indices = append(group.indices, i)
+		candidate := poolMember{
+			flowUsed:  finiteTrafficValue(summary.FlowUsed),
+			flowTotal: finiteTrafficValue(summary.FlowTotal),
+			updatedAt: summary.LastUpdated,
+		}
+		prev, exists := group.byInstance[instanceID]
+		if !exists || candidate.updatedAt.After(prev.updatedAt) || (candidate.updatedAt.Equal(prev.updatedAt) && candidate.flowUsed > prev.flowUsed) {
+			group.byInstance[instanceID] = candidate
+		}
+	}
+	for _, group := range groups {
+		if len(group.byInstance) < 2 {
+			continue
+		}
+		var totalUsed, totalQuota float64
+		for _, member := range group.byInstance {
+			totalUsed = safeAddTraffic(totalUsed, member.flowUsed)
+			totalQuota = safeAddTraffic(totalQuota, member.flowTotal)
+		}
+		label := fmt.Sprintf("同区同套餐 · 已接入 %d 台合计 %s / %s", len(group.byInstance), formatPoolTraffic(totalUsed), formatPoolTraffic(totalQuota))
+		for _, idx := range group.indices {
+			summaries[idx].MonitoredPool = label
+		}
+	}
 }
 
 func finiteTrafficValue(v float64) float64 {
@@ -1000,6 +1383,9 @@ func AggregateTrafficAt(accounts []domain.AccountSummary, maxValidTime time.Time
 	byScope := make(map[string]poolAgg, len(accounts))
 	order := make([]string, 0, len(accounts))
 	for _, a := range accounts {
+		if a.ExtensionDisabled {
+			continue
+		}
 		flowUsed := finiteTrafficValue(a.FlowUsed)
 		flowTotal := finiteTrafficValue(a.FlowTotal)
 		scope := strings.TrimSpace(a.TrafficScope)
@@ -1046,19 +1432,6 @@ func AggregateTrafficAt(accounts []domain.AccountSummary, maxValidTime time.Time
 	return roundTwoDecimals(totalUsed), roundTwoDecimals(totalQuota)
 }
 
-func RegionName(region string) string {
-	names := map[string]string{
-		"cn-hongkong": "中国香港", "ap-southeast-1": "新加坡", "us-west-1": "美国（硅谷）", "us-east-1": "美国（弗吉尼亚）",
-		"cn-hangzhou": "华东 1（杭州）", "cn-shanghai": "华东 2（上海）", "cn-qingdao": "华北 1（青岛）", "cn-beijing": "华北 2（北京）",
-		"cn-zhangjiakou": "华北 3（张家口）", "cn-huhehaote": "华北 5（呼和浩特）", "cn-wulanchabu": "华北 6（乌兰察布）",
-		"cn-shenzhen": "华南 1（深圳）", "cn-heyuan": "华南 2（河源）", "cn-guangzhou": "华南 3（广州）", "cn-chengdu": "西南 1（成都）", "ap-northeast-1": "日本（东京）", "ap-northeast-2": "韩国（首尔）",
-	}
-	if name := names[region]; name != "" {
-		return name
-	}
-	return region
-}
-
 func ParseControlPayload(action, source string) string {
 	payload, _ := json.Marshal(map[string]string{"action": strings.ToLower(action), "source": source})
 	return string(payload)
@@ -1086,6 +1459,14 @@ func (e *Engine) checkDailyReport(ctx context.Context, now time.Time) {
 	unscheduledGroups := make(map[string][]domain.Account)
 
 	for _, acc := range config.Accounts {
+		enabled, enErr := e.IsProviderEnabled(ctx, acc.Provider)
+		if enErr != nil {
+			e.logger.Warn("daily report skipped provider check failed", "provider", acc.Provider, "error", enErr)
+			continue
+		}
+		if !enabled {
+			continue
+		}
 		if acc.DailyReport != nil && !*acc.DailyReport {
 			continue
 		}
@@ -1310,26 +1691,52 @@ func (e *Engine) calculateInstanceConsumptionDetail(ctx context.Context, acc dom
 	}
 }
 
-var cdtBillingZone = time.FixedZone("CST", 8*3600)
-
-func sameCDTBillingMonthCST(a, b time.Time) bool {
-	ta := a.In(cdtBillingZone)
-	tb := b.In(cdtBillingZone)
-	return ta.Year() == tb.Year() && ta.Month() == tb.Month()
+// validateDailyLedger 防退化：已落账的日期不得在新一轮读数里消失（包括整月 metricData 异常返回空）。
+// AWS 的日粒度指标偶尔会丢掉某一天；调用方按返回的日期重算累计值，丢一天会让本月总量变小。
+func (e *Engine) validateDailyLedger(ctx context.Context, account domain.Account, reading domain.UsageReading) error {
+	if provider.CapabilitiesForAccount(account).QuotaScope != "instance" && len(reading.Daily) == 0 {
+		return nil
+	}
+	monthStart := provider.BillingMonthStart(account.Provider, reading.At)
+	known, knownErr := e.store.DailyDayKeys(ctx, account.ID, monthStart, monthStart.AddDate(0, 1, 0))
+	if knownErr != nil || len(known) == 0 {
+		return nil
+	}
+	incoming := make(map[int64]bool, len(reading.Daily))
+	for _, point := range reading.Daily {
+		incoming[point.At.UTC().Truncate(24*time.Hour).Unix()] = true
+	}
+	for day := range known {
+		if !incoming[day] {
+			return fmt.Errorf("%s 已上报的日流量指标缺失，保留上次数据", time.Unix(day, 0).UTC().Format("2006-01-02"))
+		}
+	}
+	return nil
 }
 
 // Refresh the persisted traffic value before building a report. Standalone
 // reports may be queued before the regular monitor cycle, so the stored value
 // may still be an older sample.
 func (e *Engine) refreshTrafficForReport(ctx context.Context, account domain.Account, now time.Time, maxAge time.Duration) (domain.Account, error) {
-	if e.provider == nil {
+	enabled, enErr := e.IsProviderEnabled(ctx, account.Provider)
+	if enErr != nil {
+		return account, enErr
+	}
+	if !enabled {
+		return account, fmt.Errorf("%w: %s 扩展已停用", provider.ErrDisabled, provider.DisplayName(account.Provider))
+	}
+	if e.providers == nil {
 		return account, nil
+	}
+	client, err := e.clientFor(ctx, account)
+	if err != nil {
+		return account, err
 	}
 	if maxAge < 0 {
 		maxAge = 10 * time.Minute
 	}
 	wallNow := time.Now()
-	if account.TrafficUsed > 0 && !account.UpdatedAt.IsZero() && sameCDTBillingMonthCST(account.UpdatedAt, wallNow) {
+	if account.TrafficUsed > 0 && !account.UpdatedAt.IsZero() && provider.SameBillingMonth(account.Provider, account.UpdatedAt, wallNow) {
 		age := time.Since(account.UpdatedAt)
 		if age >= 0 && age < maxAge {
 			return account, nil
@@ -1341,8 +1748,17 @@ func (e *Engine) refreshTrafficForReport(ctx context.Context, account domain.Acc
 	// A monitor job may have refreshed the account while this report waited
 	// for its per-account lock.
 	latest, err := e.store.GetAccount(ctx, account.ID)
+	if err == nil {
+		enabled, enErr = e.IsProviderEnabled(ctx, latest.Provider)
+		if enErr != nil {
+			return latest, enErr
+		}
+		if !enabled {
+			return latest, fmt.Errorf("%w: %s 扩展已停用", provider.ErrDisabled, provider.DisplayName(latest.Provider))
+		}
+	}
 	wallNow = time.Now()
-	if err == nil && latest.TrafficUsed > 0 && !latest.UpdatedAt.IsZero() && sameCDTBillingMonthCST(latest.UpdatedAt, wallNow) {
+	if err == nil && latest.TrafficUsed > 0 && !latest.UpdatedAt.IsZero() && provider.SameBillingMonth(latest.Provider, latest.UpdatedAt, wallNow) {
 		age := time.Since(latest.UpdatedAt)
 		if age >= 0 && age < maxAge {
 			return latest, nil
@@ -1350,7 +1766,7 @@ func (e *Engine) refreshTrafficForReport(ctx context.Context, account domain.Acc
 	}
 
 	clearStaleMonth := func(a domain.Account) domain.Account {
-		if !a.UpdatedAt.IsZero() && !sameCDTBillingMonthCST(a.UpdatedAt, time.Now()) {
+		if !a.UpdatedAt.IsZero() && !provider.SameBillingMonth(a.Provider, a.UpdatedAt, time.Now()) {
 			a.TrafficUsed = 0
 			a.UpdatedAt = time.Time{}
 		}
@@ -1360,29 +1776,25 @@ func (e *Engine) refreshTrafficForReport(ctx context.Context, account domain.Acc
 	if err != nil {
 		return clearStaleMonth(account), err
 	}
-	type trafficAtProvider interface {
-		GetTrafficAt(ctx context.Context, account domain.Account, secret string) (float64, time.Time, error)
-	}
+	reqStartedAt := time.Now().UTC()
+	reading, err := client.GetUsage(ctx, account, secret, provider.UsageOptions{})
 	var traffic float64
-	var reqStartedAt time.Time
-	if tp, ok := e.provider.(trafficAtProvider); ok {
-		traffic, reqStartedAt, err = tp.GetTrafficAt(ctx, account, secret)
-		if err == nil && reqStartedAt.IsZero() {
-			reqStartedAt = time.Now().UTC()
+	if err == nil {
+		traffic = reading.UsedGB
+		if reading.At.IsZero() {
+			reading.At = reqStartedAt
+		} else {
+			reqStartedAt = reading.At
 		}
-	} else {
-		reqStartedAt = time.Now().UTC()
-		traffic, err = e.provider.GetTraffic(ctx, account, secret)
-		if err == nil && !sameCDTBillingMonthCST(reqStartedAt, time.Now()) {
-			err = errors.New("CDT traffic query straddled billing month boundary")
+		if !provider.SameBillingMonth(account.Provider, reqStartedAt, time.Now()) {
+			err = errors.New("流量样本来自上一个账期月")
+		} else if ledgerErr := e.validateDailyLedger(ctx, account, reading); ledgerErr != nil {
+			err = ledgerErr
 		}
 	}
 	if err != nil {
 		_ = e.store.AddLog(ctx, "error", fmt.Sprintf("日报流量查询失败 [%s]: %v", masked(account.AccessKeyID), err))
 		return clearStaleMonth(account), err
-	}
-	if !sameCDTBillingMonthCST(reqStartedAt, time.Now()) {
-		return clearStaleMonth(account), errors.New("CDT traffic sample is from previous billing month")
 	}
 	updated, err := e.store.UpdateTrafficForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, reqStartedAt)
 	if err != nil {
@@ -1394,7 +1806,11 @@ func (e *Engine) refreshTrafficForReport(ctx context.Context, account domain.Acc
 		}
 		return clearStaleMonth(account), nil
 	}
-	_, _ = e.store.AddTrafficStatsForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, now)
+	if provider.CapabilitiesForAccount(account).QuotaScope == "instance" {
+		_, _ = e.store.AddTrafficHourlyForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, now)
+	} else {
+		_, _ = e.store.AddTrafficStatsForAccount(ctx, account.ID, account.AccessKeyID, account.RegionID, account.InstanceID, traffic, now)
+	}
 	account.TrafficUsed = traffic
 	account.UpdatedAt = reqStartedAt
 	return account, nil
@@ -1487,8 +1903,10 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 	}
 	preview := len(notificationPreview) > 0 && notificationPreview[0] != nil
 	if preview {
-		for _, channel := range []string{"email", "telegram", "webhook"} {
-			config = applyNotificationPreview(config, channel, *notificationPreview[0])
+		for _, spec := range domain.NotificationChannelSpecs() {
+			if spec.MergePreview != nil {
+				spec.MergePreview(&config.Notifications, *notificationPreview[0])
+			}
 		}
 	}
 	if !force && !config.EnableDailyReport {
@@ -1513,6 +1931,13 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 		remaining := 0
 		for _, acc := range config.Accounts {
 			if selected[acc.ID] && !usesSimpleSchedule(acc) && (acc.DailyReport == nil || *acc.DailyReport) {
+				enabled, enErr := e.IsProviderEnabled(ctx, acc.Provider)
+				if enErr != nil {
+					return "", enErr
+				}
+				if !enabled {
+					continue
+				}
 				targetID = acc.ID
 				remaining++
 			}
@@ -1533,11 +1958,18 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 		if targetAcc == nil {
 			return "account not found", nil
 		}
+		enabled, enErr := e.IsProviderEnabled(ctx, targetAcc.Provider)
+		if enErr != nil {
+			return "", enErr
+		}
+		if !enabled {
+			return "", fmt.Errorf("%w: %s 扩展已停用，无法生成该实例日报", provider.ErrDisabled, provider.DisplayName(targetAcc.Provider))
+		}
 		if !force && targetAcc.DailyReport != nil && !*targetAcc.DailyReport {
 			return "daily report disabled for this account", nil
 		}
 		refreshed, refreshErr := e.refreshTrafficForDailyReport(ctx, *targetAcc, now, time.Duration(config.APIInterval)*time.Second, force)
-		if refreshErr != nil && usesSimpleSchedule(*targetAcc) && !force {
+		if refreshErr != nil && (errors.Is(refreshErr, provider.ErrDisabled) || (usesSimpleSchedule(*targetAcc) && !force)) {
 			return "", fmt.Errorf("refresh scheduled report traffic: %w", refreshErr)
 		}
 		*targetAcc = refreshed
@@ -1557,8 +1989,9 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 		}
 		var monthlyCost *float64
 		var balance *float64
-		if config.EnableBilling {
-			var bal aliyun.BillingBalance
+		showBilling := config.EnableBilling && provider.CapabilitiesForAccount(*targetAcc).BalanceQuery
+		if showBilling {
+			var bal domain.BillingBalance
 			if ok, _ := e.store.BillingCache(ctx, targetAcc.ID, "balance", "", 7*24*time.Hour, &bal); ok {
 				val := bal.Amount
 				balance = &val
@@ -1566,21 +1999,22 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 					currency = "$"
 				}
 			}
-			var bill aliyun.BillingBill
+			var bill domain.BillingBill
 			if ok, _ := e.store.BillingCache(ctx, targetAcc.ID, "instance_bill", now.Format("2006-01"), 7*24*time.Hour, &bill); ok {
 				val := bill.TotalCost
 				monthlyCost = &val
 			}
 		}
 
+		quota := effectiveQuota(*targetAcc)
 		var sb strings.Builder
 		sb.WriteString("【CDT Monitor · 实例流量与账单日报】\n")
 		sb.WriteString(fmt.Sprintf("📅 统计日期：%s (%s)\n", dateStr, config.Timezone))
-		sb.WriteString(fmt.Sprintf("🖥️ 实例名称：%s (%s / %s)\n", instName, RegionName(targetAcc.RegionID), masked(targetAcc.AccessKeyID)))
+		sb.WriteString(fmt.Sprintf("🖥️ 实例名称：%s (%s / %s)\n", instName, provider.RegionName(targetAcc.Provider, targetAcc.RegionID), masked(targetAcc.AccessKeyID)))
 		sb.WriteString(fmt.Sprintf("⏱️ 运行模式：%s\n", periodDesc))
 		sb.WriteString(fmt.Sprintf("📊 消耗流量：%s\n", formatTrafficGB(consumed)))
-		sb.WriteString(fmt.Sprintf("📈 当月累计：%s / %.0f GB (%.2f%%)\n", formatTrafficGB(targetAcc.TrafficUsed), targetAcc.MaxTraffic, usagePercent(targetAcc.TrafficUsed, targetAcc.MaxTraffic)))
-		if config.EnableBilling {
+		sb.WriteString(fmt.Sprintf("📈 当月累计：%s / %.0f GB (%.2f%%)\n", formatTrafficGB(targetAcc.TrafficUsed), quota, usagePercent(targetAcc.TrafficUsed, quota)))
+		if showBilling {
 			costText := "待同步"
 			if monthlyCost != nil {
 				costText = fmt.Sprintf("%s%.2f", currency, *monthlyCost)
@@ -1598,9 +2032,9 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 			"实例名称": instName,
 			"运行模式": periodDesc,
 			"消耗流量": formatTrafficGB(consumed),
-			"当月累计": fmt.Sprintf("%s / %.0f GB", formatTrafficGB(targetAcc.TrafficUsed), targetAcc.MaxTraffic),
+			"当月累计": fmt.Sprintf("%s / %.0f GB", formatTrafficGB(targetAcc.TrafficUsed), quota),
 		}
-		if config.EnableBilling {
+		if showBilling {
 			if monthlyCost != nil {
 				fields["本月费用"] = fmt.Sprintf("%s%.2f", currency, *monthlyCost)
 			}
@@ -1630,8 +2064,17 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 
 	var items []instanceReportItem
 	var excludedCount int
+	var disabledCount int
 	for _, acc := range config.Accounts {
 		if selected != nil && (!selected[acc.ID] || usesSimpleSchedule(acc)) {
+			continue
+		}
+		enabled, enErr := e.IsProviderEnabled(ctx, acc.Provider)
+		if enErr != nil {
+			return "", enErr
+		}
+		if !enabled {
+			disabledCount++
 			continue
 		}
 		if acc.DailyReport != nil && !*acc.DailyReport {
@@ -1639,6 +2082,10 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 			continue
 		}
 		refreshed, refreshErr := e.refreshTrafficForDailyReport(ctx, acc, now, time.Duration(config.APIInterval)*time.Second, force)
+		if errors.Is(refreshErr, provider.ErrDisabled) {
+			disabledCount++
+			continue
+		}
 		if refreshErr != nil && usesSimpleSchedule(acc) && !force {
 			return "", fmt.Errorf("refresh scheduled report traffic: %w", refreshErr)
 		}
@@ -1656,8 +2103,8 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 		if acc.SiteType == "international" {
 			item.currency = "$"
 		}
-		if config.EnableBilling {
-			var bal aliyun.BillingBalance
+		if config.EnableBilling && provider.CapabilitiesForAccount(acc).BalanceQuery {
+			var bal domain.BillingBalance
 			if ok, _ := e.store.BillingCache(ctx, acc.ID, "balance", "", 7*24*time.Hour, &bal); ok {
 				val := bal.Amount
 				item.balance = &val
@@ -1665,7 +2112,7 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 					item.currency = "$"
 				}
 			}
-			var bill aliyun.BillingBill
+			var bill domain.BillingBill
 			if ok, _ := e.store.BillingCache(ctx, acc.ID, "instance_bill", now.Format("2006-01"), 7*24*time.Hour, &bill); ok {
 				val := bill.TotalCost
 				item.monthlyCost = &val
@@ -1675,6 +2122,11 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 	}
 
 	if len(items) == 0 {
+		if disabledCount > 0 && excludedCount == 0 {
+			msg := "目标实例所属扩展已停用，未发送日报"
+			_ = e.store.AddLog(ctx, "info", msg)
+			return msg, nil
+		}
 		if selected != nil {
 			msg := "该时段没有可生成日报的实例，未发送日报"
 			_ = e.store.AddLog(ctx, "info", msg)
@@ -1694,7 +2146,7 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 	maxValidTime := time.Now().UTC().Add(time.Minute)
 	windowLatest := make(map[string]time.Time, len(items))
 	for _, it := range items {
-		scope := trafficScopeKey(it.account.AccessKeyID, it.account.RegionID)
+		scope := provider.TrafficScopeKey(it.account)
 		if scope == "" {
 			scope = fmt.Sprintf("account:%d", it.account.ID)
 		}
@@ -1716,15 +2168,16 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 	hasBalance := false
 
 	for _, it := range items {
-		scope := trafficScopeKey(it.account.AccessKeyID, it.account.RegionID)
+		scope := provider.TrafficScopeKey(it.account)
 		if scope == "" {
 			scope = fmt.Sprintf("account:%d", it.account.ID)
 		}
 		monthSummaries = append(monthSummaries, domain.AccountSummary{
 			ID:           it.account.ID,
 			TrafficScope: scope,
+			Provider:     provider.NormalizeProvider(it.account.Provider),
 			FlowUsed:     it.account.TrafficUsed,
-			FlowTotal:    it.account.MaxTraffic,
+			FlowTotal:    effectiveQuota(it.account),
 			LastUpdated:  it.account.UpdatedAt,
 		})
 		windowKey := scope + "\x00" + it.periodDesc
@@ -1816,11 +2269,12 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 		if instName == "" {
 			instName = masked(it.account.AccessKeyID)
 		}
-		sb.WriteString(fmt.Sprintf("%d. %s (%s / %s)\n", idx+1, instName, RegionName(it.account.RegionID), masked(it.account.AccessKeyID)))
+		sb.WriteString(fmt.Sprintf("%d. %s (%s / %s)\n", idx+1, instName, provider.RegionName(it.account.Provider, it.account.RegionID), masked(it.account.AccessKeyID)))
 		sb.WriteString(fmt.Sprintf("   • 运行模式：%s\n", it.periodDesc))
 		sb.WriteString(fmt.Sprintf("   • 消耗流量：%s\n", formatTrafficGB(it.consumed)))
-		sb.WriteString(fmt.Sprintf("   • 当月累计：%s / %.0f GB (%.2f%%)\n", formatTrafficGB(it.account.TrafficUsed), it.account.MaxTraffic, usagePercent(it.account.TrafficUsed, it.account.MaxTraffic)))
-		if config.EnableBilling {
+		quota := effectiveQuota(it.account)
+		sb.WriteString(fmt.Sprintf("   • 当月累计：%s / %.0f GB (%.2f%%)\n", formatTrafficGB(it.account.TrafficUsed), quota, usagePercent(it.account.TrafficUsed, quota)))
+		if config.EnableBilling && provider.CapabilitiesForAccount(it.account).BalanceQuery {
 			costText := "待同步"
 			if it.monthlyCost != nil {
 				costText = fmt.Sprintf("%s%.2f", it.currency, *it.monthlyCost)
@@ -1870,11 +2324,12 @@ func (e *Engine) generateAndSendDailyReportSelected(ctx context.Context, force b
 			instName = masked(it.account.AccessKeyID)
 		}
 		billDetail := ""
-		if config.EnableBilling && it.monthlyCost != nil {
+		if config.EnableBilling && provider.CapabilitiesForAccount(it.account).BalanceQuery && it.monthlyCost != nil {
 			billDetail = fmt.Sprintf(" | 费用: %s%.2f", it.currency, *it.monthlyCost)
 		}
+		quota := effectiveQuota(it.account)
 		fields[fmt.Sprintf("实例%d [%s]", idx+1, instName)] = fmt.Sprintf("消耗: %s (%s) | 累计: %s/%.0f GB%s",
-			formatTrafficGB(it.consumed), it.periodDesc, formatTrafficGB(it.account.TrafficUsed), it.account.MaxTraffic, billDetail)
+			formatTrafficGB(it.consumed), it.periodDesc, formatTrafficGB(it.account.TrafficUsed), quota, billDetail)
 	}
 
 	title := fmt.Sprintf("CDT Monitor · 每日流量与账单日报 (%s)", dateStr)

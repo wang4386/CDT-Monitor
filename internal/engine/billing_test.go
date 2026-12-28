@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wang4386/CDT-Monitor/internal/aliyun"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
 	"github.com/wang4386/CDT-Monitor/internal/notify"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/store"
 )
 
@@ -26,28 +26,34 @@ func TestUsesSimpleScheduleByMode(t *testing.T) {
 	}
 }
 
-func (billingTestProvider) GetTraffic(context.Context, domain.Account, string) (float64, error) {
-	return 1.25, nil
+func (billingTestProvider) ID() string { return domain.ProviderAliyunCDT }
+
+func (billingTestProvider) GetUsage(context.Context, domain.Account, string, provider.UsageOptions) (domain.UsageReading, error) {
+	return domain.UsageReading{UsedGB: 1.25, OutGB: 1.25, At: time.Now().UTC()}, nil
 }
 
 func (billingTestProvider) GetInstanceStatus(context.Context, domain.Account, string) (string, error) {
 	return domain.StatusRunning, nil
 }
 
-func (billingTestProvider) GetInstanceDetails(context.Context, domain.Account, string) (aliyun.InstanceDetails, error) {
-	return aliyun.InstanceDetails{Status: domain.StatusRunning, PublicIP: "203.0.113.10"}, nil
+func (billingTestProvider) GetInstanceDetails(context.Context, domain.Account, string) (domain.InstanceDetails, error) {
+	return domain.InstanceDetails{Status: domain.StatusRunning, PublicIP: "203.0.113.10"}, nil
 }
 
 func (billingTestProvider) ControlInstance(context.Context, domain.Account, string, string, string) error {
 	return nil
 }
 
-func (billingTestProvider) GetAccountBalance(context.Context, domain.Account, string) (aliyun.BillingBalance, error) {
-	return aliyun.BillingBalance{Amount: 123.45, Currency: "CNY"}, nil
+func (billingTestProvider) GetAccountBalance(context.Context, domain.Account, string) (domain.BillingBalance, error) {
+	return domain.BillingBalance{Amount: 123.45, Currency: "CNY"}, nil
 }
 
-func (billingTestProvider) GetInstanceBill(context.Context, domain.Account, string, string) (aliyun.BillingBill, error) {
-	return aliyun.BillingBill{TotalCost: 23.456}, nil
+func (billingTestProvider) GetInstanceBill(context.Context, domain.Account, string, string) (domain.BillingBill, error) {
+	return domain.BillingBill{TotalCost: 23.456}, nil
+}
+
+func (billingTestProvider) RotateIP(context.Context, domain.Account, string) (domain.RotatedIP, error) {
+	return domain.RotatedIP{}, provider.ErrUnsupported
 }
 
 func TestProcessAccountFetchesMissingBillingCache(t *testing.T) {
@@ -78,16 +84,16 @@ func TestProcessAccountFetchesMissingBillingCache(t *testing.T) {
 		t.Fatalf("accounts=%v err=%v", accounts, err)
 	}
 
-	engine := New(st, billingTestProvider{}, notify.New(), slog.Default(), 1)
+	engine := New(st, provider.NewRegistry(billingTestProvider{}), notify.New(), slog.Default(), 1)
 	if _, err = engine.processAccount(ctx, accounts[0].ID, false); err != nil {
 		t.Fatal(err)
 	}
 
-	var balance aliyun.BillingBalance
+	var balance domain.BillingBalance
 	if ok, err := st.BillingCache(ctx, accounts[0].ID, "balance", "", time.Hour, &balance); err != nil || !ok || balance.Amount != 123.45 {
 		t.Fatalf("balance cache ok=%v value=%#v err=%v", ok, balance, err)
 	}
-	var bill aliyun.BillingBill
+	var bill domain.BillingBill
 	if ok, err := st.BillingCache(ctx, accounts[0].ID, "instance_bill", time.Now().Format("2006-01"), time.Hour, &bill); err != nil || !ok || bill.TotalCost != 23.456 {
 		t.Fatalf("bill cache ok=%v value=%#v err=%v", ok, bill, err)
 	}

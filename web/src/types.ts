@@ -1,10 +1,46 @@
+export type ProviderCapabilities = {
+  traffic_monitor: boolean
+  quota_scope: 'account' | 'instance'
+  balance_query: boolean
+  instance_power: boolean
+  scheduled_power: boolean
+  spot_keep_alive: boolean
+  threshold_stop: boolean
+  dns_linkage: boolean
+  usage_split_in_out: boolean
+  ip_rotate: boolean
+  period_label: string
+  quota_unit: string
+}
+
+export type ProviderRegion = { value: string; label: string }
+
+export type ProviderMeta = {
+  id: string
+  name: string
+  enabled?: boolean
+  capabilities: ProviderCapabilities
+  credentials: { key: string; label: string; secret: boolean; placeholder?: string }[]
+  regions: ProviderRegion[]
+  instance_label: string
+  instance_placeholder: string
+  site_type_enabled: boolean
+  shutdown_mode_enabled: boolean
+  quota_mode: 'manual' | 'auto'
+}
+
 export type Account = {
   id: number
+  provider?: string
   access_key_id: string
   access_key_secret?: string
   secret_configured: boolean
   region_id: string
   instance_id: string
+  static_ip?: boolean
+  auto_quota?: number
+  traffic_in?: number
+  traffic_out?: number
   public_ip?: string
   public_ipv6?: string
   max_traffic: number
@@ -54,6 +90,11 @@ export type Config = {
   daily_report_time: string
   notifications: {
     email: { enabled: boolean; to: string; host: string; port: number; username: string; password?: string; password_configured: boolean; security: string }
+    wxpusher: { enabled: boolean; mode: 'spt' | 'app'; spt?: string; spt_configured: boolean; app_token?: string; app_token_configured: boolean; uids: string }
+    gotify: { enabled: boolean; server_url: string; token?: string; token_configured: boolean; priority?: number }
+    bark: { enabled: boolean; server_url: string; device_key?: string; device_key_configured: boolean; group: string; sound: string; level: string }
+    dingtalk: { enabled: boolean; access_token?: string; access_token_configured: boolean; secret?: string; secret_configured: boolean }
+    wecom: { enabled: boolean; key?: string; key_configured: boolean }
     telegram: { enabled: boolean; token?: string; token_configured: boolean; chat_id: string; proxy_type: string; proxy_url: string; proxy_ip: string; proxy_port: string; proxy_user: string; proxy_pass?: string; proxy_password_configured: boolean }
     webhook: { enabled: boolean; url: string; method: string; request_type: string; headers?: string; body: string; provider?: string; secret?: string; secret_configured?: boolean }
   }
@@ -63,6 +104,8 @@ export type Config = {
 
 export type AccountSummary = {
   id: number
+  provider?: string
+  capabilities?: ProviderCapabilities
   account: string
   traffic_scope?: string
   remark: string
@@ -70,6 +113,10 @@ export type AccountSummary = {
   region_name: string
   flow_total: number
   flow_used: number
+  traffic_in?: number
+  traffic_out?: number
+  static_ip?: boolean
+  monitored_pool?: string
   percentage: number
   threshold: number
   over_threshold: boolean
@@ -81,6 +128,7 @@ export type AccountSummary = {
   ip_updated_at?: string
   last_updated: string
   stale: boolean
+  extension_disabled?: boolean
   monthly_cost?: number
   balance?: number
   currency?: string
@@ -105,6 +153,7 @@ export type SystemInfo = { version: string; commit: string; built_at: string; re
 
 export const emptyAccount = (): Account => ({
   id: 0,
+  provider: 'aliyun_cdt',
   access_key_id: '',
   access_key_secret: '',
   secret_configured: false,
@@ -136,6 +185,11 @@ export const defaultConfig = (): Config => ({
   daily_report_time: '22:00',
   notifications: {
     email: { enabled: false, to: '', host: '', port: 465, username: '', password: '', password_configured: false, security: 'ssl' },
+    wxpusher: { enabled: false, mode: 'spt', spt: '', spt_configured: false, app_token: '', app_token_configured: false, uids: '' },
+    gotify: { enabled: false, server_url: '', token: '', token_configured: false, priority: undefined },
+    bark: { enabled: false, server_url: '', device_key: '', device_key_configured: false, group: 'CDT Monitor', sound: '', level: '' },
+    dingtalk: { enabled: false, access_token: '', access_token_configured: false, secret: '', secret_configured: false },
+    wecom: { enabled: false, key: '', key_configured: false },
     telegram: { enabled: false, token: '', token_configured: false, chat_id: '', proxy_type: 'none', proxy_url: '', proxy_ip: '', proxy_port: '', proxy_user: '', proxy_pass: '', proxy_password_configured: false },
     webhook: { enabled: false, url: '', method: 'GET', request_type: 'JSON', headers: '', body: '', provider: 'generic', secret: '', secret_configured: false },
   },

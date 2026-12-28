@@ -68,8 +68,10 @@ func Open(dataDir string) (*Store, error) {
 
 func (s *Store) recoverInterruptedWork(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `
+UPDATE jobs SET status='failed', error='interrupted before completion', unique_key=NULL, locked_at=0, updated_at=unixepoch()
+WHERE status='running' AND locked_at < unixepoch()-180 AND attempts >= max_attempts;
 UPDATE jobs SET status='queued', locked_at=0, available_at=unixepoch(), updated_at=unixepoch()
-WHERE status='running' AND locked_at < unixepoch()-120;
+WHERE status='running' AND locked_at < unixepoch()-180 AND attempts < max_attempts;
 UPDATE notification_outbox SET status='queued', available_at=unixepoch(), updated_at=unixepoch()
 WHERE status='sending' AND updated_at < unixepoch()-120;
 `)

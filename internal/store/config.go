@@ -9,21 +9,26 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wang4386/CDT-Monitor/internal/aliyun"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/security"
 )
 
 const minAPIIntervalSeconds = 30
 
-var sensitiveSettings = map[string]bool{
-	"notify_password":        true,
-	"notify_tg_token":        true,
-	"notify_tg_proxy_pass":   true,
-	"notify_wh_headers":      true,
-	"notify_wh_secret":       true,
-	"backup_webdav_password": true,
-	"backup_ftp_password":    true,
+var sensitiveSettings = buildSensitiveSettings()
+
+func buildSensitiveSettings() map[string]bool {
+	keys := map[string]bool{
+		"backup_webdav_password": true,
+		"backup_ftp_password":    true,
+	}
+	for _, spec := range domain.NotificationChannelSpecs() {
+		for _, key := range spec.SensitiveKeys {
+			keys[key] = true
+		}
+	}
+	return keys
 }
 
 func boolSetting(settings map[string]string, key string, fallback bool) bool {
@@ -44,6 +49,25 @@ func intSetting(settings map[string]string, key string, fallback int) int {
 		return fallback
 	}
 	return parsed
+}
+
+func optionalIntSetting(settings map[string]string, key string) *int {
+	value := strings.TrimSpace(settings[key])
+	if value == "" {
+		return nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return nil
+	}
+	return &parsed
+}
+
+func formatOptionalInt(value *int) string {
+	if value == nil {
+		return ""
+	}
+	return strconv.Itoa(*value)
 }
 
 func (s *Store) getSettings(ctx context.Context) (map[string]string, error) {
@@ -85,6 +109,18 @@ func (s *Store) GetConfig(ctx context.Context) (domain.Config, error) {
 	if apiInterval < minAPIIntervalSeconds {
 		apiInterval = minAPIIntervalSeconds
 	}
+	wxPusherMode := strings.TrimSpace(settings["notify_wxpusher_mode"])
+	if wxPusherMode == "" {
+		wxPusherMode = domain.WxPusherModeSPT
+	}
+	barkServerURL := strings.TrimSpace(settings["notify_bark_server_url"])
+	if barkServerURL == "" {
+		barkServerURL = domain.DefaultBarkServerURL
+	}
+	barkGroup := strings.TrimSpace(settings["notify_bark_group"])
+	if barkGroup == "" {
+		barkGroup = domain.DefaultBarkGroup
+	}
 	config := domain.Config{
 		TrafficThreshold:   intSetting(settings, "traffic_threshold", 95),
 		EnableScheduleMail: boolSetting(settings, "enable_schedule_email", false),
@@ -116,6 +152,9 @@ func (s *Store) GetConfig(ctx context.Context) (domain.Config, error) {
 		},
 		Notifications: domain.NotificationConfig{
 			Email: domain.EmailConfig{
+				// Keep missing notify_email_enabled defaulting to true to preserve
+				// legacy databases that configured SMTP before the toggle existed.
+				// Fresh installs via the UI explicitly save "false".
 				Enabled:            boolSetting(settings, "notify_email_enabled", true),
 				To:                 valueOr(settings, "notify_email", ""),
 				Host:               valueOr(settings, "notify_host", ""),
@@ -137,6 +176,43 @@ func (s *Store) GetConfig(ctx context.Context) (domain.Config, error) {
 				ProxyUser:       valueOr(settings, "notify_tg_proxy_user", ""),
 				ProxyPass:       valueOr(settings, "notify_tg_proxy_pass", ""),
 				ProxyConfigured: settings["notify_tg_proxy_pass"] != "",
+			},
+			WxPusher: domain.WxPusherConfig{
+				Enabled:            boolSetting(settings, "notify_wxpusher_enabled", false),
+				Mode:               wxPusherMode,
+				SPT:                settings["notify_wxpusher_spt"],
+				SPTConfigured:      settings["notify_wxpusher_spt"] != "",
+				AppToken:           settings["notify_wxpusher_app_token"],
+				AppTokenConfigured: settings["notify_wxpusher_app_token"] != "",
+				UIDs:               settings["notify_wxpusher_uids"],
+			},
+			Gotify: domain.GotifyConfig{
+				Enabled:         boolSetting(settings, "notify_gotify_enabled", false),
+				ServerURL:       strings.TrimSpace(settings["notify_gotify_server_url"]),
+				Token:           settings["notify_gotify_token"],
+				TokenConfigured: settings["notify_gotify_token"] != "",
+				Priority:        optionalIntSetting(settings, "notify_gotify_priority"),
+			},
+			Bark: domain.BarkConfig{
+				Enabled:             boolSetting(settings, "notify_bark_enabled", false),
+				ServerURL:           barkServerURL,
+				DeviceKey:           settings["notify_bark_device_key"],
+				DeviceKeyConfigured: settings["notify_bark_device_key"] != "",
+				Group:               barkGroup,
+				Sound:               strings.TrimSpace(settings["notify_bark_sound"]),
+				Level:               strings.TrimSpace(settings["notify_bark_level"]),
+			},
+			DingTalk: domain.DingTalkConfig{
+				Enabled:               boolSetting(settings, "notify_dingtalk_enabled", false),
+				AccessToken:           settings["notify_dingtalk_access_token"],
+				AccessTokenConfigured: settings["notify_dingtalk_access_token"] != "",
+				Secret:                settings["notify_dingtalk_secret"],
+				SecretConfigured:      settings["notify_dingtalk_secret"] != "",
+			},
+			WeCom: domain.WeComConfig{
+				Enabled:       boolSetting(settings, "notify_wecom_enabled", false),
+				Key:           settings["notify_wecom_key"],
+				KeyConfigured: settings["notify_wecom_key"] != "",
 			},
 			Webhook: domain.WebhookConfig{
 				Enabled:          boolSetting(settings, "notify_wh_enabled", false),
@@ -201,6 +277,13 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 	if config.Timezone == "" {
 		config.Timezone = "Asia/Shanghai"
 	}
+	for _, spec := range domain.NotificationChannelSpecs() {
+		if spec.Validate != nil {
+			if err := spec.Validate(config.Notifications); err != nil {
+				return err
+			}
+		}
+	}
 	if setup && len(config.AdminPassword) < 10 {
 		return errors.New("administrator password must be at least 10 characters")
 	}
@@ -219,46 +302,59 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 		}
 
 		values := map[string]string{
-			"traffic_threshold":       strconv.Itoa(config.TrafficThreshold),
-			"enable_schedule_email":   strconv.FormatBool(config.EnableScheduleMail),
-			"shutdown_mode":           config.ShutdownMode,
-			"threshold_action":        config.ThresholdAction,
-			"keep_alive":              strconv.FormatBool(config.KeepAlive),
-			"api_interval":            strconv.Itoa(config.APIInterval),
-			"enable_billing":          strconv.FormatBool(config.EnableBilling),
-			"timezone":                config.Timezone,
-			"enable_daily_report":     strconv.FormatBool(config.EnableDailyReport),
-			"daily_report_time":       config.DailyReportTime,
-			"notify_email_enabled":    strconv.FormatBool(config.Notifications.Email.Enabled),
-			"notify_email":            config.Notifications.Email.To,
-			"notify_host":             config.Notifications.Email.Host,
-			"notify_port":             strconv.Itoa(config.Notifications.Email.Port),
-			"notify_username":         config.Notifications.Email.Username,
-			"notify_secure":           config.Notifications.Email.Security,
-			"notify_tg_enabled":       strconv.FormatBool(config.Notifications.Telegram.Enabled),
-			"notify_tg_chat_id":       config.Notifications.Telegram.ChatID,
-			"notify_tg_proxy_type":    config.Notifications.Telegram.ProxyType,
-			"notify_tg_proxy_url":     config.Notifications.Telegram.ProxyURL,
-			"notify_tg_proxy_ip":      config.Notifications.Telegram.ProxyIP,
-			"notify_tg_proxy_port":    config.Notifications.Telegram.ProxyPort,
-			"notify_tg_proxy_user":    config.Notifications.Telegram.ProxyUser,
-			"notify_wh_enabled":       strconv.FormatBool(config.Notifications.Webhook.Enabled),
-			"notify_wh_url":           config.Notifications.Webhook.URL,
-			"notify_wh_method":        config.Notifications.Webhook.Method,
-			"notify_wh_request_type":  config.Notifications.Webhook.Type,
-			"notify_wh_body":          config.Notifications.Webhook.Body,
-			"notify_wh_provider":      config.Notifications.Webhook.Provider,
-			"backup_webdav_enabled":   strconv.FormatBool(config.Backup.WebDAVEnabled),
-			"backup_webdav_url":       config.Backup.WebDAVURL,
-			"backup_webdav_dir":       config.Backup.WebDAVDir,
-			"backup_webdav_username":  config.Backup.WebDAVUsername,
-			"backup_ftp_enabled":      strconv.FormatBool(config.Backup.FTPEnabled),
-			"backup_ftp_host":         config.Backup.FTPHost,
-			"backup_ftp_dir":          config.Backup.FTPDir,
-			"backup_ftp_username":     config.Backup.FTPUsername,
-			"backup_schedule_enabled": strconv.FormatBool(config.Backup.ScheduleEnabled),
-			"backup_schedule_time":    config.Backup.ScheduleTime,
-			"backup_retention":        strconv.Itoa(config.Backup.Retention),
+			"traffic_threshold":        strconv.Itoa(config.TrafficThreshold),
+			"enable_schedule_email":    strconv.FormatBool(config.EnableScheduleMail),
+			"shutdown_mode":            config.ShutdownMode,
+			"threshold_action":         config.ThresholdAction,
+			"keep_alive":               strconv.FormatBool(config.KeepAlive),
+			"api_interval":             strconv.Itoa(config.APIInterval),
+			"enable_billing":           strconv.FormatBool(config.EnableBilling),
+			"timezone":                 config.Timezone,
+			"enable_daily_report":      strconv.FormatBool(config.EnableDailyReport),
+			"daily_report_time":        config.DailyReportTime,
+			"notify_email_enabled":     strconv.FormatBool(config.Notifications.Email.Enabled),
+			"notify_email":             config.Notifications.Email.To,
+			"notify_host":              config.Notifications.Email.Host,
+			"notify_port":              strconv.Itoa(config.Notifications.Email.Port),
+			"notify_username":          config.Notifications.Email.Username,
+			"notify_secure":            config.Notifications.Email.Security,
+			"notify_tg_enabled":        strconv.FormatBool(config.Notifications.Telegram.Enabled),
+			"notify_tg_chat_id":        config.Notifications.Telegram.ChatID,
+			"notify_tg_proxy_type":     config.Notifications.Telegram.ProxyType,
+			"notify_tg_proxy_url":      config.Notifications.Telegram.ProxyURL,
+			"notify_tg_proxy_ip":       config.Notifications.Telegram.ProxyIP,
+			"notify_tg_proxy_port":     config.Notifications.Telegram.ProxyPort,
+			"notify_tg_proxy_user":     config.Notifications.Telegram.ProxyUser,
+			"notify_wxpusher_enabled":  strconv.FormatBool(config.Notifications.WxPusher.Enabled),
+			"notify_wxpusher_mode":     config.Notifications.WxPusher.EffectiveMode(),
+			"notify_wxpusher_uids":     strings.TrimSpace(config.Notifications.WxPusher.UIDs),
+			"notify_gotify_enabled":    strconv.FormatBool(config.Notifications.Gotify.Enabled),
+			"notify_gotify_server_url": strings.TrimSpace(config.Notifications.Gotify.ServerURL),
+			"notify_gotify_priority":   formatOptionalInt(config.Notifications.Gotify.Priority),
+			"notify_bark_enabled":      strconv.FormatBool(config.Notifications.Bark.Enabled),
+			"notify_bark_server_url":   strings.TrimSpace(config.Notifications.Bark.ServerURL),
+			"notify_bark_group":        strings.TrimSpace(config.Notifications.Bark.Group),
+			"notify_bark_sound":        strings.TrimSpace(config.Notifications.Bark.Sound),
+			"notify_bark_level":        strings.TrimSpace(config.Notifications.Bark.Level),
+			"notify_dingtalk_enabled":  strconv.FormatBool(config.Notifications.DingTalk.Enabled),
+			"notify_wecom_enabled":     strconv.FormatBool(config.Notifications.WeCom.Enabled),
+			"notify_wh_enabled":        strconv.FormatBool(config.Notifications.Webhook.Enabled),
+			"notify_wh_url":            config.Notifications.Webhook.URL,
+			"notify_wh_method":         config.Notifications.Webhook.Method,
+			"notify_wh_request_type":   config.Notifications.Webhook.Type,
+			"notify_wh_body":           config.Notifications.Webhook.Body,
+			"notify_wh_provider":       config.Notifications.Webhook.Provider,
+			"backup_webdav_enabled":    strconv.FormatBool(config.Backup.WebDAVEnabled),
+			"backup_webdav_url":        config.Backup.WebDAVURL,
+			"backup_webdav_dir":        config.Backup.WebDAVDir,
+			"backup_webdav_username":   config.Backup.WebDAVUsername,
+			"backup_ftp_enabled":       strconv.FormatBool(config.Backup.FTPEnabled),
+			"backup_ftp_host":          config.Backup.FTPHost,
+			"backup_ftp_dir":           config.Backup.FTPDir,
+			"backup_ftp_username":      config.Backup.FTPUsername,
+			"backup_schedule_enabled":  strconv.FormatBool(config.Backup.ScheduleEnabled),
+			"backup_schedule_time":     config.Backup.ScheduleTime,
+			"backup_retention":         strconv.Itoa(config.Backup.Retention),
 		}
 		for key, value := range values {
 			if err := putSettingTx(ctx, tx, key, value); err != nil {
@@ -266,13 +362,20 @@ func (s *Store) saveConfig(ctx context.Context, config domain.Config, setup bool
 			}
 		}
 		for key, value := range map[string]string{
-			"notify_password":        config.Notifications.Email.Password,
-			"notify_tg_token":        config.Notifications.Telegram.Token,
-			"notify_tg_proxy_pass":   config.Notifications.Telegram.ProxyPass,
-			"notify_wh_headers":      config.Notifications.Webhook.Headers,
-			"notify_wh_secret":       config.Notifications.Webhook.Secret,
-			"backup_webdav_password": config.Backup.WebDAVPassword,
-			"backup_ftp_password":    config.Backup.FTPPassword,
+			"notify_password":              config.Notifications.Email.Password,
+			"notify_tg_token":              config.Notifications.Telegram.Token,
+			"notify_tg_proxy_pass":         config.Notifications.Telegram.ProxyPass,
+			"notify_wh_headers":            config.Notifications.Webhook.Headers,
+			"notify_wh_secret":             config.Notifications.Webhook.Secret,
+			"notify_wxpusher_spt":          strings.TrimSpace(config.Notifications.WxPusher.SPT),
+			"notify_wxpusher_app_token":    strings.TrimSpace(config.Notifications.WxPusher.AppToken),
+			"notify_gotify_token":          strings.TrimSpace(config.Notifications.Gotify.Token),
+			"notify_bark_device_key":       strings.TrimSpace(config.Notifications.Bark.DeviceKey),
+			"notify_dingtalk_access_token": strings.TrimSpace(config.Notifications.DingTalk.AccessToken),
+			"notify_dingtalk_secret":       strings.TrimSpace(config.Notifications.DingTalk.Secret),
+			"notify_wecom_key":             strings.TrimSpace(config.Notifications.WeCom.Key),
+			"backup_webdav_password":       config.Backup.WebDAVPassword,
+			"backup_ftp_password":          config.Backup.FTPPassword,
 		} {
 			if value == "" {
 				continue
@@ -320,19 +423,69 @@ func nullBoolInt(value *bool) any {
 	return 0
 }
 
+type settingQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func queryProviderEnabled(ctx context.Context, q settingQuerier, providerID string) (bool, error) {
+	id := provider.NormalizeProvider(providerID)
+	if !provider.KnownProvider(id) {
+		return false, fmt.Errorf("%w: %s", provider.ErrUnknownProvider, id)
+	}
+	if id == domain.ProviderAliyunCDT {
+		return true, nil
+	}
+	var value string
+	err := q.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, provider.ExtensionSettingKey(id)).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return value == "1" || strings.EqualFold(value, "true"), nil
+}
+
+// IsProviderEnabled 直读 SQLite settings 表判断厂商扩展是否启用；出错向上返回。
+func (s *Store) IsProviderEnabled(ctx context.Context, providerID string) (bool, error) {
+	return queryProviderEnabled(ctx, s.db, providerID)
+}
+
+// HasProviderAccount 判断库内是否存在未删除的指定厂商账号（不解密 Secret）。
+func (s *Store) HasProviderAccount(ctx context.Context, providerID string) (bool, error) {
+	id := provider.NormalizeProvider(providerID)
+	var marker int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM accounts WHERE deleted_at=0 AND (CASE WHEN TRIM(provider)='' THEN 'aliyun_cdt' ELSE TRIM(provider) END)=? LIMIT 1`, id).Scan(&marker)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func providerAKKey(providerID, accessKeyID string) string {
+	return provider.NormalizeProvider(providerID) + "\x00" + strings.TrimSpace(accessKeyID)
+}
+
 func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain.Account) error {
-	activeRows, err := tx.QueryContext(ctx, `SELECT id, access_key_id, region_id, instance_id, public_ip, public_ipv6, ip_updated_at, ipv6_verified, traffic_used, updated_at, access_key_secret, os_name, os_detected FROM accounts WHERE deleted_at=0`)
+	activeRows, err := tx.QueryContext(ctx, `SELECT id, provider, access_key_id, region_id, instance_id, public_ip, public_ipv6, ip_updated_at, ipv6_verified, traffic_used, updated_at, access_key_secret, os_name, os_detected, static_ip, auto_quota, bundle_id, traffic_in, traffic_out, last_hourly_at FROM accounts WHERE deleted_at=0`)
 	if err != nil {
 		return err
 	}
 	type existing struct {
-		id, key, region, instance, publicIP, publicIPv6 string
-		ipUpdatedAt                                     int64
-		ipv6Verified                                    int
-		trafficUsed                                     float64
-		updatedAt                                       int64
-		secret                                          string
-		osName, osDetected                              string
+		id, provider, key, region, instance, publicIP, publicIPv6 string
+		ipUpdatedAt                                               int64
+		ipv6Verified                                              int
+		trafficUsed                                               float64
+		updatedAt                                                 int64
+		secret                                                    string
+		osName, osDetected                                        string
+		staticIP                                                  int
+		autoQuota, trafficIn, trafficOut                          float64
+		bundleID                                                  string
+		lastHourlyAt                                              int64
 	}
 	byID := map[int64]existing{}
 	byComposite := map[string]existing{}
@@ -340,34 +493,72 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 	for activeRows.Next() {
 		var id int64
 		var row existing
-		if err = activeRows.Scan(&id, &row.key, &row.region, &row.instance, &row.publicIP, &row.publicIPv6, &row.ipUpdatedAt, &row.ipv6Verified, &row.trafficUsed, &row.updatedAt, &row.secret, &row.osName, &row.osDetected); err != nil {
+		if err = activeRows.Scan(&id, &row.provider, &row.key, &row.region, &row.instance, &row.publicIP, &row.publicIPv6, &row.ipUpdatedAt, &row.ipv6Verified, &row.trafficUsed, &row.updatedAt, &row.secret, &row.osName, &row.osDetected, &row.staticIP, &row.autoQuota, &row.bundleID, &row.trafficIn, &row.trafficOut, &row.lastHourlyAt); err != nil {
 			activeRows.Close()
 			return err
 		}
 		row.id = fmt.Sprint(id)
 		byID[id] = row
-		byComposite[row.key+"|"+row.region+"|"+row.instance] = row
-		if row.secret != "" && byAKSecret[row.key] == "" {
-			byAKSecret[row.key] = row.secret
+		byComposite[provider.NormalizeProvider(row.provider)+"|"+row.key+"|"+row.region+"|"+row.instance] = row
+		akKey := providerAKKey(row.provider, row.key)
+		if row.secret != "" && byAKSecret[akKey] == "" {
+			byAKSecret[akKey] = row.secret
 		}
 	}
 	activeRows.Close()
 
 	plainAKSecret := map[string]string{}
 	for _, acc := range accounts {
-		if strings.TrimSpace(acc.AccessKeySecret) != "" && plainAKSecret[acc.AccessKeyID] == "" {
-			plainAKSecret[acc.AccessKeyID] = strings.TrimSpace(acc.AccessKeySecret)
+		trimmedSecret := strings.TrimSpace(acc.AccessKeySecret)
+		akKey := providerAKKey(acc.Provider, acc.AccessKeyID)
+		if trimmedSecret != "" && plainAKSecret[akKey] == "" {
+			plainAKSecret[akKey] = trimmedSecret
 		}
 	}
 
+	enabledByProvider := map[string]bool{}
 	kept := make(map[int64]bool)
 	for _, account := range accounts {
+		account.Provider = provider.NormalizeProvider(account.Provider)
+		if !provider.KnownProvider(account.Provider) {
+			return fmt.Errorf("%w: %s", provider.ErrUnknownProvider, account.Provider)
+		}
+		enabled, cached := enabledByProvider[account.Provider]
+		if !cached {
+			enabled, err = queryProviderEnabled(ctx, tx, account.Provider)
+			if err != nil {
+				return err
+			}
+			enabledByProvider[account.Provider] = enabled
+		}
+		// 事务内守卫：在 id=0 复合匹配之前拦截未启用厂商的新增与覆盖。
+		if !enabled && account.ID == 0 {
+			return fmt.Errorf("%w: %s 扩展已停用，不允许新增该厂商实例", provider.ErrDisabled, provider.DisplayName(account.Provider))
+		}
 		if strings.TrimSpace(account.AccessKeyID) == "" || strings.TrimSpace(account.RegionID) == "" {
 			return errors.New("account access_key_id and region_id are required")
 		}
+		// 实例级配额的厂商（如 AWS 光帆）无法离开实例标识：实例名必填。
+		if provider.RequiresInstanceName(account.Provider) && strings.TrimSpace(account.InstanceID) == "" {
+			return fmt.Errorf("%s必须填写实例名称", provider.DisplayName(account.Provider))
+		}
+		// 能力闸门：保存前把厂商不支持的能力字段清归零，避免残余值
+		// （例如从阿里云改成光帆后遗留的 schedule_enabled）在下次读取时
+		// 又被当成用户意图。
+		caps := provider.CapabilitiesForAccount(account)
+		if !caps.ScheduledPower {
+			account.ScheduleEnabled = false
+			account.StartCron, account.StopCron = "", ""
+		}
+		if !caps.SpotKeepAlive {
+			account.KeepAlive = nil
+		}
+		if !provider.SupportsShutdownMode(account.Provider) {
+			account.ShutdownMode = ""
+		}
 		row, found := byID[account.ID]
 		if !found && account.ID == 0 {
-			compRow, compFound := byComposite[account.AccessKeyID+"|"+account.RegionID+"|"+account.InstanceID]
+			compRow, compFound := byComposite[account.Provider+"|"+account.AccessKeyID+"|"+account.RegionID+"|"+account.InstanceID]
 			if compFound {
 				compID, _ := strconv.ParseInt(compRow.id, 10, 64)
 				if !kept[compID] {
@@ -376,16 +567,36 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 				}
 			}
 		}
-		secret := account.AccessKeySecret
+		if !enabled && !found {
+			return fmt.Errorf("%w: %s 扩展已停用，不允许新增该厂商实例", provider.ErrDisabled, provider.DisplayName(account.Provider))
+		}
+		providerChanged := found && provider.NormalizeProvider(row.provider) != account.Provider
+		identityChanged := found && (providerChanged || strings.TrimSpace(row.key) != strings.TrimSpace(account.AccessKeyID) || row.region != account.RegionID || row.instance != account.InstanceID)
+		if !enabled {
+			if providerChanged {
+				return fmt.Errorf("%w: %s 扩展已停用，不允许从其他厂商切入", provider.ErrDisabled, provider.DisplayName(account.Provider))
+			}
+			if identityChanged {
+				return fmt.Errorf("%w: %s 扩展已停用，不允许修改实例身份信息", provider.ErrDisabled, provider.DisplayName(account.Provider))
+			}
+			if strings.TrimSpace(account.AccessKeySecret) != "" {
+				return fmt.Errorf("%w: %s 扩展已停用，不允许修改密钥", provider.ErrDisabled, provider.DisplayName(account.Provider))
+			}
+		}
+		if found && providerChanged && strings.TrimSpace(account.AccessKeySecret) == "" {
+			return fmt.Errorf("切换云厂商必须重新填写 %s 的 Secret", provider.DisplayName(account.Provider))
+		}
+		akKey := providerAKKey(account.Provider, account.AccessKeyID)
+		secret := strings.TrimSpace(account.AccessKeySecret)
 		if secret == "" {
-			if plain, ok := plainAKSecret[account.AccessKeyID]; ok && plain != "" {
+			if plain, ok := plainAKSecret[akKey]; ok && plain != "" {
 				secret = plain
 			} else if found && row.secret != "" {
 				secret, err = s.Decrypt(row.secret)
 				if err != nil {
 					return err
 				}
-			} else if enc, ok := byAKSecret[account.AccessKeyID]; ok && enc != "" {
+			} else if enc, ok := byAKSecret[akKey]; ok && enc != "" {
 				secret, err = s.Decrypt(enc)
 				if err != nil {
 					return err
@@ -411,23 +622,21 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 			id, _ := strconv.ParseInt(row.id, 10, 64)
 			publicIP, publicIPv6, ipUpdatedAt, ipv6Verified := row.publicIP, row.publicIPv6, row.ipUpdatedAt, row.ipv6Verified
 			osName, osDetected := row.osName, row.osDetected
-			if row.region != account.RegionID || row.instance != account.InstanceID {
+			staticIP, autoQuota, bundleID, trafficIn, trafficOut, lastHourlyAt := row.staticIP, row.autoQuota, row.bundleID, row.trafficIn, row.trafficOut, row.lastHourlyAt
+			if identityChanged {
 				publicIP, publicIPv6, ipUpdatedAt, ipv6Verified = "", "", 0, 0
-				osName = ""
-			}
-			// The probed OS belongs to the machine identity, like the
-			// terminal data purged below: a different AK/region/instance
-			// under the same row id must not inherit it.
-			if strings.TrimSpace(row.key) != strings.TrimSpace(account.AccessKeyID) || row.region != account.RegionID || row.instance != account.InstanceID {
-				osDetected = ""
+				osName, osDetected = "", ""
+				staticIP, autoQuota, bundleID = 0, 0, ""
 			}
 			trafficUsed, updatedAt := row.trafficUsed, row.updatedAt
-			scopeChanged := strings.TrimSpace(row.key) != strings.TrimSpace(account.AccessKeyID) || aliyun.TrafficClass(row.region) != aliyun.TrafficClass(account.RegionID)
+			scopeChanged := provider.TrafficScopeSignature(provider.NormalizeProvider(row.provider), row.key, row.region, row.instance) != provider.TrafficScopeSignature(account.Provider, account.AccessKeyID, account.RegionID, account.InstanceID)
 			if scopeChanged {
 				trafficUsed, updatedAt = 0, 0
+				trafficIn, trafficOut = 0, 0
+				lastHourlyAt = 0
 			}
-			_, err = tx.ExecContext(ctx, `UPDATE accounts SET access_key_id=?, access_key_secret=?, region_id=?, instance_id=?, public_ip=?, public_ipv6=?, ip_updated_at=?, ipv6_verified=?, traffic_used=?, updated_at=?, max_traffic=?, schedule_enabled=?, schedule_mode=?, start_time=?, stop_time=?, remark=?, site_type=?, keep_alive=?, shutdown_mode=?, daily_report=?, daily_report_time=?, start_cron=?, stop_cron=?, os_name=?, os_detected=?, deleted_at=0 WHERE id=?`,
-				account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, publicIP, publicIPv6, ipUpdatedAt, ipv6Verified, trafficUsed, updatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, osName, osDetected, id)
+			_, err = tx.ExecContext(ctx, `UPDATE accounts SET provider=?, access_key_id=?, access_key_secret=?, region_id=?, instance_id=?, public_ip=?, public_ipv6=?, ip_updated_at=?, ipv6_verified=?, traffic_used=?, updated_at=?, max_traffic=?, schedule_enabled=?, schedule_mode=?, start_time=?, stop_time=?, remark=?, site_type=?, keep_alive=?, shutdown_mode=?, daily_report=?, daily_report_time=?, start_cron=?, stop_cron=?, os_name=?, os_detected=?, static_ip=?, auto_quota=?, bundle_id=?, traffic_in=?, traffic_out=?, last_hourly_at=?, deleted_at=0 WHERE id=?`,
+				account.Provider, account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, publicIP, publicIPv6, ipUpdatedAt, ipv6Verified, trafficUsed, updatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, osName, osDetected, staticIP, autoQuota, bundleID, trafficIn, trafficOut, lastHourlyAt, id)
 			if err != nil {
 				return err
 			}
@@ -438,10 +647,10 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 					}
 				}
 			}
-			// A different AK, region or instance under the same row id is a
+			// A different provider, AK, region or instance under the same row id is a
 			// different machine: saved terminal credentials and host trust
 			// must not carry over to it (Plan 05 §11-4).
-			if strings.TrimSpace(row.key) != strings.TrimSpace(account.AccessKeyID) || row.region != account.RegionID || row.instance != account.InstanceID {
+			if identityChanged {
 				if err = purgeTerminalDataTx(ctx, tx, id); err != nil {
 					return err
 				}
@@ -452,8 +661,8 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 			if !account.PublicIPUpdatedAt.IsZero() {
 				ipUpdatedAt = account.PublicIPUpdatedAt.Unix()
 			}
-			result, err := tx.ExecContext(ctx, `INSERT INTO accounts(access_key_id,access_key_secret,region_id,instance_id,public_ip,public_ipv6,ip_updated_at,max_traffic,schedule_enabled,schedule_mode,start_time,stop_time,remark,site_type,instance_status,keep_alive,shutdown_mode,daily_report,daily_report_time,start_cron,stop_cron,os_name,os_detected) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-				account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, account.PublicIP, account.PublicIPv6, ipUpdatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, domain.StatusUnknown, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, account.OSName, account.OSDetected)
+			result, err := tx.ExecContext(ctx, `INSERT INTO accounts(provider,access_key_id,access_key_secret,region_id,instance_id,public_ip,public_ipv6,ip_updated_at,max_traffic,schedule_enabled,schedule_mode,start_time,stop_time,remark,site_type,instance_status,keep_alive,shutdown_mode,daily_report,daily_report_time,start_cron,stop_cron,os_name,os_detected,static_ip,auto_quota,bundle_id,traffic_in,traffic_out) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				account.Provider, account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, account.PublicIP, account.PublicIPv6, ipUpdatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, domain.StatusUnknown, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, account.OSName, account.OSDetected, boolInt(account.StaticIP), account.AutoQuota, account.BundleID, account.TrafficIn, account.TrafficOut)
 			if err != nil {
 				return err
 			}
@@ -505,7 +714,7 @@ func boolInt(value bool) int {
 }
 
 func (s *Store) ListAccounts(ctx context.Context) ([]domain.Account, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,access_key_id,access_key_secret,region_id,instance_id,public_ip,public_ipv6,ip_updated_at,max_traffic,schedule_enabled,schedule_mode,start_time,stop_time,traffic_used,instance_status,updated_at,last_keep_alive_at,remark,site_type,keep_alive,shutdown_mode,daily_report,daily_report_time,start_cron,stop_cron,os_name,os_detected FROM accounts WHERE deleted_at=0 ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,provider,access_key_id,access_key_secret,region_id,instance_id,public_ip,public_ipv6,ip_updated_at,max_traffic,schedule_enabled,schedule_mode,start_time,stop_time,traffic_used,instance_status,updated_at,last_keep_alive_at,remark,site_type,keep_alive,shutdown_mode,daily_report,daily_report_time,start_cron,stop_cron,os_name,os_detected,static_ip,auto_quota,bundle_id,traffic_in,traffic_out FROM accounts WHERE deleted_at=0 ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -517,9 +726,12 @@ func (s *Store) ListAccounts(ctx context.Context) ([]domain.Account, error) {
 		var schedule, updated, lastKeepAlive, ipUpdatedAt int64
 		var keepAliveCol, dailyReportCol sql.NullInt64
 		var shutdownModeCol, dailyReportTimeCol sql.NullString
-		if err = rows.Scan(&a.ID, &a.AccessKeyID, &secret, &a.RegionID, &a.InstanceID, &a.PublicIP, &a.PublicIPv6, &ipUpdatedAt, &a.MaxTraffic, &schedule, &a.ScheduleMode, &a.StartTime, &a.StopTime, &a.TrafficUsed, &a.InstanceStatus, &updated, &lastKeepAlive, &a.Remark, &a.SiteType, &keepAliveCol, &shutdownModeCol, &dailyReportCol, &dailyReportTimeCol, &a.StartCron, &a.StopCron, &a.OSName, &a.OSDetected); err != nil {
+		var staticIP int
+		if err = rows.Scan(&a.ID, &a.Provider, &a.AccessKeyID, &secret, &a.RegionID, &a.InstanceID, &a.PublicIP, &a.PublicIPv6, &ipUpdatedAt, &a.MaxTraffic, &schedule, &a.ScheduleMode, &a.StartTime, &a.StopTime, &a.TrafficUsed, &a.InstanceStatus, &updated, &lastKeepAlive, &a.Remark, &a.SiteType, &keepAliveCol, &shutdownModeCol, &dailyReportCol, &dailyReportTimeCol, &a.StartCron, &a.StopCron, &a.OSName, &a.OSDetected, &staticIP, &a.AutoQuota, &a.BundleID, &a.TrafficIn, &a.TrafficOut); err != nil {
 			return nil, err
 		}
+		a.Provider = provider.NormalizeProvider(a.Provider)
+		a.StaticIP = staticIP == 1
 		secret, err = s.Decrypt(secret)
 		if err != nil {
 			return nil, err
@@ -667,6 +879,18 @@ func (s *Store) SetAccountOSDetected(ctx context.Context, id int64, osID string)
 
 func (s *Store) UpdateTrafficForAccount(ctx context.Context, id int64, accessKeyID, regionID, instanceID string, traffic float64, updatedAt time.Time) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `UPDATE accounts SET traffic_used=?,updated_at=? WHERE id=? AND deleted_at=0 AND access_key_id=? AND region_id=? AND instance_id=?`, traffic, updatedAt.Unix(), id, accessKeyID, regionID, instanceID)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	return err == nil && affected > 0, err
+}
+
+// UpdatePublicIP 仅在账号身份未变时更新公网 IPv4（换 IP 后写回）。
+// 不动 public_ipv6 / traffic / status，避免覆盖并发监控写入的新值。
+func (s *Store) UpdatePublicIP(ctx context.Context, id int64, providerID, accessKeyID, regionID, instanceID, publicIP string, ipUpdatedAt time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE accounts SET public_ip=?, ip_updated_at=? WHERE id=? AND deleted_at=0 AND (CASE WHEN TRIM(provider)='' THEN 'aliyun_cdt' ELSE TRIM(provider) END)=? AND access_key_id=? AND region_id=? AND instance_id=?`,
+		publicIP, ipUpdatedAt.Unix(), id, provider.NormalizeProvider(providerID), accessKeyID, regionID, instanceID)
 	if err != nil {
 		return false, err
 	}

@@ -1,7 +1,9 @@
 package extensions
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/wang4386/CDT-Monitor/internal/ddns"
 	"github.com/wang4386/CDT-Monitor/internal/domain"
+	"github.com/wang4386/CDT-Monitor/internal/provider"
 	"github.com/wang4386/CDT-Monitor/internal/store"
 )
 
@@ -414,5 +417,137 @@ func TestDDNSGlobalTokenAndPriorityFailover(t *testing.T) {
 	recs, _ = st.ListDDNSRecords(ctx, false)
 	if recs[0].ActiveAccountID != primaryID || recs[0].LastIP != "10.0.0.1" {
 		t.Fatalf("expected failback active_account_id=%d last_ip=10.0.0.1, got %+v", primaryID, recs[0])
+	}
+}
+
+func TestLightsailExtensionMetadataAndNoLifecycleAware(t *testing.T) {
+	ext := NewLightsailExtension()
+	meta := ext.Meta()
+	if meta.ID != domain.ProviderAWSLightsail {
+		t.Fatalf("meta.ID = %q, want %q", meta.ID, domain.ProviderAWSLightsail)
+	}
+	if meta.HasSettings == nil || *meta.HasSettings {
+		t.Fatalf("lightsail HasSettings must be explicitly false, got %v", meta.HasSettings)
+	}
+	if _, ok := any(ext).(lifecycleAware); ok {
+		t.Fatal("LightsailExtension must NOT implement lifecycleAware")
+	}
+}
+
+func TestDDNSSkipsDisabledProviderDoubleChecksAndFiltersMembership(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := t.Context()
+	if err := st.SetSetting(ctx, provider.ExtensionSettingKey(domain.ProviderAWSLightsail), "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Setup(ctx, domain.Config{
+		AdminPassword: "Strong-Password-42!", TrafficThreshold: 95, ShutdownMode: "StopCharging",
+		ThresholdAction: "stop_and_notify", APIInterval: 600, Timezone: "UTC",
+		Accounts: []domain.Account{
+			{Provider: domain.ProviderAWSLightsail, AccessKeyID: "AKIA-1", AccessKeySecret: "s", RegionID: "us-east-1", InstanceID: "web-1", MaxTraffic: 500},
+			{Provider: domain.ProviderAliyunCDT, AccessKeyID: "LTAI-2", AccessKeySecret: "s", RegionID: "cn-hongkong", InstanceID: "i-hk", MaxTraffic: 200},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	accts, _ := st.ListAccounts(ctx)
+	awsID, aliyunID := accts[0].ID, accts[1].ID
+	_ = st.UpdateRuntimeWithIPs(ctx, awsID, 1, domain.StatusRunning, "198.51.100.1", "", time.Now(), time.Now())
+	_ = st.UpdateRuntimeWithIPs(ctx, aliyunID, 1, domain.StatusRunning, "203.0.113.2", "", time.Now(), time.Now())
+
+	mixedRecID, err := st.SaveDDNSRecord(ctx, ddns.RecordConfig{
+		Name: "mix.example.com", ZoneID: "z1", APIToken: "cf-tok", RecordType: "A", TTL: 60,
+		AccountIDs: []int64{awsID, aliyunID}, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onlyAWSRecID, err := st.SaveDDNSRecord(ctx, ddns.RecordConfig{
+		Name: "aws.example.com", ZoneID: "z1", APIToken: "cf-tok", RecordType: "A", TTL: 60,
+		AccountIDs: []int64{awsID}, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 停用光帆。
+	if err := st.SetSetting(ctx, provider.ExtensionSettingKey(domain.ProviderAWSLightsail), "false"); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SetSetting(ctx, "ext_enabled_ddns", "true")
+
+	var writes int
+	currentIP := ""
+	cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": []any{}})
+		case http.MethodPost, http.MethodPatch:
+			writes++
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			currentIP, _ = body["content"].(string)
+			body["id"] = "cf-1"
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": body})
+		}
+	}))
+	defer cfSrv.Close()
+
+	ext := NewDDNSExtension(st, slog.New(slog.NewTextHandler(io.Discard, nil)), ddns.WithBaseURL(cfSrv.URL), ddns.WithHTTPClient(cfSrv.Client()))
+
+	// 1) 混布记录跳过已停用光帆，切到阿里云。
+	if _, err := ext.SyncRecordByID(ctx, mixedRecID); err != nil {
+		t.Fatalf("mixed sync failed: %v", err)
+	}
+	if currentIP != "203.0.113.2" {
+		t.Fatalf("expected aliyun IP 203.0.113.2, got %q", currentIP)
+	}
+
+	// 2) 全停用候选手动同步报 ErrDisabled，后台 Tick 返回 nil 且日志节流。
+	writes = 0
+	if _, err := ext.SyncRecordByID(ctx, onlyAWSRecID); !errors.Is(err, provider.ErrDisabled) || writes != 0 {
+		t.Fatalf("all-disabled manual sync err=%v writes=%d, want ErrDisabled/0", err, writes)
+	}
+	if _, err := ext.syncRecordLocked(ctx, onlyAWSRecID, true); err != nil {
+		t.Fatalf("all-disabled background sync should return nil, got %v", err)
+	}
+
+	// 3) 写 DNS 前二次确认：候选检查时为 true，写入前变为 false -> 中止写入，不调用 Cloudflare。
+	calls := 0
+	ext.SetProviderEnabledCheck(func(_ context.Context, id string) (bool, error) {
+		if id != domain.ProviderAWSLightsail {
+			return true, nil
+		}
+		calls++
+		return calls == 1, nil
+	})
+	writes = 0
+	if _, err := ext.SyncRecordByID(ctx, onlyAWSRecID); !errors.Is(err, provider.ErrDisabled) || writes != 0 {
+		t.Fatalf("pre-write recheck err=%v writes=%d, want ErrDisabled/0", err, writes)
+	}
+
+	// 4) membership 过滤已停用光帆，仅保留阿里云。
+	ext.SetProviderEnabledCheck(st.IsProviderEnabled)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/extensions/ddns/membership", nil)
+	rec := httptest.NewRecorder()
+	ext.membership(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("membership status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Membership map[string]any `json:"membership"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := payload.Membership[strconv.FormatInt(awsID, 10)]; exists {
+		t.Fatalf("membership leaked disabled lightsail account: %s", rec.Body.String())
+	}
+	if _, exists := payload.Membership[strconv.FormatInt(aliyunID, 10)]; !exists {
+		t.Fatalf("membership missing enabled aliyun account: %s", rec.Body.String())
 	}
 }

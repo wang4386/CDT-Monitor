@@ -97,6 +97,6 @@ func (s *Server) cloudDownload(w http.ResponseWriter, r *http.Request) {
 	_ = s.store.AddLog(r.Context(), "audit", "管理员从云端（"+targetLabel(request.Target)+"）下载备份并暂存导入："+request.Name+" [IP: "+clientIP(r)+"]")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true, "restart_required": true, "manifest": manifest,
-		"message": "云端备份已下载并暂存，重启程序后生效；导入前的当前数据已留保险备份",
+		"message": "云端备份已下载并暂存，重启程序后生效；导入前的当前数据已留保险备份。备份中的已启用扩展（含 AWS 光帆、DDNS、在线终端）也会按备份状态恢复；若曾启用 AWS 光帆，重启后将立即恢复轮询与超限停机",
 	})
 }
