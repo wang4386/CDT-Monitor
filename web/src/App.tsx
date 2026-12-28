@@ -1,10 +1,11 @@
+/// <reference types="vite/client" />
 import { Children, cloneElement, isValidElement, lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactElement, RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import {
 	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, Blocks, CalendarClock, CalendarDays, Check, ChevronDown, ChevronRight, CircleDollarSign,
 	  Clock3, Cloud, Copy, Database, ExternalLink, Eye, EyeOff, FileClock, FileText, Fingerprint, Gauge,
-	  Globe2, GripVertical, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin, Waypoints,
+	  Globe2, GripVertical, Heart, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin, Waypoints,
   Mail, Menu, MessageSquare, BellRing, Bot, Building2, Play, Plus, Power, Radio, RefreshCw, Save, Search, Send, Server, Settings, ShieldCheck, SquareTerminal,
   Trash2, UserCog, Webhook, X, Zap,
 } from 'lucide-react'
@@ -15,7 +16,7 @@ import { BackupSettings } from './BackupSettings'
 import { ExtensionsSettings, type ExtensionStatus } from './ExtensionsSettings'
 import { TerminalSettings } from './TerminalSettings'
 import { decodeCreationOptions, decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
-import { Field, Segmented, SelectField, ToggleRow, type SelectOption } from './controls'
+import { Field, Segmented, SelectField, ThresholdSlider, ToggleRow, type SelectOption } from './controls'
 import { OSIconGlyph, resolveOSIcon } from './osIcons'
 import { AnimatedNumber } from './motion/AnimatedNumber'
 import { Presence } from './motion/Presence'
@@ -41,6 +42,7 @@ import {
   parseLegacyWebhookForChannel,
 } from './notificationChannels'
 import './notifications.css'
+import donateQr from './assets/donate-qr.jpg'
 
 type Phase = 'loading' | 'setup' | 'login' | 'dashboard' | 'fatal'
 type Toast = { id: number; tone: 'success' | 'error' | 'info'; message: string; leaving?: boolean }
@@ -269,7 +271,7 @@ function SetupWizard({ onComplete, notify }: { onComplete: () => Promise<void>; 
         )}
         {step === 1 && (
           <div className="form-grid">
-            <Field label="流量告警阈值"><input type="number" min={1} max={100} value={config.traffic_threshold} onChange={(event) => setConfig({ ...config, traffic_threshold: Number(event.target.value) })} /><span className="suffix">%</span></Field>
+            <Field label="流量告警阈值"><ThresholdSlider min={1} max={100} value={config.traffic_threshold} onChange={(value) => setConfig({ ...config, traffic_threshold: value })} /></Field>
             <SelectField label="状态刷新频率" value={setupIntervalPreset ? `${config.api_interval}` : 'custom'} options={[...refreshIntervals.slice(0, 4), { value: 'custom', label: '自定义' }]} onChange={(value) => setConfig({ ...config, api_interval: value === 'custom' ? minCustomAPIInterval : Number(value) })} />
             {!setupIntervalPreset && <Field label="自定义间隔"><input type="number" min={minCustomAPIInterval} max={86400} value={config.api_interval} onChange={(event) => setConfig({ ...config, api_interval: Math.max(minCustomAPIInterval, Math.min(86400, Number(event.target.value) || minCustomAPIInterval)) })} /><span className="suffix">秒</span></Field>}
             <div className="field field--wide"><label>停机模式</label><Segmented value={config.shutdown_mode} options={[['KeepCharging', '普通停机'], ['StopCharging', '节省停机']]} onChange={(value) => setConfig({ ...config, shutdown_mode: value as Config['shutdown_mode'] })} /></div>
@@ -1050,7 +1052,7 @@ function GeneralSettings({ config, providers, onChange }: { config: Config; prov
   }
   return <div className="settings-section"><SectionTitle icon={<Gauge />} title="监控策略" subtitle="AUTOMATION POLICY" />
     <div className="form-grid settings-form">
-      <Field label="告警阈值"><input type="number" min={1} max={100} value={config.traffic_threshold} onChange={(event) => onChange({ ...config, traffic_threshold: Number(event.target.value) })} /><span className="suffix">%</span></Field>
+      <Field label="告警阈值"><ThresholdSlider min={1} max={100} value={config.traffic_threshold} onChange={(value) => onChange({ ...config, traffic_threshold: value })} /></Field>
       <SelectField label="API 刷新间隔" value={intervalValue} options={[...refreshIntervals, { value: 'custom', label: '自定义' }]} onChange={updateInterval} />
       {intervalValue === 'custom' && <Field label="自定义间隔"><input type="number" min={minCustomAPIInterval} max={86400} step={1} value={config.api_interval} onChange={(event) => onChange({ ...config, api_interval: Math.max(minCustomAPIInterval, Math.min(86400, Number(event.target.value) || minCustomAPIInterval)) })} /><span className="suffix">秒</span></Field>}
       <Field label="系统时区"><input value={config.timezone} onChange={(event) => onChange({ ...config, timezone: event.target.value })} /></Field>
@@ -2609,7 +2611,172 @@ function AboutSettings({ notify }: { notify: (message: string, tone?: Toast['ton
       setChecking(false)
     }
   }
-  return <div className="settings-section about-section"><SectionTitle icon={<Info />} title="关于 CDT Monitor" subtitle="PROJECT INFORMATION" /><div className="about-version"><div><span>当前版本</span><b>{info?.version || '加载中...'}</b><small>{info?.commit && info.commit !== 'unknown' ? `${info.commit} · ${info.built_at}` : '构建信息未知'}</small></div><button className="button button--secondary button--small" onClick={() => void checkVersion()} disabled={checking}>{checking ? <LoaderCircle className="spin" /> : <RefreshCw />}检查更新</button></div>{info?.latest_version && <p className="inline-hint">GitHub 最新版本：{info.latest_version}{info.latest_version === info.version ? '，当前已是最新版本' : '，请查看发布页获取更新'}</p>}<div className="about-links"><a href="https://github.com/wang4386/CDT-Monitor" target="_blank" rel="noreferrer"><SiteFavicon domain="github.com" label="GitHub" /><span><b>GitHub 仓库</b><small>源代码、Issue 与 Release</small></span><ExternalLink /></a><a href="https://qninq.cn" target="_blank" rel="noreferrer"><SiteFavicon domain="qninq.cn" label="qninq.cn" /><span><b>作者博客</b><small>qninq.cn</small></span><ExternalLink /></a><a href="https://www.nodeseek.com/" target="_blank" rel="noreferrer"><SiteFavicon domain="nodeseek.com" label="NodeSeek" /><span><b>NodeSeek</b><small>社区交流</small></span><ExternalLink /></a><a href="https://linux.do/" target="_blank" rel="noreferrer"><SiteFavicon domain="linux.do" label="linux.do" /><span><b>Linux.do</b><small>技术社区交流</small></span><ExternalLink /></a></div></div>
+  return <div className="settings-section about-section"><SectionTitle icon={<Info />} title="关于 CDT Monitor" subtitle="PROJECT INFORMATION" /><div className="about-version"><div><span>当前版本</span><b>{info?.version || '加载中...'}</b><small>{info?.commit && info.commit !== 'unknown' ? `${info.commit} · ${info.built_at}` : '构建信息未知'}</small></div><button className="button button--secondary button--small" onClick={() => void checkVersion()} disabled={checking}>{checking ? <LoaderCircle className="spin" /> : <RefreshCw />}检查更新</button></div>{info?.latest_version && <p className="inline-hint">GitHub 最新版本：{info.latest_version}{info.latest_version === info.version ? '，当前已是最新版本' : '，请查看发布页获取更新'}</p>}<div className="about-links"><a href="https://github.com/wang4386/CDT-Monitor" target="_blank" rel="noreferrer"><SiteFavicon domain="github.com" label="GitHub" /><span><b>GitHub 仓库</b><small>源代码、Issue 与 Release</small></span><ExternalLink /></a><a href="https://qninq.cn" target="_blank" rel="noreferrer"><SiteFavicon domain="qninq.cn" label="qninq.cn" /><span><b>作者博客</b><small>qninq.cn</small></span><ExternalLink /></a><a href="https://www.nodeseek.com/" target="_blank" rel="noreferrer"><SiteFavicon domain="nodeseek.com" label="NodeSeek" /><span><b>NodeSeek</b><small>社区交流</small></span><ExternalLink /></a><a href="https://linux.do/" target="_blank" rel="noreferrer"><SiteFavicon domain="linux.do" label="linux.do" /><span><b>Linux.do</b><small>技术社区交流</small></span><ExternalLink /></a></div><AboutDonateBanner /></div>
+}
+
+function AboutDonateBanner() {
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const previewRef = useRef<HTMLDivElement | null>(null)
+  const closeTimerRef = useRef<number | null>(null)
+  const previewId = useId()
+  const [hovered, setHovered] = useState(false)
+  const [pinned, setPinned] = useState(false)
+  const [previewStyle, setPreviewStyle] = useState<CSSProperties | null>(null)
+  const open = hovered || pinned
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
+    }
+  }, [])
+
+  const updatePosition = useCallback(() => {
+    const trigger = triggerRef.current
+    if (!trigger) return
+    const rect = trigger.getBoundingClientRect()
+    const viewportW = window.innerWidth
+    const viewportH = window.innerHeight
+    if (rect.bottom < 0 || rect.top > viewportH || rect.right < 0 || rect.left > viewportW) {
+      setHovered(false)
+      setPinned(false)
+      return
+    }
+    const margin = 16
+    const cardWidth = Math.min(228, viewportW - margin * 2)
+    const cardHeight = cardWidth + 28
+    const centerX = rect.left + rect.width / 2
+    const centerY = rect.top + rect.height / 2
+    const left = Math.min(Math.max(centerX - cardWidth / 2, margin), viewportW - cardWidth - margin)
+    const top = Math.min(Math.max(centerY - cardHeight / 2, margin), viewportH - cardHeight - margin)
+    const originX = Math.max(0, Math.min(cardWidth, centerX - left))
+    const originY = Math.max(0, Math.min(cardHeight, centerY - top))
+    setPreviewStyle({
+      width: `${cardWidth}px`,
+      left: `${Math.round(left)}px`,
+      top: `${Math.round(top)}px`,
+      transformOrigin: `${Math.round(originX)}px ${Math.round(originY)}px`,
+    })
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    updatePosition()
+  }, [open, updatePosition])
+
+  useEffect(() => {
+    if (!open) return
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null
+      if (!target) return
+      if (triggerRef.current?.contains(target) || previewRef.current?.contains(target)) return
+      clearCloseTimer()
+      setHovered(false)
+      setPinned(false)
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.stopPropagation()
+      clearCloseTimer()
+      setHovered(false)
+      setPinned(false)
+      triggerRef.current?.focus({ preventScroll: true })
+    }
+    const handleReposition = () => updatePosition()
+    document.addEventListener('pointerdown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown, true)
+    window.addEventListener('resize', handleReposition)
+    window.addEventListener('scroll', handleReposition, true)
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown, true)
+      window.removeEventListener('resize', handleReposition)
+      window.removeEventListener('scroll', handleReposition, true)
+    }
+  }, [open, clearCloseTimer, updatePosition])
+
+  useEffect(() => () => clearCloseTimer(), [clearCloseTimer])
+
+  const scheduleHoverClose = () => {
+    clearCloseTimer()
+    closeTimerRef.current = window.setTimeout(() => {
+      setHovered(false)
+      closeTimerRef.current = null
+    }, 80)
+  }
+
+  return (
+    <section className="about-donate" aria-label="支持这个项目">
+      <div className="about-donate__copy">
+        <h4 className="about-donate__title">
+          <Heart className="about-donate__heart" aria-hidden="true" />
+          <span>支持这个项目</span>
+        </h4>
+        <p>CDT-Monitor 免费开源。如果它帮到了你，欢迎请作者喝杯咖啡，微信扫码随意赞赏。</p>
+      </div>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`about-donate__qr${open ? ' is-zoomed' : ''}`}
+        aria-label={open ? '微信赞赏码（已放大预览，点击或按 Esc 收起）' : '微信赞赏码（悬停或点击放大预览）'}
+        aria-expanded={open}
+        aria-controls={previewId}
+        onPointerEnter={(event) => {
+          if (event.pointerType === 'touch') return
+          clearCloseTimer()
+          updatePosition()
+          setHovered(true)
+        }}
+        onPointerLeave={(event) => {
+          if (event.pointerType === 'touch') return
+          scheduleHoverClose()
+        }}
+        onClick={(event) => {
+          event.stopPropagation()
+          clearCloseTimer()
+          updatePosition()
+          setPinned((prev) => {
+            const next = !prev
+            if (!next) setHovered(false)
+            return next
+          })
+        }}
+      >
+        <img src={donateQr} alt="微信赞赏码" />
+      </button>
+      {createPortal(
+        <div
+          ref={previewRef}
+          id={previewId}
+          className={`about-donate__preview${open ? ' is-open' : ''}`}
+          style={previewStyle ?? undefined}
+          role="dialog"
+          aria-modal="false"
+          aria-label="微信赞赏码放大预览"
+          aria-hidden={!open}
+          onPointerEnter={(event) => {
+            if (event.pointerType === 'touch' || !open) return
+            clearCloseTimer()
+            setHovered(true)
+          }}
+          onPointerLeave={(event) => {
+            if (event.pointerType === 'touch') return
+            scheduleHoverClose()
+          }}
+          onClick={() => {
+            if (!pinned) return
+            clearCloseTimer()
+            setHovered(false)
+            setPinned(false)
+          }}
+        >
+          <img src={donateQr} alt="微信赞赏码" />
+          <span>微信扫一扫，随意赞赏</span>
+        </div>,
+        document.body,
+      )}
+    </section>
+  )
 }
 
 function SiteFavicon({ domain, label }: { domain: string; label: string }) {

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useState } from 'react'
 import { ArrowDown, ArrowUp, Edit2, Waypoints, KeyRound, LoaderCircle, Plus, RefreshCw, Shield, ShieldCheck, Trash2, X } from 'lucide-react'
 import { api } from './api'
-import { ElegantSelect, Field, NumberInput, Segmented, SelectField, ToggleRow } from './controls'
+import { ElegantSelect, Field, NumberInput, Segmented, SelectField, ThresholdSlider, ToggleRow } from './controls'
 import type { Account } from './types'
 import './extensions.css'
 
@@ -470,7 +470,7 @@ export default function DDNSExtension({ accounts, notify }: { accounts: Account[
                 )}
                 {editing.strategy === 'exhaust' && (
                   <Field label="耗尽阈值（用量 %）">
-                    <NumberInput min={50} max={100} fallback={95} value={editing.exhaust_percent} onChange={(value) => setEditing({ ...editing, exhaust_percent: value })} />
+                    <ThresholdSlider min={50} max={100} fallback={95} value={editing.exhaust_percent} onChange={(value) => setEditing({ ...editing, exhaust_percent: value })} />
                   </Field>
                 )}
                 <div className="field">
