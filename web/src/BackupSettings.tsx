@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Archive, Cloud, Database, Download, FileKey2, Fingerprint, FolderArchive, HardDrive, LoaderCircle, LockKeyhole, RefreshCw, ShieldCheck, TriangleAlert, Upload, X } from 'lucide-react'
 import { api } from './api'
 import { decodeRequestOptions, passkeyAvailable, serializeCredential } from './passkey'
@@ -6,7 +7,7 @@ import { Field, ToggleRow } from './controls'
 import TimePicker from './TimePicker'
 import { defaultConfig } from './types'
 import type { BackupConfig, Config, RemoteBackupFile, StorageInfo } from './types'
-import { Presence } from './motion/Presence'
+import { Presence, usePresenceLeaving } from './motion/Presence'
 import './backup.css'
 
 type Notify = (message: string, tone?: 'success' | 'error' | 'info') => void
@@ -66,9 +67,24 @@ function VerifyDialog({ action, fileName, onVerified, onClose, notify }: {
   onClose: () => void
   notify: Notify
 }) {
+  const titleId = useId()
+  const passwordId = useId()
+  const isLeaving = usePresenceLeaving()
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [passkeyBusy, setPasskeyBusy] = useState(false)
+
+  useEffect(() => {
+    if (isLeaving) return
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing) return
+      event.preventDefault()
+      event.stopPropagation()
+      onClose()
+    }
+    document.addEventListener('keydown', onEscape, true)
+    return () => document.removeEventListener('keydown', onEscape, true)
+  }, [isLeaving, onClose])
 
   const confirmPassword = async () => {
     if (!password) { notify('请输入管理员密码', 'error'); return }
@@ -89,19 +105,21 @@ function VerifyDialog({ action, fileName, onVerified, onClose, notify }: {
     } finally { setPasskeyBusy(false) }
   }
 
-  return <div className="modal-layer modal-layer--nested" role="dialog" aria-modal="true" aria-label="备份二次验证">
+  return <div className="modal-layer modal-layer--nested backup-modal-layer" role="dialog" aria-modal="true" aria-labelledby={titleId}>
     <div className="modal-scrim" onClick={onClose} />
-    <section className="glass-card backup-modal">
-      <header><div><p className="eyebrow">RE-AUTHENTICATION</p><h2>{{ export: '导出备份', import: '导入备份', upload: '上传云备份', download: '下载云备份' }[action]}</h2></div>
+    <section className="backup-modal">
+      <header><div><p className="eyebrow">RE-AUTHENTICATION</p><h2 id={titleId}>{{ export: '导出备份', import: '导入备份', upload: '上传云备份', download: '下载云备份' }[action]}</h2></div>
         <button type="button" className="icon-button" aria-label="关闭" onClick={onClose}><X /></button></header>
-      {action === 'export' && <p className="muted">备份包包含数据库与主密钥，等于你的全部凭据。导出前需要再次验证身份，下载后请妥善保管该文件。</p>}
-      {action === 'import' && <p className="muted backup-danger"><TriangleAlert />导入将覆盖当前全部配置与历史数据，且管理员密码会变为备份时的密码。导入前系统会自动为当前数据留一份保险备份，导入在重启后生效。备份中的已启用扩展（含 AWS 光帆、DDNS、在线终端）也会按备份状态恢复；若曾启用 AWS 光帆，重启后将立即恢复轮询与超限停机。{fileName ? `待导入文件：${fileName}` : ''}</p>}
-      {action === 'upload' && <p className="muted">把当前数据库与主密钥打包上传到 WebDAV（使用已保存的云备份配置）。上传前需要再次验证身份。</p>}
-      {action === 'download' && <p className="muted backup-danger"><TriangleAlert />从云端下载该备份并暂存导入，重启后将覆盖当前全部配置与历史数据，管理员密码也会变为备份时的密码。导入前系统会自动为当前数据留一份保险备份。备份中的已启用扩展（含 AWS 光帆、DDNS、在线终端）也会按备份状态恢复；若曾启用 AWS 光帆，重启后将立即恢复轮询与超限停机。{fileName ? `待下载文件：${fileName}` : ''}</p>}
-      <div className="field"><label htmlFor="backup-verify-password">管理员密码</label>
-        <div className="input-shell"><LockKeyhole /><input id="backup-verify-password" type="password" value={password} autoComplete="current-password" onChange={(event) => setPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void confirmPassword() }} placeholder="输入管理员密码" /></div></div>
+      <div className="backup-modal__body">
+        {action === 'export' && <p className="muted">备份包包含数据库与主密钥，等于你的全部凭据。导出前需要再次验证身份，下载后请妥善保管该文件。</p>}
+        {action === 'import' && <p className="muted backup-danger"><TriangleAlert />导入将覆盖当前全部配置与历史数据，且管理员密码会变为备份时的密码。导入前系统会自动为当前数据留一份保险备份，导入在重启后生效。备份中的已启用扩展（含 AWS 光帆、DDNS、在线终端）也会按备份状态恢复；若曾启用 AWS 光帆，重启后将立即恢复轮询与超限停机。{fileName ? `待导入文件：${fileName}` : ''}</p>}
+        {action === 'upload' && <p className="muted">把当前数据库与主密钥打包上传到 WebDAV（使用已保存的云备份配置）。上传前需要再次验证身份。</p>}
+        {action === 'download' && <p className="muted backup-danger"><TriangleAlert />从云端下载该备份并暂存导入，重启后将覆盖当前全部配置与历史数据，管理员密码也会变为备份时的密码。导入前系统会自动为当前数据留一份保险备份。备份中的已启用扩展（含 AWS 光帆、DDNS、在线终端）也会按备份状态恢复；若曾启用 AWS 光帆，重启后将立即恢复轮询与超限停机。{fileName ? `待下载文件：${fileName}` : ''}</p>}
+        <div className="field"><label htmlFor={passwordId}>管理员密码</label>
+          <div className="input-shell"><LockKeyhole /><input id={passwordId} type="password" value={password} autoComplete="current-password" autoFocus onChange={(event) => setPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) void confirmPassword() }} placeholder="输入管理员密码" /></div></div>
+      </div>
       <footer className="settings-footer">
-        {passkeyAvailable() && <button type="button" className="button button--secondary" disabled={passkeyBusy || busy} onClick={() => void verifyWithPasskey()}>{passkeyBusy ? <LoaderCircle className="spin" /> : <Fingerprint />}用 Passkey 验证</button>}
+        {passkeyAvailable() && <button type="button" className="button button--secondary backup-modal__passkey" disabled={passkeyBusy || busy} onClick={() => void verifyWithPasskey()}>{passkeyBusy ? <LoaderCircle className="spin" /> : <Fingerprint />}用 Passkey 验证</button>}
         <button type="button" className="button button--secondary" onClick={onClose}>取消</button>
         <button type="button" className="button button--primary" disabled={busy || passkeyBusy} onClick={() => void confirmPassword()}>{busy ? <LoaderCircle className="spin" /> : <ShieldCheck />}{{ export: '验证并导出', import: '验证并导入', upload: '验证并上传', download: '验证并下载' }[action]}</button>
       </footer>
@@ -200,10 +218,13 @@ function ExportImport({ info, notify, onChanged }: { info: StorageInfo | null; n
       </div>
     </div>
 
-    <Presence show={verifyFor !== null}>
-      {verifyFor && <VerifyDialog action={verifyFor} fileName={importFile?.name} notify={notify} onClose={() => setVerifyFor(null)}
-        onVerified={async (credentials) => { if (verifyFor === 'export') await doExport(credentials); else await doImport(credentials) }} />}
-    </Presence>
+    {createPortal(
+      <Presence show={verifyFor !== null}>
+        {verifyFor && <VerifyDialog action={verifyFor} fileName={importFile?.name} notify={notify} onClose={() => setVerifyFor(null)}
+          onVerified={async (credentials) => { if (verifyFor === 'export') await doExport(credentials); else await doImport(credentials) }} />}
+      </Presence>,
+      document.body,
+    )}
   </section>
 }
 
@@ -282,10 +303,13 @@ function CloudTargetSection({ target, title, enabled, onToggle, notify, onChange
         </div>)}
       </div>}
     </>}
-    <Presence show={verifyFor !== null}>
-      {verifyFor && <VerifyDialog action={verifyFor} fileName={downloadName} notify={notify} onClose={() => setVerifyFor(null)}
-        onVerified={async (credentials) => { if (verifyFor === 'upload') await doUpload(credentials); else await doDownload(credentials) }} />}
-    </Presence>
+    {createPortal(
+      <Presence show={verifyFor !== null}>
+        {verifyFor && <VerifyDialog action={verifyFor} fileName={downloadName} notify={notify} onClose={() => setVerifyFor(null)}
+          onVerified={async (credentials) => { if (verifyFor === 'upload') await doUpload(credentials); else await doDownload(credentials) }} />}
+      </Presence>,
+      document.body,
+    )}
   </div>
 }
 

@@ -1,10 +1,10 @@
-import { Children, cloneElement, isValidElement, lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { Children, cloneElement, isValidElement, lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactElement, RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import {
 	  Activity, AlertTriangle, Archive, ArrowLeft, ArrowRight, Bell, Blocks, CalendarClock, CalendarDays, Check, ChevronDown, ChevronRight, CircleDollarSign,
 	  Clock3, Cloud, Copy, Database, ExternalLink, Eye, EyeOff, FileClock, FileText, Fingerprint, Gauge,
-	  Globe2, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin, Waypoints,
+	  Globe2, GripVertical, History as HistoryIcon, Info, KeyRound, LoaderCircle, LockKeyhole, LogOut, MapPin, Waypoints,
   Mail, Menu, MessageSquare, BellRing, Bot, Building2, Play, Plus, Power, Radio, RefreshCw, Save, Search, Send, Server, Settings, ShieldCheck, SquareTerminal,
   Trash2, UserCog, Webhook, X, Zap,
 } from 'lucide-react'
@@ -20,6 +20,7 @@ import { OSIconGlyph, resolveOSIcon } from './osIcons'
 import { AnimatedNumber } from './motion/AnimatedNumber'
 import { Presence } from './motion/Presence'
 import { useSpotlight } from './motion/useSpotlight'
+import { usePrefersReducedMotion } from './motion/usePrefersReducedMotion'
 import {
   APIKeyRecord, Account, AccountSummary, Config, History, Job, LogEntry, PasskeyRecord,
   ProviderMeta, StatusResponse, SystemInfo, defaultConfig, emptyAccount,
@@ -351,6 +352,72 @@ function sumUniqueTrafficUsed(accounts: AccountSummary[]): number {
   return Math.round(sum * 100) / 100
 }
 
+type DashboardSort = 'default' | 'traffic' | 'online'
+const DASHBOARD_SORT_KEY = 'cdt-dashboard-sort'
+const DASHBOARD_SORT_OPTIONS: readonly (readonly [DashboardSort, string])[] = [
+  ['default', '默认'],
+  ['traffic', '流量'],
+  ['online', '在线'],
+]
+const DASHBOARD_SORT_LABELS: Record<DashboardSort, string> = {
+  default: '默认顺序',
+  traffic: '流量使用率',
+  online: '在线优先',
+}
+
+function loadDashboardSort(): DashboardSort {
+  try {
+    const raw = window.localStorage.getItem(DASHBOARD_SORT_KEY)
+    if (raw === 'traffic' || raw === 'online' || raw === 'default') return raw
+  } catch { /* ignore storage errors */ }
+  return 'default'
+}
+
+function saveDashboardSort(mode: DashboardSort) {
+  try {
+    window.localStorage.setItem(DASHBOARD_SORT_KEY, mode)
+  } catch { /* ignore storage errors */ }
+}
+
+function getTrafficSortInfo(account: AccountSummary): { hasRatio: boolean; ratio: number; used: number } {
+  const total = Number.isFinite(account.flow_total) ? account.flow_total : 0
+  const used = Number.isFinite(account.flow_used) ? account.flow_used : 0
+  if (total <= 0) return { hasRatio: false, ratio: -1, used }
+  if (!account.last_updated && used === 0 && (!Number.isFinite(account.percentage) || account.percentage === 0)) {
+    return { hasRatio: false, ratio: -1, used }
+  }
+  const ratio = Number.isFinite(account.flow_used)
+    ? (used / total) * 100
+    : (Number.isFinite(account.percentage) ? account.percentage : -1)
+  if (ratio < 0) return { hasRatio: false, ratio: -1, used }
+  return { hasRatio: true, ratio, used }
+}
+
+function sortDashboardAccounts(accounts: AccountSummary[], mode: DashboardSort): AccountSummary[] {
+  if (mode === 'default' || accounts.length <= 1) return accounts
+  const indexed = accounts.map((account, index) => ({ account, index }))
+  if (mode === 'traffic') {
+    indexed.sort((a, b) => {
+      const ta = getTrafficSortInfo(a.account)
+      const tb = getTrafficSortInfo(b.account)
+      if (ta.hasRatio !== tb.hasRatio) return ta.hasRatio ? -1 : 1
+      if (ta.hasRatio && tb.hasRatio) {
+        if (Math.abs(ta.ratio - tb.ratio) > 1e-6) return tb.ratio - ta.ratio
+        if (Math.abs(ta.used - tb.used) > 1e-6) return tb.used - ta.used
+      }
+      return a.index - b.index
+    })
+  } else {
+    indexed.sort((a, b) => {
+      const oa = !a.account.extension_disabled && a.account.instance_status === 'Running' ? 1 : 0
+      const ob = !b.account.extension_disabled && b.account.instance_status === 'Running' ? 1 : 0
+      if (oa !== ob) return ob - oa
+      return a.index - b.index
+    })
+  }
+  return indexed.map((entry) => entry.account)
+}
+
 function Dashboard({ status, config, providers, extensionsRev = 0, onRefresh, onSettings, onAdmin, onHistory, onConfigChange, notify, onLogout }: {
   status: StatusResponse; config: Config; providers: ProviderMeta[]; extensionsRev?: number; onRefresh: (fresh?: boolean) => Promise<void>; onSettings: (tab?: string) => void; onAdmin: () => void; onHistory: (account: AccountSummary) => void; onConfigChange?: (config: Config) => void; notify: (message: string, tone?: Toast['tone']) => void; onLogout: () => void
 }) {
@@ -358,6 +425,60 @@ function Dashboard({ status, config, providers, extensionsRev = 0, onRefresh, on
   const [ddnsMembership, setDDNSMembership] = useState<Record<string, { record_id: number; name: string; color: string }>>({})
   const [terminalEnabled, setTerminalEnabled] = useState(false)
   const [terminalAccount, setTerminalAccount] = useState<AccountSummary | null>(null)
+  const [sortMode, setSortMode] = useState<DashboardSort>(() => loadDashboardSort())
+  const [sortAnnouncement, setSortAnnouncement] = useState('')
+  const gridRef = useRef<HTMLElement>(null)
+  const pendingGridFlipRef = useRef<Map<number, { left: number; top: number }> | null>(null)
+  const prefersReducedMotion = usePrefersReducedMotion()
+  const sortedAccounts = useMemo(() => sortDashboardAccounts(status.accounts, sortMode), [status.accounts, sortMode])
+
+  const handleSortChange = (next: string) => {
+    const mode: DashboardSort = next === 'traffic' || next === 'online' ? next : 'default'
+    if (mode === sortMode) return
+    const grid = gridRef.current
+    if (grid && !prefersReducedMotion) {
+      const rects = new Map<number, { left: number; top: number }>()
+      Array.from(grid.children).forEach((child, index) => {
+        const acc = sortedAccounts[index]
+        if (!acc) return
+        const rect = (child as HTMLElement).getBoundingClientRect()
+        rects.set(acc.id, { left: rect.left, top: rect.top })
+      })
+      pendingGridFlipRef.current = rects
+    } else {
+      pendingGridFlipRef.current = null
+    }
+    saveDashboardSort(mode)
+    setSortMode(mode)
+    setSortAnnouncement(`已按${DASHBOARD_SORT_LABELS[mode]}排序，共 ${status.accounts.length} 个实例`)
+  }
+
+  useLayoutEffect(() => {
+    const prevRects = pendingGridFlipRef.current
+    if (!prevRects) return
+    pendingGridFlipRef.current = null
+    const grid = gridRef.current
+    if (!grid || prefersReducedMotion) return
+    Array.from(grid.children).forEach((child, index) => {
+      const acc = sortedAccounts[index]
+      if (!acc) return
+      const prev = prevRects.get(acc.id)
+      if (!prev) return
+      const el = child as HTMLElement
+      el.getAnimations().forEach((anim) => anim.cancel())
+      const next = el.getBoundingClientRect()
+      const dx = prev.left - next.left
+      const dy = prev.top - next.top
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return
+      el.animate(
+        [
+          { translate: `${dx}px ${dy}px`, opacity: 0.92 },
+          { translate: '0px 0px', opacity: 1 },
+        ],
+        { duration: 300, easing: 'cubic-bezier(.22, 1, .36, 1)' },
+      )
+    })
+  }, [sortMode, sortedAccounts, prefersReducedMotion])
   useEffect(() => {
     let cancelled = false
     api<{ extensions: ExtensionStatus[] }>('/api/v1/extensions')
@@ -510,12 +631,23 @@ function Dashboard({ status, config, providers, extensionsRev = 0, onRefresh, on
         <Metric icon={<AlertTriangle />} label="阈值告警" value={warning} suffix="项" tone="amber" />
       </section>
 
-      <div className="section-heading"><div><p className="eyebrow">MANAGED INSTANCES</p><h2>实例与流量</h2></div><span>{status.accounts.length} 个配置{disabledCount > 0 ? ` · ${disabledCount} 个已停用` : ''}</span></div>
+      <div className="section-heading">
+        <div><p className="eyebrow">MANAGED INSTANCES</p><h2>实例与流量</h2></div>
+        <div className="section-heading__tools">
+          <span>{status.accounts.length} 个配置{disabledCount > 0 ? ` · ${disabledCount} 个已停用` : ''}</span>
+          {status.accounts.length > 0 && (
+            <div className="account-sort" role="group" aria-label="实例排序">
+              <Segmented value={sortMode} options={DASHBOARD_SORT_OPTIONS} onChange={handleSortChange} />
+            </div>
+          )}
+        </div>
+      </div>
+      <p className="sr-only" role="status" aria-live="polite">{sortAnnouncement}</p>
       {status.accounts.length === 0 ? (
         <button className="empty-state" onClick={() => onSettings()}><Cloud /><h3>添加第一个云端实例</h3><p>进入设置完成 AccessKey 与实例信息配置</p><span>打开设置<ChevronRight size={16} /></span></button>
       ) : (
-        <section className="account-grid">
-				          {status.accounts.map((account, index) => <AccountCard key={account.id} account={account} index={index} providers={providers} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} terminalEntry={terminalEnabled} onTerminal={() => setTerminalAccount(account)} />)}
+        <section className="account-grid" ref={gridRef}>
+				          {sortedAccounts.map((account, index) => <AccountCard key={account.id} account={account} index={index} providers={providers} sharedTraffic={Boolean(account.traffic_scope?.trim() && (scopeCounts.get(account.traffic_scope.trim()) ?? 0) > 1)} busy={refreshingAll ? 'refresh' : busy[account.id]} keepAlive={config.keep_alive} billingEnabled={config.enable_billing} onAction={(action) => void runAction(account, action)} onConfigure={() => openInstanceSettings(account)} onHistory={() => onHistory(account)} onIP={(anchor) => setIPSelection({ account, anchor })} ddnsEntry={ddnsMembership[String(account.id)]} onDDNS={() => onSettings('ddns')} terminalEntry={terminalEnabled} onTerminal={() => setTerminalAccount(account)} />)}
         </section>
       )}
       <Presence show={Boolean(configuringAccount)}>
@@ -935,8 +1067,152 @@ function GeneralSettings({ config, providers, onChange }: { config: Config; prov
 }
 
 function AccountSettings({ config, providers, onChange }: { config: Config; providers: ProviderMeta[]; onChange: (config: Config) => void }) {
-  const update = (index: number, account: Account) => { const accounts = [...config.accounts]; accounts[index] = account; onChange({ ...config, accounts }) }
-  const remove = (index: number) => onChange({ ...config, accounts: config.accounts.filter((_, current) => current !== index) })
+  const prefersReducedMotion = usePrefersReducedMotion()
+  const listRef = useRef<HTMLDivElement>(null)
+  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+  const handleRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
+  const nextNewIdRef = useRef(1)
+  const [localKeys, setLocalKeys] = useState<string[]>(() =>
+    config.accounts.map((acc) => (acc.id > 0 ? `id:${acc.id}` : `new:${nextNewIdRef.current++}`)),
+  )
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {}
+    config.accounts.forEach((acc, i) => {
+      if (acc.id <= 0) initial[localKeys[i]] = true
+    })
+    return initial
+  })
+  const [dragState, setDragState] = useState<{ fromIndex: number; insertSlot: number; offsetY: number; dropTop: number | null } | null>(null)
+  const [announcement, setAnnouncement] = useState('')
+  const pendingFlipRef = useRef<Map<string, number> | null>(null)
+  const pendingScrollKeyRef = useRef<string | null>(null)
+  const pendingFocusKeyRef = useRef<string | null>(null)
+  const dragRef = useRef<{
+    pointerId: number
+    fromIndex: number
+    insertSlot: number
+    startY: number
+    lastClientY: number
+    startScrollTop: number
+    midpoints: number[]
+    scrollEl: HTMLElement | null
+    handleEl: HTMLButtonElement
+    rafId: number | null
+    lastFrameTime: number
+    dropTop: number | null
+    cleanup: () => void
+  } | null>(null)
+
+  const itemKeys = localKeys.length === config.accounts.length
+    ? localKeys
+    : config.accounts.map((acc, i) => (acc.id > 0 ? `id:${acc.id}` : localKeys[i] || `new-fallback:${i}`))
+
+  const accountsRef = useRef(config.accounts)
+  const itemKeysRef = useRef(itemKeys)
+  const onChangeRef = useRef(onChange)
+  const configRef = useRef(config)
+  accountsRef.current = config.accounts
+  itemKeysRef.current = itemKeys
+  onChangeRef.current = onChange
+  configRef.current = config
+
+  const recordCardTops = useCallback((keys: string[]) => {
+    const map = new Map<string, number>()
+    keys.forEach((key) => {
+      const el = cardRefs.current.get(key)
+      if (!el) return
+      el.getAnimations().forEach((anim) => anim.finish())
+      map.set(key, el.getBoundingClientRect().top)
+    })
+    return map
+  }, [])
+
+  const applyReorder = useCallback((fromIndex: number, toIndex: number, options?: { focusKey?: string; preserveVisualTop?: Map<string, number> }) => {
+    const currentAccounts = accountsRef.current
+    const currentKeys = itemKeysRef.current
+    if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0 || fromIndex >= currentAccounts.length || toIndex >= currentAccounts.length) return
+    pendingFlipRef.current = options?.preserveVisualTop ?? (!prefersReducedMotion ? recordCardTops(currentKeys) : null)
+    const nextAccounts = [...currentAccounts]
+    const nextKeys = [...currentKeys]
+    const [movedAccount] = nextAccounts.splice(fromIndex, 1)
+    const [movedKey] = nextKeys.splice(fromIndex, 1)
+    nextAccounts.splice(toIndex, 0, movedAccount)
+    nextKeys.splice(toIndex, 0, movedKey)
+    if (options?.focusKey) pendingFocusKeyRef.current = options.focusKey
+    setLocalKeys(nextKeys)
+    onChangeRef.current({ ...configRef.current, accounts: nextAccounts })
+    const name = movedAccount.remark || `实例 ${toIndex + 1}`
+    setAnnouncement(`已将「${name}」移动到第 ${toIndex + 1} 位`)
+  }, [prefersReducedMotion, recordCardTops])
+
+  useLayoutEffect(() => {
+    const prevTops = pendingFlipRef.current
+    if (prevTops) {
+      pendingFlipRef.current = null
+      if (!prefersReducedMotion) {
+        itemKeys.forEach((key) => {
+          const prevTop = prevTops.get(key)
+          const el = cardRefs.current.get(key)
+          if (prevTop === undefined || !el) return
+          const nextTop = el.getBoundingClientRect().top
+          const dy = prevTop - nextTop
+          if (Math.abs(dy) < 1) return
+          el.animate(
+            [
+              { translate: `0px ${dy}px` },
+              { translate: '0px 0px' },
+            ],
+            { duration: 240, easing: 'cubic-bezier(.22, 1, .36, 1)' },
+          )
+        })
+      }
+    }
+    if (pendingFocusKeyRef.current) {
+      const key = pendingFocusKeyRef.current
+      pendingFocusKeyRef.current = null
+      const handle = handleRefs.current.get(key)
+      if (handle) {
+        cardRefs.current.get(key)?.scrollIntoView({ block: 'nearest' })
+        handle.focus({ preventScroll: true })
+      }
+    }
+    if (pendingScrollKeyRef.current) {
+      const key = pendingScrollKeyRef.current
+      pendingScrollKeyRef.current = null
+      const el = cardRefs.current.get(key)
+      if (el) window.requestAnimationFrame(() => el.scrollIntoView({ block: 'nearest', behavior: prefersReducedMotion ? 'auto' : 'smooth' }))
+    }
+  }, [itemKeys, prefersReducedMotion])
+
+  useEffect(() => () => {
+    dragRef.current?.cleanup()
+  }, [])
+
+  const update = (index: number, account: Account) => {
+    const accounts = [...config.accounts]
+    accounts[index] = account
+    onChange({ ...config, accounts })
+  }
+  const add = () => {
+    const newKey = `new:${nextNewIdRef.current++}`
+    pendingScrollKeyRef.current = newKey
+    setLocalKeys([...itemKeys, newKey])
+    setExpandedKeys((prev) => ({ ...prev, [newKey]: true }))
+    onChange({ ...config, accounts: [...config.accounts, emptyAccount()] })
+  }
+  const remove = (index: number) => {
+    const removedKey = itemKeys[index]
+    setLocalKeys(itemKeys.filter((_, current) => current !== index))
+    if (removedKey) {
+      setExpandedKeys((prev) => {
+        if (!(removedKey in prev)) return prev
+        const next = { ...prev }
+        delete next[removedKey]
+        return next
+      })
+    }
+    onChange({ ...config, accounts: config.accounts.filter((_, current) => current !== index) })
+  }
   const clone = (index: number) => {
     const source = config.accounts[index]
     if (isProviderDisabled(providers, source.provider)) return
@@ -949,16 +1225,329 @@ function AccountSettings({ config, providers, onChange }: { config: Config; prov
       access_key_secret: source.access_key_secret || '',
       daily_report_time: source.daily_report_time || '00:00',
     }
-    const accounts = [...config.accounts]
-    accounts.splice(index + 1, 0, copy)
-    onChange({ ...config, accounts })
+    const newKey = `new:${nextNewIdRef.current++}`
+    const nextAccounts = [...config.accounts]
+    nextAccounts.splice(index + 1, 0, copy)
+    const nextKeys = [...itemKeys]
+    nextKeys.splice(index + 1, 0, newKey)
+    pendingScrollKeyRef.current = newKey
+    setLocalKeys(nextKeys)
+    setExpandedKeys((prev) => ({ ...prev, [newKey]: true }))
+    onChange({ ...config, accounts: nextAccounts })
   }
-  return <div className="settings-section"><div className="section-title-row"><SectionTitle icon={<Server />} title="云端实例" subtitle="CLOUD INSTANCES" /><button className="button button--secondary button--small" onClick={() => onChange({ ...config, accounts: [...config.accounts, emptyAccount()] })}><Plus />添加实例</button></div>
-	    <div className="account-settings-list">{config.accounts.length === 0 && <div className="subtle-empty"><Database />尚未配置实例</div>}{config.accounts.map((account, index) => {
-      const disabled = isProviderDisabled(providers, account.provider)
-      const meta = providerMetaOf(providers, account.provider)
-      return <div className="account-editor" key={account.id || `new-${index}`}><div className="account-editor__head"><span>{account.remark || `实例 ${index + 1}`}</span><div className="account-editor__actions"><IconButton label="复制" title={disabled ? `${meta.name} 扩展已停用，已禁用复制` : '复制'} disabled={disabled} onClick={() => clone(index)}><Copy /></IconButton><IconButton label="删除" tone="danger" onClick={() => remove(index)}><Trash2 /></IconButton></div></div><AccountFields account={account} providers={providers} timezone={config.timezone} onChange={(next) => update(index, next)} /></div>
-    })}</div>
+  const toggleExpanded = (key: string) => {
+    setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }))
+  }
+
+  const computeDropSlot = (clientY: number, d: NonNullable<typeof dragRef.current>) => {
+    const scrollTop = d.scrollEl?.scrollTop ?? 0
+    const y = clientY + scrollTop
+    let slot = d.midpoints.length
+    for (let i = 0; i < d.midpoints.length; i += 1) {
+      if (y < d.midpoints[i]) {
+        slot = i
+        break
+      }
+    }
+    const isNoOp = slot === d.fromIndex || slot === d.fromIndex + 1
+    let dropTop: number | null = null
+    if (!isNoOp) {
+      const keys = itemKeysRef.current
+      const prevEl = slot > 0 ? cardRefs.current.get(keys[slot - 1]) : undefined
+      const nextEl = slot < keys.length ? cardRefs.current.get(keys[slot]) : undefined
+      if (prevEl && nextEl) {
+        dropTop = (prevEl.offsetTop + prevEl.offsetHeight + nextEl.offsetTop) / 2
+      } else if (nextEl) {
+        dropTop = Math.max(0, nextEl.offsetTop - 7)
+      } else if (prevEl) {
+        dropTop = prevEl.offsetTop + prevEl.offsetHeight + 7
+      }
+    }
+    return { slot, dropTop }
+  }
+
+  const startDrag = (event: React.PointerEvent<HTMLButtonElement>, fromIndex: number) => {
+    if (event.button !== 0 || dragRef.current || config.accounts.length < 2) return
+    const listEl = listRef.current
+    if (!listEl) return
+    event.preventDefault()
+    event.stopPropagation()
+
+    const handleEl = event.currentTarget
+    const pointerId = event.pointerId
+    const scrollEl = listEl.closest('.settings-content') as HTMLElement | null
+    const startScrollTop = scrollEl?.scrollTop ?? 0
+    const midpoints = itemKeys.map((key) => {
+      const el = cardRefs.current.get(key)
+      if (!el) return Infinity
+      const rect = el.getBoundingClientRect()
+      return rect.top + startScrollTop + rect.height / 2
+    })
+
+    const updateFromPointer = (clientY: number) => {
+      const d = dragRef.current
+      if (!d) return
+      d.lastClientY = clientY
+      const scrollDelta = (d.scrollEl?.scrollTop ?? 0) - d.startScrollTop
+      const offsetY = clientY - d.startY + scrollDelta
+      const { slot, dropTop } = computeDropSlot(clientY, d)
+      d.insertSlot = slot
+      d.dropTop = dropTop
+      setDragState({ fromIndex: d.fromIndex, insertSlot: slot, offsetY, dropTop })
+    }
+
+    const stopAutoScroll = () => {
+      const d = dragRef.current
+      if (d?.rafId != null) {
+        window.cancelAnimationFrame(d.rafId)
+        d.rafId = null
+      }
+    }
+
+    const finishDrag = (commit: boolean) => {
+      const d = dragRef.current
+      if (!d) return
+      let visualTops: Map<string, number> | undefined
+      if (!prefersReducedMotion) {
+        visualTops = new Map<string, number>()
+        itemKeysRef.current.forEach((key) => {
+          const el = cardRefs.current.get(key)
+          if (el) visualTops!.set(key, el.getBoundingClientRect().top)
+        })
+      }
+      const { fromIndex: startIdx, insertSlot, pointerId: activePointerId, handleEl: activeHandle } = d
+      d.cleanup()
+      dragRef.current = null
+      try {
+        if (activeHandle.hasPointerCapture(activePointerId)) {
+          activeHandle.releasePointerCapture(activePointerId)
+        }
+      } catch { /* ignore synthetic events */ }
+      setDragState(null)
+
+      if (!commit) {
+        const name = accountsRef.current[startIdx]?.remark || `实例 ${startIdx + 1}`
+        setAnnouncement(`已取消拖动「${name}」`)
+        if (visualTops) {
+          const draggedKey = itemKeysRef.current[startIdx]
+          const el = draggedKey ? cardRefs.current.get(draggedKey) : undefined
+          const prevTop = draggedKey ? visualTops.get(draggedKey) : undefined
+          if (el && prevTop !== undefined) {
+            const nextTop = el.getBoundingClientRect().top
+            const dy = prevTop - nextTop
+            if (Math.abs(dy) >= 1) {
+              el.animate(
+                [{ translate: `0px ${dy}px` }, { translate: '0px 0px' }],
+                { duration: 220, easing: 'cubic-bezier(.22, 1, .36, 1)' },
+              )
+            }
+          }
+        }
+        return
+      }
+
+      const isNoOp = insertSlot === startIdx || insertSlot === startIdx + 1
+      if (!isNoOp) {
+        const toIndex = insertSlot > startIdx ? insertSlot - 1 : insertSlot
+        applyReorder(startIdx, toIndex, { preserveVisualTop: visualTops })
+      }
+    }
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      if (!dragRef.current || moveEvent.pointerId !== pointerId) return
+      moveEvent.preventDefault()
+      updateFromPointer(moveEvent.clientY)
+    }
+    const onPointerUp = (upEvent: PointerEvent) => {
+      if (!dragRef.current || upEvent.pointerId !== pointerId) return
+      finishDrag(true)
+    }
+    const onPointerCancel = (cancelEvent: PointerEvent) => {
+      if (!dragRef.current || cancelEvent.pointerId !== pointerId) return
+      finishDrag(false)
+    }
+    const onKeyDown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key === 'Escape') {
+        keyEvent.preventDefault()
+        finishDrag(false)
+      }
+    }
+    const onWindowBlur = () => finishDrag(false)
+
+    const cleanup = () => {
+      stopAutoScroll()
+      document.body.classList.remove('is-dragging-account')
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerCancel)
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('blur', onWindowBlur)
+    }
+
+    dragRef.current = {
+      pointerId,
+      fromIndex,
+      insertSlot: fromIndex,
+      startY: event.clientY,
+      lastClientY: event.clientY,
+      startScrollTop,
+      midpoints,
+      scrollEl,
+      handleEl,
+      rafId: null,
+      lastFrameTime: performance.now(),
+      dropTop: null,
+      cleanup,
+    }
+
+    try {
+      handleEl.setPointerCapture(pointerId)
+    } catch { /* ignore synthetic events */ }
+    document.body.classList.add('is-dragging-account')
+    window.addEventListener('pointermove', onPointerMove, { passive: false })
+    window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerCancel)
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('blur', onWindowBlur)
+    setDragState({ fromIndex, insertSlot: fromIndex, offsetY: 0, dropTop: null })
+
+    const tick = (now: number) => {
+      const d = dragRef.current
+      if (!d) return
+      const dt = Math.min(48, Math.max(0, now - d.lastFrameTime)) / 1000
+      d.lastFrameTime = now
+      if (d.scrollEl) {
+        const rect = d.scrollEl.getBoundingClientRect()
+        const zone = Math.min(64, rect.height / 3)
+        let speed = 0
+        if (d.lastClientY < rect.top + zone) {
+          const depth = Math.min(1.5, (rect.top + zone - d.lastClientY) / zone)
+          speed = -420 * depth
+        } else if (d.lastClientY > rect.bottom - zone) {
+          const depth = Math.min(1.5, (d.lastClientY - (rect.bottom - zone)) / zone)
+          speed = 420 * depth
+        }
+        if (speed !== 0) {
+          const prevScroll = d.scrollEl.scrollTop
+          d.scrollEl.scrollTop = prevScroll + speed * dt
+          if (d.scrollEl.scrollTop !== prevScroll) {
+            updateFromPointer(d.lastClientY)
+          }
+        }
+      }
+      d.rafId = window.requestAnimationFrame(tick)
+    }
+    dragRef.current.rafId = window.requestAnimationFrame(tick)
+  }
+
+  const handleReorderKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number, key: string) => {
+    if (!event.altKey) return
+    if (event.key === 'ArrowUp' && index > 0) {
+      event.preventDefault()
+      applyReorder(index, index - 1, { focusKey: key })
+    } else if (event.key === 'ArrowDown' && index < config.accounts.length - 1) {
+      event.preventDefault()
+      applyReorder(index, index + 1, { focusKey: key })
+    }
+  }
+
+  const dropStyle = dragState && dragState.dropTop !== null
+    ? ({ '--drop-top': `${dragState.dropTop}px` } as CSSProperties)
+    : undefined
+
+  return <div className="settings-section"><div className="section-title-row"><SectionTitle icon={<Server />} title="云端实例" subtitle="CLOUD INSTANCES" /><button className="button button--secondary button--small" onClick={add}><Plus />添加实例</button></div>
+    <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
+    <div
+      ref={listRef}
+      className={`account-settings-list${dragState ? ' is-dragging' : ''}`}
+      data-drop={dragState && dragState.dropTop !== null ? 'active' : undefined}
+      style={dropStyle}
+    >
+      {config.accounts.length === 0 && <div className="subtle-empty"><Database />尚未配置实例</div>}
+      {config.accounts.map((account, index) => {
+        const key = itemKeys[index]
+        const disabled = isProviderDisabled(providers, account.provider)
+        const meta = providerMetaOf(providers, account.provider)
+        const regionLabel = meta.regions.find((item) => item.value === account.region_id)?.label || account.region_id || '未选地域'
+        const hasCredential = Boolean(account.access_key_id.trim() || account.secret_configured)
+        const expanded = Boolean(expandedKeys[key])
+        const isDragging = dragState?.fromIndex === index
+        const displayName = account.remark || `实例 ${index + 1}`
+        const cardStyle = isDragging ? ({ transform: `translateY(${dragState.offsetY}px)` } as CSSProperties) : undefined
+        const bodyId = `account-editor-body-${key.replace(/[^a-zA-Z0-9_-]/g, '-')}`
+
+        return (
+          <div
+            key={key}
+            ref={(el) => {
+              if (el) cardRefs.current.set(key, el)
+              else cardRefs.current.delete(key)
+            }}
+            data-account-key={key}
+            className={`account-editor${expanded ? ' is-expanded' : ''}${isDragging ? ' is-dragging' : ''}`}
+            style={cardStyle}
+          >
+            <div className="account-editor__head">
+              <button
+                type="button"
+                ref={(el) => {
+                  if (el) handleRefs.current.set(key, el)
+                  else handleRefs.current.delete(key)
+                }}
+                className="account-editor__handle"
+                aria-label={`拖动排序 ${displayName}`}
+                title="拖动排序（Alt+↑/↓ 调整顺序）"
+                disabled={config.accounts.length < 2}
+                onPointerDown={(event) => startDrag(event, index)}
+                onKeyDown={(event) => handleReorderKeyDown(event, index, key)}
+              >
+                <GripVertical size={16} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="account-editor__toggle"
+                aria-expanded={expanded}
+                aria-controls={bodyId}
+                onClick={() => toggleExpanded(key)}
+              >
+                <div className="account-editor__summary">
+                  <span className="account-editor__name">{displayName}</span>
+                  <div className="account-editor__meta">
+                    <span className="account-editor__chip">{meta.name}</span>
+                    <span className="account-editor__chip">{regionLabel}</span>
+                    {disabled ? (
+                      <span className="account-editor__chip account-editor__chip--warn">扩展已停用</span>
+                    ) : hasCredential ? (
+                      <span className="account-editor__chip account-editor__chip--ok"><i aria-hidden="true" />已配置</span>
+                    ) : (
+                      <span className="account-editor__chip">待配置</span>
+                    )}
+                    {!disabled && account.schedule_enabled && (
+                      <span className="account-editor__chip">定时</span>
+                    )}
+                  </div>
+                </div>
+                <ChevronDown className="account-editor__chevron" size={16} aria-hidden="true" />
+              </button>
+              <div className="account-editor__actions">
+                <IconButton label="复制" title={disabled ? `${meta.name} 扩展已停用，已禁用复制` : '复制'} disabled={disabled} onClick={() => clone(index)}><Copy /></IconButton>
+                <IconButton label="删除" tone="danger" onClick={() => remove(index)}><Trash2 /></IconButton>
+              </div>
+            </div>
+            <div
+              id={bodyId}
+              className={`account-editor__body${expanded ? ' is-open' : ''}`}
+              aria-hidden={!expanded}
+              {...(!expanded ? ({ inert: '' } as Record<string, string>) : {})}
+            >
+              <div className="account-editor__body-inner">
+                <AccountFields account={account} providers={providers} timezone={config.timezone} onChange={(next) => update(index, next)} />
+              </div>
+            </div>
+          </div>
+        )
+      })}
+    </div>
   </div>
 }
 
