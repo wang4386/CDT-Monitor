@@ -81,6 +81,60 @@ func TestAccountIDsRemainStable(t *testing.T) {
 	}
 }
 
+// 设置页拖拽排序靠保存时 accounts 数组的顺序表达，落库后
+// ListAccounts（首页默认序与设置页顺序的共同来源）必须按该顺序返回。
+func TestAccountSortOrderPersists(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	mk := func(remark, instance string) domain.Account {
+		return domain.Account{AccessKeyID: "LTAItest", AccessKeySecret: "secret", RegionID: "cn-hongkong", InstanceID: instance, MaxTraffic: 200, SiteType: "china", Remark: remark}
+	}
+	config := domain.Config{AdminPassword: "Strong-Password-42!", TrafficThreshold: 95, ShutdownMode: "KeepCharging", ThresholdAction: "stop_and_notify", APIInterval: 600, Timezone: "Asia/Shanghai", Accounts: []domain.Account{mk("甲", "i-a"), mk("乙", "i-b"), mk("丙", "i-c")}}
+	if err = st.Setup(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	accounts, err := st.ListAccounts(ctx)
+	if err != nil || len(accounts) != 3 {
+		t.Fatalf("accounts=%v err=%v", accounts, err)
+	}
+	// 模拟设置页把丙拖到最前、甲乙互换后保存（密钥留空走保留逻辑）。
+	config.AdminPassword = ""
+	config.Accounts = []domain.Account{accounts[2], accounts[1], accounts[0]}
+	for i := range config.Accounts {
+		config.Accounts[i].AccessKeySecret = ""
+	}
+	if err = st.SaveConfig(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	accounts, err = st.ListAccounts(ctx)
+	if err != nil || len(accounts) != 3 {
+		t.Fatalf("accounts=%v err=%v", accounts, err)
+	}
+	got := []string{accounts[0].Remark, accounts[1].Remark, accounts[2].Remark}
+	want := []string{"丙", "乙", "甲"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("order=%v want %v", got, want)
+		}
+	}
+	// 再保存一次原顺序，顺序应保持不变（不被 id 顺序打回）。
+	config.Accounts = accounts
+	for i := range config.Accounts {
+		config.Accounts[i].AccessKeySecret = ""
+	}
+	if err = st.SaveConfig(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	accounts, _ = st.ListAccounts(ctx)
+	if accounts[0].Remark != "丙" || accounts[2].Remark != "甲" {
+		t.Fatalf("order not stable after re-save: %v", accounts)
+	}
+}
+
 func TestRuntimePublicIPPersistsAndClearsWhenInstanceChanges(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {

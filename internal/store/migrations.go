@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     bundle_id TEXT NOT NULL DEFAULT '',
     traffic_in REAL NOT NULL DEFAULT 0,
     traffic_out REAL NOT NULL DEFAULT 0,
-    last_hourly_at INTEGER NOT NULL DEFAULT 0
+    last_hourly_at INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -255,6 +256,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		// 上次成功回填近 24 小时小时桶的时刻（UTC 秒）。
 		// 0 表示从未回填 —— 下一轮必须拉小时桶，避免图表长期空着。
 		{"last_hourly_at", "INTEGER NOT NULL DEFAULT 0"},
+		// 设置页拖拽排序的位置（保存配置时按数组下标写入）。
+		// 存量行默认 0，读取时以 id 兜底，保持升级前的顺序。
+		{"sort_order", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := s.ensureColumn(ctx, "accounts", col.name, col.definition); err != nil {
 			return err

@@ -518,7 +518,7 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 
 	enabledByProvider := map[string]bool{}
 	kept := make(map[int64]bool)
-	for _, account := range accounts {
+	for sortOrder, account := range accounts {
 		account.Provider = provider.NormalizeProvider(account.Provider)
 		if !provider.KnownProvider(account.Provider) {
 			return fmt.Errorf("%w: %s", provider.ErrUnknownProvider, account.Provider)
@@ -635,8 +635,8 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 				trafficIn, trafficOut = 0, 0
 				lastHourlyAt = 0
 			}
-			_, err = tx.ExecContext(ctx, `UPDATE accounts SET provider=?, access_key_id=?, access_key_secret=?, region_id=?, instance_id=?, public_ip=?, public_ipv6=?, ip_updated_at=?, ipv6_verified=?, traffic_used=?, updated_at=?, max_traffic=?, schedule_enabled=?, schedule_mode=?, start_time=?, stop_time=?, remark=?, site_type=?, keep_alive=?, shutdown_mode=?, daily_report=?, daily_report_time=?, start_cron=?, stop_cron=?, os_name=?, os_detected=?, static_ip=?, auto_quota=?, bundle_id=?, traffic_in=?, traffic_out=?, last_hourly_at=?, deleted_at=0 WHERE id=?`,
-				account.Provider, account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, publicIP, publicIPv6, ipUpdatedAt, ipv6Verified, trafficUsed, updatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, osName, osDetected, staticIP, autoQuota, bundleID, trafficIn, trafficOut, lastHourlyAt, id)
+			_, err = tx.ExecContext(ctx, `UPDATE accounts SET provider=?, access_key_id=?, access_key_secret=?, region_id=?, instance_id=?, public_ip=?, public_ipv6=?, ip_updated_at=?, ipv6_verified=?, traffic_used=?, updated_at=?, max_traffic=?, schedule_enabled=?, schedule_mode=?, start_time=?, stop_time=?, remark=?, site_type=?, keep_alive=?, shutdown_mode=?, daily_report=?, daily_report_time=?, start_cron=?, stop_cron=?, os_name=?, os_detected=?, static_ip=?, auto_quota=?, bundle_id=?, traffic_in=?, traffic_out=?, last_hourly_at=?, sort_order=?, deleted_at=0 WHERE id=?`,
+				account.Provider, account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, publicIP, publicIPv6, ipUpdatedAt, ipv6Verified, trafficUsed, updatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, osName, osDetected, staticIP, autoQuota, bundleID, trafficIn, trafficOut, lastHourlyAt, sortOrder, id)
 			if err != nil {
 				return err
 			}
@@ -661,8 +661,8 @@ func saveAccountsTx(ctx context.Context, tx *sql.Tx, s *Store, accounts []domain
 			if !account.PublicIPUpdatedAt.IsZero() {
 				ipUpdatedAt = account.PublicIPUpdatedAt.Unix()
 			}
-			result, err := tx.ExecContext(ctx, `INSERT INTO accounts(provider,access_key_id,access_key_secret,region_id,instance_id,public_ip,public_ipv6,ip_updated_at,max_traffic,schedule_enabled,schedule_mode,start_time,stop_time,remark,site_type,instance_status,keep_alive,shutdown_mode,daily_report,daily_report_time,start_cron,stop_cron,os_name,os_detected,static_ip,auto_quota,bundle_id,traffic_in,traffic_out) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-				account.Provider, account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, account.PublicIP, account.PublicIPv6, ipUpdatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, domain.StatusUnknown, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, account.OSName, account.OSDetected, boolInt(account.StaticIP), account.AutoQuota, account.BundleID, account.TrafficIn, account.TrafficOut)
+			result, err := tx.ExecContext(ctx, `INSERT INTO accounts(provider,access_key_id,access_key_secret,region_id,instance_id,public_ip,public_ipv6,ip_updated_at,max_traffic,schedule_enabled,schedule_mode,start_time,stop_time,remark,site_type,instance_status,keep_alive,shutdown_mode,daily_report,daily_report_time,start_cron,stop_cron,os_name,os_detected,static_ip,auto_quota,bundle_id,traffic_in,traffic_out,sort_order) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				account.Provider, account.AccessKeyID, encryptedSecret, account.RegionID, account.InstanceID, account.PublicIP, account.PublicIPv6, ipUpdatedAt, account.MaxTraffic, boolInt(account.ScheduleEnabled), scheduleMode(account), account.StartTime, account.StopTime, account.Remark, siteType, domain.StatusUnknown, nullBoolInt(account.KeepAlive), account.ShutdownMode, nullBoolInt(account.DailyReport), dailyReportTime, account.StartCron, account.StopCron, account.OSName, account.OSDetected, boolInt(account.StaticIP), account.AutoQuota, account.BundleID, account.TrafficIn, account.TrafficOut, sortOrder)
 			if err != nil {
 				return err
 			}
@@ -714,7 +714,7 @@ func boolInt(value bool) int {
 }
 
 func (s *Store) ListAccounts(ctx context.Context) ([]domain.Account, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,provider,access_key_id,access_key_secret,region_id,instance_id,public_ip,public_ipv6,ip_updated_at,max_traffic,schedule_enabled,schedule_mode,start_time,stop_time,traffic_used,instance_status,updated_at,last_keep_alive_at,remark,site_type,keep_alive,shutdown_mode,daily_report,daily_report_time,start_cron,stop_cron,os_name,os_detected,static_ip,auto_quota,bundle_id,traffic_in,traffic_out FROM accounts WHERE deleted_at=0 ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,provider,access_key_id,access_key_secret,region_id,instance_id,public_ip,public_ipv6,ip_updated_at,max_traffic,schedule_enabled,schedule_mode,start_time,stop_time,traffic_used,instance_status,updated_at,last_keep_alive_at,remark,site_type,keep_alive,shutdown_mode,daily_report,daily_report_time,start_cron,stop_cron,os_name,os_detected,static_ip,auto_quota,bundle_id,traffic_in,traffic_out FROM accounts WHERE deleted_at=0 ORDER BY sort_order, id`)
 	if err != nil {
 		return nil, err
 	}
